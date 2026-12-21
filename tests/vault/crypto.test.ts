@@ -96,8 +96,11 @@ test("passphrase wrap works with default scrypt params and authenticates header"
   assert.equal(header.r, 8);
   assert.equal(header.p, 1);
 
-  const tampered = Buffer.from(wrapped);
-  const saltOffset = 4 + wrapped.subarray(4, 4 + headerLen).toString("utf8").indexOf('"salt":"') + 8;
-  tampered[saltOffset] = tampered[saltOffset] === 65 ? 66 : 65;
+  const headerJson = wrapped.subarray(4, 4 + headerLen).toString("utf8");
+  const modifiedHeaderBuf = Buffer.from(headerJson.replace("}", " }"), "utf8");
+  assert.deepEqual(JSON.parse(modifiedHeaderBuf.toString("utf8")), header);
+  const modifiedLenBuf = Buffer.allocUnsafe(4);
+  modifiedLenBuf.writeUInt32BE(modifiedHeaderBuf.length, 0);
+  const tampered = Buffer.concat([modifiedLenBuf, modifiedHeaderBuf, wrapped.subarray(4 + headerLen)]);
   assert.throws(() => unwrapKeyWithPassphrase(tampered, "default-scrypt-passphrase"));
 });

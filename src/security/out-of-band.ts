@@ -65,10 +65,12 @@ function sendResponse(
   status: number,
   contentType: string,
   body: string,
-  onFinished?: () => void
+  onFinished?: () => void,
+  extraHeaders?: Record<string, string>
 ): void {
   res.writeHead(status, {
     ...SECURITY_HEADERS,
+    ...extraHeaders,
     "Content-Type": contentType,
   });
   if (onFinished) {
@@ -132,29 +134,56 @@ function readBoundedBody(req: http.IncomingMessage, maxBytes: number): Promise<s
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
-    let failed = false;
+    let settled = false;
 
-    req.on("data", (chunk: Buffer) => {
-      if (failed) return;
+    const cleanup = (): void => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("close", onClose);
+    };
+
+    const onData = (chunk: Buffer): void => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        failed = true;
+        settled = true;
         chunks.length = 0;
+        cleanup();
         req.resume();
         reject(new PayloadTooLargeError());
         return;
       }
       chunks.push(chunk);
-    });
-    req.on("end", () => {
-      if (failed) return;
+    };
+
+    const onEnd = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve(Buffer.concat(chunks).toString("utf8"));
-    });
-    req.on("error", (err) => {
-      if (failed) return;
-      failed = true;
+    };
+
+    const onError = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanup();
       reject(err);
-    });
+    };
+
+    const onClose = (): void => {
+      if (settled || req.readableEnded) return;
+      settled = true;
+      chunks.length = 0;
+      cleanup();
+      reject(new Error("Request aborted before completion"));
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("close", onClose);
   });
 }
 
@@ -174,10 +203,22 @@ function promptViaWeb(opts: PromptSecretOptions, timeoutMs: number): Promise<str
     let timer: NodeJS.Timeout | undefined;
 
     const server = http.createServer((req, res) => {
-      void handleRequest(req, res);
+      void handleRequest(req, res).catch((err) => {
+        if (!res.headersSent && !res.destroyed) {
+          sendResponse(
+            res,
+            500,
+            "text/plain; charset=utf-8",
+            "Internal Server Error",
+            undefined,
+            { Connection: "close" }
+          );
+        }
+        fail(err instanceof Error ? err : new Error(String(err)));
+      });
     });
 
-    const closeServerAndFinish = (fn: () => void): void => {
+    const forceCloseServer = (fn: () => void): void => {
       if (timer) {
         clearTimeout(timer);
         timer = undefined;
@@ -186,10 +227,26 @@ function promptViaWeb(opts: PromptSecretOptions, timeoutMs: number): Promise<str
       server.close(() => fn());
     };
 
+    const gracefulCloseServer = (fn: () => void): void => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      server.closeIdleConnections?.();
+      const forceTimer = setTimeout(() => {
+        server.closeAllConnections?.();
+      }, 200);
+      forceTimer.unref?.();
+      server.close(() => {
+        clearTimeout(forceTimer);
+        fn();
+      });
+    };
+
     const fail = (err: Error): void => {
       if (settled) return;
       settled = true;
-      closeServerAndFinish(() => reject(err));
+      forceCloseServer(() => reject(err));
     };
 
     async function handleRequest(
@@ -271,10 +328,19 @@ function promptViaWeb(opts: PromptSecretOptions, timeoutMs: number): Promise<str
         rawBody = await readBoundedBody(req, MAX_BODY_BYTES);
       } catch (err) {
         if (err instanceof PayloadTooLargeError) {
-          sendResponse(res, 413, "text/plain; charset=utf-8", "Payload Too Large");
+          sendResponse(
+            res,
+            413,
+            "text/plain; charset=utf-8",
+            "Payload Too Large",
+            undefined,
+            { Connection: "close" }
+          );
           return;
         }
-        sendResponse(res, 400, "text/plain; charset=utf-8", "Bad Request");
+        if (!res.destroyed) {
+          sendResponse(res, 400, "text/plain; charset=utf-8", "Bad Request");
+        }
         return;
       }
 
@@ -378,7 +444,7 @@ function promptViaWeb(opts: PromptSecretOptions, timeoutMs: number): Promise<str
       const finalize = (): void => {
         if (finished) return;
         finished = true;
-        closeServerAndFinish(() => resolve(acceptedSecret));
+        gracefulCloseServer(() => resolve(acceptedSecret));
       };
 
       res.on("close", finalize);
@@ -388,7 +454,8 @@ function promptViaWeb(opts: PromptSecretOptions, timeoutMs: number): Promise<str
           200,
           "application/json; charset=utf-8",
           JSON.stringify({ ok: true }),
-          finalize
+          finalize,
+          { Connection: "close" }
         );
       } else {
         sendResponse(
@@ -396,7 +463,8 @@ function promptViaWeb(opts: PromptSecretOptions, timeoutMs: number): Promise<str
           200,
           "text/html; charset=utf-8",
           `<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>Received</title></head><body><p>Received. You may close this window.</p></body></html>`,
-          finalize
+          finalize,
+          { Connection: "close" }
         );
       }
     }
@@ -430,14 +498,29 @@ function promptViaWeb(opts: PromptSecretOptions, timeoutMs: number): Promise<str
   });
 }
 
-function readMaskedLine(promptText: string, timeoutMs: number): Promise<string> {
+export interface MaskedLineIo {
+  input: NodeJS.ReadableStream & {
+    isRaw?: boolean;
+    setRawMode?: (mode: boolean) => unknown;
+  };
+  output: NodeJS.WritableStream;
+}
+
+type EscapeState = "none" | "esc" | "csi" | "ss3";
+
+export function readMaskedLine(
+  promptText: string,
+  timeoutMs: number,
+  io?: MaskedLineIo
+): Promise<string> {
   return new Promise<string>((resolve, reject) => {
-    const stdin = process.stdin;
-    const stderr = process.stderr;
+    const stdin = io?.input ?? process.stdin;
+    const stderr = io?.output ?? process.stderr;
     const wasRaw = Boolean(stdin.isRaw);
     const decoder = new StringDecoder("utf8");
     let value = "";
     let done = false;
+    let escState: EscapeState = "none";
 
     const timer = setTimeout(() => {
       cleanup();
@@ -450,6 +533,9 @@ function readMaskedLine(promptText: string, timeoutMs: number): Promise<string> 
       done = true;
       clearTimeout(timer);
       stdin.off("data", onData);
+      stdin.off("end", onEnd);
+      stdin.off("close", onClose);
+      stdin.off("error", onError);
       if (typeof stdin.setRawMode === "function") {
         stdin.setRawMode(wasRaw);
       }
@@ -457,6 +543,7 @@ function readMaskedLine(promptText: string, timeoutMs: number): Promise<string> 
     };
 
     const finish = (err?: Error): void => {
+      if (done) return;
       cleanup();
       stderr.write("\n");
       if (err) {
@@ -466,10 +553,47 @@ function readMaskedLine(promptText: string, timeoutMs: number): Promise<string> 
       }
     };
 
+    const onEnd = (): void => {
+      finish();
+    };
+
+    const onClose = (): void => {
+      finish(new Error("Secret input stream closed"));
+    };
+
+    const onError = (err: Error): void => {
+      finish(err instanceof Error ? err : new Error(String(err)));
+    };
+
     const onData = (chunk: Buffer | string): void => {
       const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
       for (const ch of text) {
         if (done) return;
+        if (escState === "esc") {
+          if (ch === "[") {
+            escState = "csi";
+          } else if (ch === "O") {
+            escState = "ss3";
+          } else {
+            escState = "none";
+          }
+          continue;
+        }
+        if (escState === "csi") {
+          const code = ch.charCodeAt(0);
+          if (code >= 0x40 && code <= 0x7e) {
+            escState = "none";
+          }
+          continue;
+        }
+        if (escState === "ss3") {
+          escState = "none";
+          continue;
+        }
+        if (ch === "\x1b") {
+          escState = "esc";
+          continue;
+        }
         if (ch === "\x03") {
           finish(new Error("Secret prompt cancelled"));
           return;
@@ -496,6 +620,9 @@ function readMaskedLine(promptText: string, timeoutMs: number): Promise<string> 
     }
     stdin.resume();
     stdin.on("data", onData);
+    stdin.on("end", onEnd);
+    stdin.on("close", onClose);
+    stdin.on("error", onError);
   });
 }
 

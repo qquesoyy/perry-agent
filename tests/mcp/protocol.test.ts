@@ -572,7 +572,22 @@ test("StdioMcpServer.start() keeps stdout strictly JSON-RPC lines and sends diag
     );
     input.end();
 
-    await new Promise((r) => setTimeout(r, 80));
+    await new Promise<void>((resolve, reject) => {
+      const check = () => {
+        const count = stdoutData.split("\n").filter((l) => l.length > 0).length;
+        if (stdoutData.endsWith("\n") && count >= 3) {
+          clearTimeout(guard);
+          output.off("data", check);
+          resolve();
+        }
+      };
+      const guard = setTimeout(() => {
+        output.off("data", check);
+        reject(new Error(`Timed out waiting for 3 JSON-RPC lines; got: ${stdoutData}`));
+      }, 2_000);
+      output.on("data", check);
+      check();
+    });
 
     const lines = stdoutData.trim().split("\n").filter(Boolean);
     assert.equal(lines.length, 3);

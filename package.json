@@ -1,0 +1,33 @@
+{
+  "name": "perry-agent",
+  "version": "0.1.0",
+  "description": "Mobile-first, cloud-workspace-ready proactive personal assistant with an encrypted immutable Git vault for Antigravity, Claude Code, and OpenAI Codex.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "perry": "./dist/cli/index.js",
+    "perry-agent": "./dist/cli/index.js"
+  },
+  "files": [
+    "dist",
+    "assets",
+    "template",
+    "README.md",
+    "README.ru.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "bundle:workspace": "node scripts/build-workspace-bundle.mjs",
+    "test": "node --import tsx --test \"tests/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,270 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { generateMasterKey } from "../../src/vault/crypto.js";
+import {
+  assertNoSecretLeaks,
+  commitVaultChanges,
+  syncWorkspaceRepo,
+} from "../../src/vault/git-sync.js";
+
+const execFileAsync = promisify(execFile);
+
+async function git(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync("git", args, { cwd, encoding: "utf8" });
+  return stdout.trim();
+}
+
+async function initTempRepo(prefix: string): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  await git(dir, ["init", "-b", "main"]);
+  await git(dir, ["config", "user.name", "Perry Test"]);
+  await git(dir, ["config", "user.email", "test@example.invalid"]);
+  await git(dir, ["config", "commit.gpgsign", "false"]);
+  return dir;
+}
+
+async function writeVaultEvent(
+  repoDir: string,
+  kind: string,
+  uuid: string,
+  fileName: string,
+  content: Buffer
+): Promise<string> {
+  const fullPath = path.join(repoDir, "vault", "events", kind, uuid, fileName);
+  await mkdir(path.dirname(fullPath), { recursive: true });
+  await writeFile(fullPath, content);
+  return fullPath;
+}
+
+test("commitVaultChanges writes opaque UTC ISO commit messages with no millis or user text", async () => {
+  const repoDir = await initTempRepo("perry-git-opaque-");
+  try {
+    // Nothing to commit initially
+    assert.deepEqual(await commitVaultChanges(repoDir), { committed: false });
+
+    await writeVaultEvent(
+      repoDir,
+      "task",
+      "uuid-1",
+      "1700000000-aaaa1111.enc",
+      Buffer.from([1, 2, 3, 4])
+    );
+
+    const fixedDate = new Date("2026-12-22T09:15:04.789Z");
+    const result = await commitVaultChanges(repoDir, fixedDate);
+    assert.equal(result.committed, true);
+    assert.equal(result.message, "perry: sync 2026-12-22T09:15:04Z");
+    assert.match(result.message!, /^perry: sync \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+    assert.equal(result.sha, await git(repoDir, ["rev-parse", "HEAD"]));
+    assert.equal(await git(repoDir, ["log", "-1", "--format=%s"]), result.message);
+
+    // Second call with no new changes returns committed: false
+    assert.deepEqual(await commitVaultChanges(repoDir), { committed: false });
+  } finally {
+    await rm(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("assertNoSecretLeaks and commitVaultChanges block .env, *.key, and perry_v1_* blobs", async () => {
+  const repoDir = await initTempRepo("perry-git-leaks-");
+  const secretKey = generateMasterKey();
+  try {
+    // Seed an initial valid commit so we can assert HEAD stays unchanged
+    await writeVaultEvent(
+      repoDir,
+      "note",
+      "uuid-0",
+      "1700000000-00000001.enc",
+      Buffer.from([1, 2, 3])
+    );
+    const seed = await commitVaultChanges(repoDir, new Date("2026-12-22T00:00:00Z"));
+    assert.equal(seed.committed, true);
+    const baseSha = await git(repoDir, ["rev-parse", "HEAD"]);
+
+    // 1. Staged .env file is blocked before commit
+    await writeFile(path.join(repoDir, ".env"), "FOO=bar\n", "utf8");
+    await git(repoDir, ["add", "--", ".env"]);
+    await assert.rejects(() => assertNoSecretLeaks(repoDir), /\.env/);
+    await assert.rejects(() => commitVaultChanges(repoDir), /\.env/);
+    assert.equal(await git(repoDir, ["rev-parse", "HEAD"]), baseSha);
+    await git(repoDir, ["reset", "HEAD", "--", ".env"]);
+
+    // 2. Staged .env.local and *.key files are blocked
+    await writeFile(path.join(repoDir, ".env.local"), "FOO=baz\n", "utf8");
+    await git(repoDir, ["add", "--", ".env.local"]);
+    await assert.rejects(() => assertNoSecretLeaks(repoDir), /\.env\.local/);
+    await git(repoDir, ["reset", "HEAD", "--", ".env.local"]);
+
+    await writeFile(path.join(repoDir, "backup.key"), "not-even-a-real-key\n", "utf8");
+    await git(repoDir, ["add", "--", "backup.key"]);
+    await assert.rejects(() => assertNoSecretLeaks(repoDir), /backup\.key/);
+    await git(repoDir, ["reset", "HEAD", "--", "backup.key"]);
+
+    // 3. Staged file containing perry_v1_* token is blocked without printing the token
+    const leakFile = path.join(repoDir, "vault", "events", "note", "uuid-1", "leak.enc");
+    await mkdir(path.dirname(leakFile), { recursive: true });
+    await writeFile(leakFile, `oops ${secretKey}\n`, "utf8");
+    await assert.rejects(
+      () => commitVaultChanges(repoDir),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /leak\.enc/);
+        assert.equal(err.message.includes(secretKey), false);
+        return true;
+      }
+    );
+    assert.equal(await git(repoDir, ["rev-parse", "HEAD"]), baseSha);
+    await git(repoDir, ["reset", "HEAD", "--", "vault/events/note/uuid-1/leak.enc"]);
+    await rm(leakFile);
+
+    // 4. Deleting a previously tracked .env file is allowed
+    const trackedEnv = path.join(repoDir, ".env.old");
+    await writeFile(trackedEnv, "OLD=1\n", "utf8");
+    await git(repoDir, ["add", "--", ".env.old"]);
+    await git(repoDir, ["commit", "--no-verify", "-m", "seed tracked env"]);
+    await git(repoDir, ["rm", "--", ".env.old"]);
+    await assertNoSecretLeaks(repoDir);
+  } finally {
+    await rm(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("syncWorkspaceRepo syncs concurrent append-only writes across two clones with zero conflicts", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-git-sync-"));
+  const originDir = path.join(root, "origin.git");
+  const cloneA = path.join(root, "clone-a");
+  const cloneB = path.join(root, "clone-b");
+  try {
+    await git(root, ["init", "--bare", "-b", "main", originDir]);
+    await git(root, ["clone", originDir, cloneA]);
+    await git(cloneA, ["config", "user.name", "Clone A"]);
+    await git(cloneA, ["config", "user.email", "a@example.invalid"]);
+    await git(cloneA, ["config", "commit.gpgsign", "false"]);
+
+    // Seed initial commit and push with upstream tracking
+    await writeVaultEvent(
+      cloneA,
+      "profile",
+      "uuid-seed",
+      "1700000000-00000000.enc",
+      Buffer.from("seed")
+    );
+    await commitVaultChanges(cloneA, new Date("2026-12-22T01:00:00Z"));
+    await git(cloneA, ["push", "-u", "origin", "main"]);
+
+    await git(root, ["clone", originDir, cloneB]);
+    await git(cloneB, ["config", "user.name", "Clone B"]);
+    await git(cloneB, ["config", "user.email", "b@example.invalid"]);
+    await git(cloneB, ["config", "commit.gpgsign", "false"]);
+
+    // Concurrent immutable append-only writes to the SAME record UUID
+    const fileA = await writeVaultEvent(
+      cloneA,
+      "task",
+      "shared-uuid",
+      "1700000001-aaaa1111.enc",
+      Buffer.from("from-a")
+    );
+    const fileB = await writeVaultEvent(
+      cloneB,
+      "task",
+      "shared-uuid",
+      "1700000002-bbbb2222.enc",
+      Buffer.from("from-b")
+    );
+
+    const resA = await syncWorkspaceRepo(cloneA);
+    assert.deepEqual(resA, { pulled: true, committed: true, pushed: true });
+
+    const resB = await syncWorkspaceRepo(cloneB);
+    assert.deepEqual(resB, { pulled: true, committed: true, pushed: true });
+
+    const resA2 = await syncWorkspaceRepo(cloneA);
+    assert.deepEqual(resA2, { pulled: true, committed: false, pushed: true });
+
+    // Both clones contain both immutable event files intact
+    assert.equal(
+      (await readFile(fileA.replace(cloneA, cloneB))).toString("utf8"),
+      "from-a"
+    );
+    assert.equal(
+      (await readFile(fileB.replace(cloneB, cloneA))).toString("utf8"),
+      "from-b"
+    );
+
+    // Every commit message in origin matches opaque UTC format
+    const subjects = (await git(originDir, ["log", "--format=%s"])).split("\n");
+    assert.ok(subjects.length >= 3);
+    for (const subject of subjects) {
+      assert.match(subject, /^perry: sync \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("syncWorkspaceRepo handles no-remote, no-upstream, and pull/push flags cleanly", async () => {
+  const localOnly = await initTempRepo("perry-git-local-");
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-git-noupstream-"));
+  const originDir = path.join(root, "origin.git");
+  const noUpstream = path.join(root, "work");
+  try {
+    // No remote configured
+    await writeVaultEvent(
+      localOnly,
+      "note",
+      "uuid-local",
+      "1700000000-11111111.enc",
+      Buffer.from("local")
+    );
+    assert.deepEqual(await syncWorkspaceRepo(localOnly), {
+      pulled: false,
+      committed: true,
+      pushed: false,
+    });
+
+    // Remote exists, no upstream tracking branch configured yet
+    await git(root, ["init", "--bare", "-b", "main", originDir]);
+    await git(root, ["clone", originDir, noUpstream]);
+    await git(noUpstream, ["config", "user.name", "No Upstream"]);
+    await git(noUpstream, ["config", "user.email", "nu@example.invalid"]);
+    await git(noUpstream, ["config", "commit.gpgsign", "false"]);
+    await writeVaultEvent(
+      noUpstream,
+      "note",
+      "uuid-nu",
+      "1700000001-22222222.enc",
+      Buffer.from("nu")
+    );
+    assert.deepEqual(await syncWorkspaceRepo(noUpstream), {
+      pulled: false,
+      committed: true,
+      pushed: false,
+    });
+
+    // Explicit pull: false, push: false
+    await writeVaultEvent(
+      noUpstream,
+      "note",
+      "uuid-nu2",
+      "1700000002-33333333.enc",
+      Buffer.from("nu2")
+    );
+    assert.deepEqual(
+      await syncWorkspaceRepo(noUpstream, { pull: false, push: false }),
+      {
+        pulled: false,
+        committed: true,
+        pushed: false,
+      }
+    );
+  } finally {
+    await rm(localOnly, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});

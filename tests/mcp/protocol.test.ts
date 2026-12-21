@@ -104,6 +104,12 @@ test("static schema audit: exact 15 tools, zero secret/key props, trust cannot l
   assert.deepEqual(actionSchema.enum, ["check", "list_policies", "tighten"]);
   assert.ok(!(actionSchema.enum as string[]).includes("loosen"));
   assert.ok(!(actionSchema.enum as string[]).includes("set_policy"));
+
+  const transcriptsTool = MCP_TOOL_DEFINITIONS.find((t) => t.name === "perry_transcripts");
+  assert.ok(transcriptsTool);
+  const transcriptProps = Object.keys(transcriptsTool.inputSchema.properties);
+  assert.ok(!transcriptProps.includes("purge_source"));
+  assert.ok(!transcriptProps.includes("confirmed_purge"));
 });
 
 test("StdioMcpServer handles initialize, notifications, ping, tools/list, tools/call, and JSON-RPC errors", async () => {
@@ -458,6 +464,80 @@ test("dispatchMcpTool exercises remaining 12 tools cleanly", async () => {
       ritual_type: "morning",
     });
     assert.equal(runs.length, 1);
+  });
+});
+
+test("dispatchMcpTool enforces additionalProperties: false, profile.patch validation, and forbids transcript purge", async () => {
+  await withTempEngine(async ({ engine }) => {
+    const server = new StdioMcpServer(engine);
+    const callRaw = async (name: string, args: Record<string, unknown>) => {
+      const raw = await server.handleMessage(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        })
+      );
+      assert.ok(raw);
+      return JSON.parse(raw).result as { isError: boolean; content: { text: string }[] };
+    };
+
+    // perry_profile.patch rejects unknown keys and wrong field types
+    for (const badPatch of [
+      { vault_key: "perry_v1_" + "A".repeat(43) },
+      { password: "secret-password" },
+      { roles: 123 },
+      { roles: ["valid", 42] },
+      { user_name: 99 },
+    ]) {
+      const res = await callRaw("perry_profile", { action: "patch", patch: badPatch });
+      assert.equal(res.isError, true, `Expected error for patch ${JSON.stringify(badPatch)}`);
+    }
+    const profileAfter = await callRaw("perry_profile", { action: "get" });
+    assert.equal(profileAfter.isError, false);
+    const profileObj = JSON.parse(profileAfter.content[0].text) as Record<string, unknown>;
+    assert.equal("vault_key" in profileObj, false);
+    assert.equal("password" in profileObj, false);
+    assert.equal("roles" in profileObj, false);
+    assert.equal("user_name" in profileObj, false);
+
+    // Unknown top-level arguments rejected on all tools
+    const briefingWithPassword = await callRaw("perry_session_briefing", {
+      password: "should-not-be-allowed",
+    });
+    assert.equal(briefingWithPassword.isError, true);
+    assert.match(briefingWithPassword.content[0].text, /unexpected property "password"/i);
+
+    const trustWithLoosen = await callRaw("perry_trust", {
+      action: "list_policies",
+      loosen: true,
+    });
+    assert.equal(trustWithLoosen.isError, true);
+    assert.match(trustWithLoosen.content[0].text, /unexpected property "loosen"/i);
+
+    // Nested meetings item rejects unknown properties
+    const commsBadMeeting = await callRaw("perry_comms_snapshot", {
+      action: "save",
+      meetings: [{ title: "Standup", start_at: "2026-12-22T09:00:00Z", extra: "nope" }],
+    });
+    assert.equal(commsBadMeeting.isError, true);
+    assert.match(commsBadMeeting.content[0].text, /unexpected property "extra"/i);
+
+    // perry_transcripts rejects purge_source and confirmed_purge
+    const purgeSource = await callRaw("perry_transcripts", {
+      action: "sync",
+      purge_source: true,
+    });
+    assert.equal(purgeSource.isError, true);
+    assert.match(purgeSource.content[0].text, /unexpected property "purge_source"/i);
+
+    const confirmedPurge = await callRaw("perry_transcripts", {
+      action: "sync",
+      confirmed_purge: true,
+    });
+    assert.equal(confirmedPurge.isError, true);
+    assert.match(confirmedPurge.content[0].text, /unexpected property "confirmed_purge"/i);
   });
 });
 

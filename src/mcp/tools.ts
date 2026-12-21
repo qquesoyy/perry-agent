@@ -309,7 +309,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "perry_transcripts",
-    description: "Sync, search, or retrieve normalized cross-platform transcript digests.",
+    description: "Sync (non-destructively), search, or retrieve normalized cross-platform transcript digests.",
     inputSchema: {
       type: "object",
       properties: {
@@ -317,8 +317,6 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
         scope: { type: "string", enum: [...TRANSCRIPT_SCOPES] },
         approved_personal_dirs: { type: "array", items: { type: "string" } },
         since_ms: { type: "number" },
-        purge_source: { type: "boolean" },
-        confirmed_purge: { type: "boolean" },
         query: { type: "string" },
         platform: { type: "string", enum: [...PLATFORMS] },
         limit: { type: "number" },
@@ -461,6 +459,65 @@ function requirePlainObject(
   return value;
 }
 
+const TOOL_BY_NAME = new Map<string, McpToolDefinition>(
+  MCP_TOOL_DEFINITIONS.map((tool) => [tool.name, tool])
+);
+
+const PROFILE_PATCH_ALLOWED_KEYS = new Set([
+  "assistant_name",
+  "user_name",
+  "language",
+  "timezone",
+  "tone",
+  "roles",
+  "daily_rhythm",
+  "notes",
+]);
+
+const MEETING_ALLOWED_KEYS = new Set([
+  "title",
+  "start_at",
+  "end_at",
+  "location",
+  "attendees",
+]);
+
+function assertAllowedKeys(
+  obj: Record<string, unknown>,
+  allowedKeys: ReadonlySet<string> | Record<string, unknown>,
+  label: string
+): void {
+  for (const key of Object.keys(obj)) {
+    const allowed =
+      allowedKeys instanceof Set
+        ? allowedKeys.has(key)
+        : Object.prototype.hasOwnProperty.call(allowedKeys, key);
+    if (!allowed) {
+      throw new Error(`Unexpected property "${key}" in ${label}`);
+    }
+  }
+}
+
+function parseProfilePatch(rawPatch: Record<string, unknown>): Record<string, unknown> {
+  assertAllowedKeys(rawPatch, PROFILE_PATCH_ALLOWED_KEYS, "perry_profile.patch");
+  const clean: Record<string, unknown> = {};
+  for (const field of [
+    "assistant_name",
+    "user_name",
+    "language",
+    "timezone",
+    "tone",
+    "daily_rhythm",
+    "notes",
+  ] as const) {
+    const val = optionalString(rawPatch, field);
+    if (val !== undefined) clean[field] = val;
+  }
+  const roles = optionalStringArray(rawPatch, "roles");
+  if (roles !== undefined) clean.roles = roles;
+  return clean;
+}
+
 function optionalMeetings(args: Record<string, unknown>) {
   const value = args.meetings;
   if (value === undefined) return undefined;
@@ -471,6 +528,7 @@ function optionalMeetings(args: Record<string, unknown>) {
     if (!isPlainObject(item)) {
       throw new Error("Each meeting must be an object");
     }
+    assertAllowedKeys(item, MEETING_ALLOWED_KEYS, "perry_comms_snapshot.meetings[]");
     const title = requireString(item, "title");
     const start_at = requireString(item, "start_at");
     const end_at = optionalString(item, "end_at");
@@ -495,9 +553,14 @@ export async function dispatchMcpTool(
   name: string,
   rawArgs: Record<string, unknown>
 ): Promise<unknown> {
+  const toolDef = TOOL_BY_NAME.get(name);
+  if (!toolDef) {
+    throw new Error(`Unknown tool: ${name}`);
+  }
   if (!isPlainObject(rawArgs)) {
     throw new Error(`Tool arguments for ${name} must be an object`);
   }
+  assertAllowedKeys(rawArgs, toolDef.inputSchema.properties, name);
   const args = rawArgs;
 
   switch (name) {
@@ -507,7 +570,9 @@ export async function dispatchMcpTool(
     case "perry_profile": {
       const action = requireString(args, "action");
       if (action === "get") return engine.profile.get();
-      if (action === "patch") return engine.profile.patch(requirePlainObject(args, "patch"));
+      if (action === "patch") {
+        return engine.profile.patch(parseProfilePatch(requirePlainObject(args, "patch")));
+      }
       return invalidAction(name, action);
     }
 
@@ -784,8 +849,6 @@ export async function dispatchMcpTool(
           scope: optionalEnum(args, "scope", TRANSCRIPT_SCOPES),
           approvedPersonalDirs: optionalStringArray(args, "approved_personal_dirs"),
           sinceMs: optionalNumber(args, "since_ms"),
-          purgeSource: optionalBoolean(args, "purge_source"),
-          confirmedPurge: optionalBoolean(args, "confirmed_purge"),
         });
       }
       if (action === "search") {

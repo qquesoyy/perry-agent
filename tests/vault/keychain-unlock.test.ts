@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm, stat, writeFile, chmod } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, rm, stat, symlink, writeFile, chmod } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -8,9 +8,11 @@ import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
 import {
   resolveMasterKey,
   createPlatformKeychain,
+  splitCommandArgs,
   type KeychainBackend,
 } from "../../src/vault/keychain.js";
 import {
+  defaultUnlockSocketPath,
   startUnlockAgent,
   queryUnlockAgent,
 } from "../../src/vault/unlock-agent.js";
@@ -302,4 +304,52 @@ test("unlock agent rejects active duplicate socket and regular file, cleans stal
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("unlock agent validates parent directory permissions and ignores relative XDG_RUNTIME_DIR", async () => {
+  const dir = await makeTempDir("perry-unlock-dir-");
+  const masterKey = generateMasterKey();
+  try {
+    if (process.platform !== "win32") {
+      // Relative XDG_RUNTIME_DIR must be ignored so sockets never land in the repo cwd
+      const fromRelative = defaultUnlockSocketPath({ XDG_RUNTIME_DIR: "relative/runtime" });
+      assert.equal(path.isAbsolute(fromRelative), true);
+      assert.equal(fromRelative.includes("relative"), false);
+      assert.equal(
+        defaultUnlockSocketPath({ XDG_RUNTIME_DIR: "/run/user/1000" }),
+        path.join("/run/user/1000", "perry-agent", "unlock.sock")
+      );
+
+      // Existing group/world-accessible parent dir must be rejected without chmod-ing it
+      const openDir = path.join(dir, "open");
+      await mkdir(openDir, { mode: 0o755 });
+      await chmod(openDir, 0o755);
+      await assert.rejects(() =>
+        startUnlockAgent(masterKey, { socketPath: path.join(openDir, "unlock.sock") })
+      );
+      assert.equal((await stat(openDir)).mode & 0o777, 0o755);
+
+      // Symlink parent dir must be rejected
+      const realDir = path.join(dir, "real");
+      await mkdir(realDir, { mode: 0o700 });
+      const linkDir = path.join(dir, "link");
+      await symlink(realDir, linkDir);
+      await assert.rejects(() =>
+        startUnlockAgent(masterKey, { socketPath: path.join(linkDir, "unlock.sock") })
+      );
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("splitCommandArgs preserves unquoted Windows backslashes on win32", () => {
+  assert.deepEqual(splitCommandArgs("C:\\Tools\\get-key.cmd --flag", "win32"), [
+    "C:\\Tools\\get-key.cmd",
+    "--flag",
+  ]);
+  assert.deepEqual(splitCommandArgs("/usr/bin/tool foo\\ bar", "linux"), [
+    "/usr/bin/tool",
+    "foo bar",
+  ]);
 });

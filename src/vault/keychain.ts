@@ -82,7 +82,10 @@ async function findExecutable(name: string, env: NodeJS.ProcessEnv = process.env
   return false;
 }
 
-function splitCommandArgs(command: string): string[] {
+export function splitCommandArgs(
+  command: string,
+  platform: NodeJS.Platform = process.platform
+): string[] {
   const args: string[] = [];
   let current = "";
   let inToken = false;
@@ -130,7 +133,7 @@ function splitCommandArgs(command: string): string[] {
       quote = ch;
       continue;
     }
-    if (ch === "\\") {
+    if (ch === "\\" && platform !== "win32") {
       if (i + 1 >= command.length) {
         throw new Error("PERRY_AGENT_KEY_CMD has a trailing escape character");
       }

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -265,6 +265,104 @@ test("syncWorkspaceRepo handles no-remote, no-upstream, and pull/push flags clea
     );
   } finally {
     await rm(localOnly, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("commitVaultChanges leaves unrelated safe staged files out of perry: sync commits", async () => {
+  const repoDir = await initTempRepo("perry-git-scope-");
+  try {
+    await writeVaultEvent(
+      repoDir,
+      "note",
+      "uuid-seed",
+      "1700000000-00000001.enc",
+      Buffer.from("seed")
+    );
+    const seed = await commitVaultChanges(repoDir, new Date("2026-12-22T00:00:00Z"));
+    assert.equal(seed.committed, true);
+    const baseSha = await git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Safe unrelated file staged with no vault/ changes -> no commit, stays staged
+    await writeFile(path.join(repoDir, "notes.txt"), "unrelated work\n", "utf8");
+    await git(repoDir, ["add", "--", "notes.txt"]);
+    assert.deepEqual(await commitVaultChanges(repoDir), { committed: false });
+    assert.equal(await git(repoDir, ["rev-parse", "HEAD"]), baseSha);
+    assert.equal(await git(repoDir, ["diff", "--cached", "--name-only"]), "notes.txt");
+
+    // Adding a vault event commits only vault/ while keeping notes.txt staged
+    await writeVaultEvent(
+      repoDir,
+      "task",
+      "uuid-2",
+      "1700000001-00000002.enc",
+      Buffer.from("vault-only")
+    );
+    const result = await commitVaultChanges(repoDir, new Date("2026-12-22T00:01:00Z"));
+    assert.equal(result.committed, true);
+    assert.equal(
+      await git(repoDir, ["show", "--name-only", "--format=", "HEAD"]),
+      "vault/events/task/uuid-2/1700000001-00000002.enc"
+    );
+    assert.equal(await git(repoDir, ["diff", "--cached", "--name-only"]), "notes.txt");
+  } finally {
+    await rm(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("syncWorkspaceRepo aborts rebase on pull conflict so repo is not left mid-rebase", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-git-conflict-"));
+  const originDir = path.join(root, "origin.git");
+  const cloneA = path.join(root, "clone-a");
+  const cloneB = path.join(root, "clone-b");
+  try {
+    await git(root, ["init", "--bare", "-b", "main", originDir]);
+    await git(root, ["clone", originDir, cloneA]);
+    await git(cloneA, ["config", "user.name", "Clone A"]);
+    await git(cloneA, ["config", "user.email", "a@example.invalid"]);
+    await git(cloneA, ["config", "commit.gpgsign", "false"]);
+
+    await writeFile(path.join(cloneA, "shared.txt"), "line1\n", "utf8");
+    await git(cloneA, ["add", "--", "shared.txt"]);
+    await git(cloneA, ["commit", "-m", "seed shared"]);
+    await git(cloneA, ["push", "-u", "origin", "main"]);
+
+    await git(root, ["clone", originDir, cloneB]);
+    await git(cloneB, ["config", "user.name", "Clone B"]);
+    await git(cloneB, ["config", "user.email", "b@example.invalid"]);
+    await git(cloneB, ["config", "commit.gpgsign", "false"]);
+
+    // Conflicting edit from Clone A pushed to origin
+    await writeFile(path.join(cloneA, "shared.txt"), "from-a\n", "utf8");
+    await git(cloneA, ["add", "--", "shared.txt"]);
+    await git(cloneA, ["commit", "-m", "update a"]);
+    await git(cloneA, ["push"]);
+
+    // Conflicting local commit + pending vault event in Clone B
+    await writeFile(path.join(cloneB, "shared.txt"), "from-b\n", "utf8");
+    await git(cloneB, ["add", "--", "shared.txt"]);
+    await git(cloneB, ["commit", "-m", "update b"]);
+    await writeVaultEvent(
+      cloneB,
+      "note",
+      "uuid-conflict",
+      "1700000003-cccc3333.enc",
+      Buffer.from("vault-change")
+    );
+
+    await assert.rejects(() => syncWorkspaceRepo(cloneB));
+
+    const rebaseMerge = path.resolve(
+      cloneB,
+      await git(cloneB, ["rev-parse", "--git-path", "rebase-merge"])
+    );
+    const rebaseApply = path.resolve(
+      cloneB,
+      await git(cloneB, ["rev-parse", "--git-path", "rebase-apply"])
+    );
+    await assert.rejects(() => access(rebaseMerge));
+    await assert.rejects(() => access(rebaseApply));
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

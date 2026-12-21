@@ -34,7 +34,11 @@ export function defaultUnlockSocketPath(env: NodeJS.ProcessEnv = process.env): s
     return `\\\\.\\pipe\\perry-agent-unlock-${user}`;
   }
   const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
-  if (env.XDG_RUNTIME_DIR && env.XDG_RUNTIME_DIR.length > 0) {
+  if (
+    env.XDG_RUNTIME_DIR &&
+    env.XDG_RUNTIME_DIR.length > 0 &&
+    path.isAbsolute(env.XDG_RUNTIME_DIR)
+  ) {
     return path.join(env.XDG_RUNTIME_DIR, "perry-agent", "unlock.sock");
   }
   return path.join(os.tmpdir(), `perry-agent-${uid}`, "unlock.sock");
@@ -60,9 +64,18 @@ async function prepareSocketPath(socketPath: string): Promise<void> {
   if (isNamedPipe(socketPath)) return;
 
   const parentDir = path.dirname(socketPath);
-  const created = await mkdir(parentDir, { recursive: true, mode: 0o700 });
-  if (created !== undefined) {
-    await chmod(parentDir, 0o700);
+  await mkdir(parentDir, { recursive: true, mode: 0o700 });
+  const parentStat = await lstat(parentDir);
+  if (!parentStat.isDirectory()) {
+    throw new Error(`Unlock agent socket parent path is not a real directory: ${parentDir}`);
+  }
+  if (typeof process.getuid === "function" && parentStat.uid !== process.getuid()) {
+    throw new Error(`Unlock agent socket parent directory is not owned by current user: ${parentDir}`);
+  }
+  if (process.platform !== "win32" && (parentStat.mode & 0o077) !== 0) {
+    throw new Error(
+      `Unlock agent socket parent directory must not be accessible to group/others: ${parentDir}`
+    );
   }
 
   let existing;

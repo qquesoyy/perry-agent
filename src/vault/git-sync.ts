@@ -14,6 +14,7 @@ function execGitBuffer(repoDir: string, args: string[]): Promise<Buffer> {
       args,
       {
         cwd: repoDir,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
         encoding: "buffer",
         maxBuffer: MAX_BLOB_BUFFER,
         timeout: GIT_TIMEOUT_MS,
@@ -93,13 +94,25 @@ export async function commitVaultChanges(
 
   await assertNoSecretLeaks(repoDir);
 
+  const vaultStagedRaw = await execGitText(repoDir, [
+    "diff",
+    "--cached",
+    "--name-only",
+    "-z",
+    "--",
+    "vault/",
+  ]);
+  if (vaultStagedRaw.split("\0").every((entry) => entry.length === 0)) {
+    return { committed: false };
+  }
+
   const isoUtcNoMillis = now.toISOString().replace(/\.\d{3}Z$/, "Z");
   const message = `perry: sync ${isoUtcNoMillis}`;
   if (!COMMIT_MESSAGE_REGEX.test(message)) {
     throw new Error("Generated commit message failed opaque format check");
   }
 
-  await execGitBuffer(repoDir, ["commit", "-m", message]);
+  await execGitBuffer(repoDir, ["commit", "-m", message, "--", "vault/"]);
   const sha = (await execGitText(repoDir, ["rev-parse", "HEAD"])).trim();
   return { committed: true, message, sha };
 }
@@ -142,8 +155,13 @@ export async function syncWorkspaceRepo(
   let pushed = false;
 
   if (wantPull) {
-    await execGitBuffer(repoDir, ["pull", "--rebase"]);
-    pulled = true;
+    try {
+      await execGitBuffer(repoDir, ["pull", "--rebase"]);
+      pulled = true;
+    } catch (err) {
+      await execGitBuffer(repoDir, ["rebase", "--abort"]).catch(() => {});
+      throw err;
+    }
   }
   if (wantPush) {
     await execGitBuffer(repoDir, ["push"]);

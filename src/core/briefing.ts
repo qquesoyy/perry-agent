@@ -193,12 +193,17 @@ export async function buildSessionBriefing(
   const urgentEnvs = taskEnvs.filter((env) =>
     isUrgentTask(env.data, localDate, nowMs, timeZone)
   );
+  const parseDueMs = (dueAt?: string): number => {
+    if (!dueAt) return Number.POSITIVE_INFINITY;
+    const ms = Date.parse(dueAt);
+    return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
+  };
   urgentEnvs.sort((a, b) => {
     const prioA = PRIORITY_RANK[a.data.priority ?? "normal"];
     const prioB = PRIORITY_RANK[b.data.priority ?? "normal"];
     if (prioA !== prioB) return prioA - prioB;
-    const dueA = a.data.due_at ? Date.parse(a.data.due_at) : Number.POSITIVE_INFINITY;
-    const dueB = b.data.due_at ? Date.parse(b.data.due_at) : Number.POSITIVE_INFINITY;
+    const dueA = parseDueMs(a.data.due_at);
+    const dueB = parseDueMs(b.data.due_at);
     if (dueA !== dueB) return dueA - dueB;
     return b.timestamp_ms - a.timestamp_ms;
   });

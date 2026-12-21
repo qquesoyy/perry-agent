@@ -184,3 +184,49 @@ test("approval lifecycle is append-only and preserves pending history in auditLo
     assert.equal(limited[0].status, "executed");
   });
 });
+
+test("concurrent recordOutcome serializes per approvalId so exactly one outcome wins", async () => {
+  await withTempStore(async (store, trust) => {
+    const req = await trust.requestApproval({
+      category: "comms_send",
+      action: "Send invoice",
+      preview: "Send invoice to client",
+    });
+
+    const results = await Promise.allSettled([
+      trust.recordOutcome(req.approval_id, "executed", "first"),
+      trust.recordOutcome(req.approval_id, "declined", "second"),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+
+    const history = await store.getHistory<ApprovalRecord>("approval", req.approval_id);
+    assert.equal(history.length, 2);
+    assert.equal(history[0].data.status, "pending");
+    assert.equal(history[1].data.status, fulfilled[0].value.status);
+
+    const trail = await trust.auditLog();
+    assert.equal(trail.length, 2);
+  });
+});
+
+test("auditLog handles more than one concurrency batch without losing events", async () => {
+  await withTempStore(async (_store, trust) => {
+    const count = 20;
+    for (let i = 0; i < count; i += 1) {
+      const req = await trust.requestApproval({
+        category: "file_delete",
+        action: `Delete temp ${i}`,
+        preview: `Preview ${i}`,
+      });
+      if (i % 2 === 0) {
+        await trust.recordOutcome(req.approval_id, "executed");
+      }
+    }
+    const trail = await trust.auditLog();
+    assert.equal(trail.length, 30);
+  });
+});

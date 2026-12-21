@@ -55,6 +55,8 @@ const VALID_RITUAL_TYPES = new Set<RitualType>([
   "reminders",
 ]);
 const SAFE_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HH_MM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -141,8 +143,8 @@ function sanitizeRecord<T extends Record<string, unknown>>(obj: T): Partial<T> {
 
 function resolveRecordId(providedId?: string): string {
   if (providedId === undefined) return randomUUID();
-  if (typeof providedId !== "string" || !SAFE_ID_REGEX.test(providedId)) {
-    throw new Error("Invalid record id: must be a safe opaque identifier");
+  if (typeof providedId !== "string" || !UUID_REGEX.test(providedId)) {
+    throw new Error("Invalid record id: must be a valid UUID");
   }
   return providedId;
 }
@@ -213,20 +215,33 @@ export class PerryEngine {
     opts?: TranscriptSyncOptions
   ) => Promise<TranscriptSyncResult>;
   private readonly sendNotificationDep?: (input: NotifyInput) => Promise<NotifyResult>;
+  private commitChain: Promise<void> = Promise.resolve();
 
   constructor(store: VaultStore, trust: TrustManager, deps?: PerryEngineDeps) {
     this.store = store;
     this.trustManager = trust;
     this.autoCommit = deps?.autoCommit === true;
     this.repoDir = deps?.repoDir;
+    if (
+      this.autoCommit &&
+      (typeof this.repoDir !== "string" || this.repoDir.trim().length === 0)
+    ) {
+      throw new Error(
+        "PerryEngine requires a non-empty repoDir when autoCommit is true"
+      );
+    }
     this.syncTranscriptsDep = deps?.syncTranscripts;
     this.sendNotificationDep = deps?.sendNotification;
   }
 
   private async afterWrite(): Promise<void> {
-    if (this.autoCommit && this.repoDir) {
-      await commitVaultChanges(this.repoDir);
-    }
+    if (!this.autoCommit || !this.repoDir) return;
+    const repoDir = this.repoDir;
+    const next = this.commitChain.then(async () => {
+      await commitVaultChanges(repoDir);
+    });
+    this.commitChain = next.catch(() => {});
+    await next;
   }
 
   async sessionBriefing(now: Date = new Date()): Promise<SessionBriefing> {
@@ -348,7 +363,13 @@ export class PerryEngine {
       input: { id?: string } & MemoryData
     ): Promise<VaultEventEnvelope<MemoryData>> => {
       const id = resolveRecordId(input.id);
+      const existing =
+        input.id !== undefined
+          ? await this.store.get<MemoryData>("memory", id)
+          : null;
+      const base = existing?.data;
       const data: MemoryData = {
+        ...base,
         topic: assertNonEmpty(input.topic, "topic"),
         content: assertNonEmpty(input.content, "content"),
         ...(input.tags !== undefined ? { tags: input.tags } : {}),
@@ -408,6 +429,9 @@ export class PerryEngine {
       }
     ): Promise<VaultEventEnvelope<TaskData>> => {
       const id = resolveRecordId(input.id);
+      if (input.due_at !== undefined && !Number.isFinite(Date.parse(input.due_at))) {
+        throw new Error("Invalid due_at timestamp");
+      }
       const existing =
         input.id !== undefined
           ? await this.store.get<TaskData>("task", id)
@@ -528,10 +552,16 @@ export class PerryEngine {
       }
     ): Promise<VaultEventEnvelope<GoalData>> => {
       const id = resolveRecordId(input.id);
+      const existing =
+        input.id !== undefined
+          ? await this.store.get<GoalData>("goal", id)
+          : null;
+      const base = existing?.data;
       const data: GoalData = {
+        ...base,
         title: assertNonEmpty(input.title, "title"),
         area: input.area,
-        status: input.status ?? "active",
+        status: input.status ?? base?.status ?? "active",
         ...(input.target_date !== undefined ? { target_date: input.target_date } : {}),
         ...(input.progress !== undefined ? { progress: input.progress } : {}),
         ...(input.notes !== undefined ? { notes: input.notes } : {}),
@@ -569,7 +599,12 @@ export class PerryEngine {
 
       const completed_tasks = tasks.filter((env) => {
         if (env.data.status !== "completed" || !env.data.completed_at) return false;
-        const doneDate = env.data.completed_at.slice(0, 10);
+        const doneMs = Date.parse(env.data.completed_at);
+        if (!Number.isFinite(doneMs)) return false;
+        const doneDate = getLocalDateAndTime(
+          new Date(doneMs),
+          profile.timezone
+        ).localDate;
         return doneDate >= weekStart && doneDate <= weekEnd;
       });
       const open_tasks = tasks.filter((env) => env.data.status !== "completed");
@@ -604,9 +639,15 @@ export class PerryEngine {
       }
     ): Promise<VaultEventEnvelope<ResearchData>> => {
       const id = resolveRecordId(input.id);
+      const existing =
+        input.id !== undefined
+          ? await this.store.get<ResearchData>("research", id)
+          : null;
+      const base = existing?.data;
       const data: ResearchData = {
+        ...base,
         title: assertNonEmpty(input.title, "title"),
-        status: input.status ?? "active",
+        status: input.status ?? base?.status ?? "active",
         ...(input.query !== undefined ? { query: input.query } : {}),
         ...(input.findings !== undefined ? { findings: input.findings } : {}),
         ...(input.urls !== undefined ? { urls: input.urls } : {}),
@@ -641,14 +682,21 @@ export class PerryEngine {
       }
     ): Promise<VaultEventEnvelope<FileRefData>> => {
       const id = resolveRecordId(input.id);
+      const existing =
+        input.id !== undefined
+          ? await this.store.get<FileRefData>("file_ref", id)
+          : null;
+      const base = existing?.data;
       const data: FileRefData = {
+        ...base,
         path: assertNonEmpty(input.path, "path"),
         title: assertNonEmpty(input.title, "title"),
         ...(input.tags !== undefined ? { tags: input.tags } : {}),
         ...(input.digest !== undefined ? { digest: input.digest } : {}),
         ...(input.mime_type !== undefined ? { mime_type: input.mime_type } : {}),
         ...(input.size_bytes !== undefined ? { size_bytes: input.size_bytes } : {}),
-        registered_at: input.registered_at ?? new Date().toISOString(),
+        registered_at:
+          input.registered_at ?? base?.registered_at ?? new Date().toISOString(),
       };
       const saved = await this.store.put("file_ref", id, data, { mergeFields: false });
       await this.afterWrite();
@@ -812,7 +860,7 @@ export class PerryEngine {
       opts?: { platform?: TranscriptPlatform; limit?: number }
     ): Promise<TranscriptDigestResult[]> => {
       const limit = opts?.limit;
-      if (limit !== undefined && limit <= 0) {
+      if (limit !== undefined && (!Number.isFinite(limit) || limit <= 0)) {
         return [];
       }
       const all = await this.store.listTranscripts();
@@ -864,7 +912,8 @@ export class PerryEngine {
     if (!this.sendNotificationDep) {
       return { sent: false, reason: "notifier_not_configured" };
     }
-    return this.sendNotificationDep(input);
+    const schedule = input.schedule ?? (await this.schedule.get());
+    return this.sendNotificationDep({ ...input, schedule });
   }
 
   readonly schedule = {
@@ -881,39 +930,95 @@ export class PerryEngine {
     },
     update: async (patch: Partial<ScheduleConfig>): Promise<ScheduleConfig> => {
       const current = await this.schedule.get();
-      if (patch.morning_time !== undefined) assertHhMm(patch.morning_time, "morning_time");
-      if (patch.evening_time !== undefined) assertHhMm(patch.evening_time, "evening_time");
-      if (patch.weekly_time !== undefined) assertHhMm(patch.weekly_time, "weekly_time");
+      const next: ScheduleConfig = {
+        ...current,
+        enabled_rituals: [...current.enabled_rituals],
+        approved_background_connectors: [
+          ...(current.approved_background_connectors ?? []),
+        ],
+      };
+
+      if (patch.timezone !== undefined) {
+        next.timezone = assertNonEmpty(patch.timezone, "timezone");
+      }
+      if (patch.morning_time !== undefined) {
+        assertHhMm(patch.morning_time, "morning_time");
+        next.morning_time = patch.morning_time;
+      }
+      if (patch.evening_time !== undefined) {
+        assertHhMm(patch.evening_time, "evening_time");
+        next.evening_time = patch.evening_time;
+      }
+      if (patch.weekly_time !== undefined) {
+        assertHhMm(patch.weekly_time, "weekly_time");
+        next.weekly_time = patch.weekly_time;
+      }
       if (patch.quiet_hours_start !== undefined) {
         assertHhMm(patch.quiet_hours_start, "quiet_hours_start");
+        next.quiet_hours_start = patch.quiet_hours_start;
       }
       if (patch.quiet_hours_end !== undefined) {
         assertHhMm(patch.quiet_hours_end, "quiet_hours_end");
+        next.quiet_hours_end = patch.quiet_hours_end;
       }
-      if (
-        patch.weekly_day !== undefined &&
-        (!Number.isInteger(patch.weekly_day) || patch.weekly_day < 0 || patch.weekly_day > 6)
-      ) {
-        throw new Error("Invalid weekly_day: expected integer 0..6");
+      if (patch.weekly_day !== undefined) {
+        if (
+          !Number.isInteger(patch.weekly_day) ||
+          patch.weekly_day < 0 ||
+          patch.weekly_day > 6
+        ) {
+          throw new Error("Invalid weekly_day: expected integer 0..6");
+        }
+        next.weekly_day = patch.weekly_day;
       }
-      if (
-        patch.max_notifications_per_hour !== undefined &&
-        (!Number.isInteger(patch.max_notifications_per_hour) ||
-          patch.max_notifications_per_hour < 0)
-      ) {
-        throw new Error("Invalid max_notifications_per_hour: expected integer >= 0");
+      if (patch.max_notifications_per_hour !== undefined) {
+        if (
+          !Number.isInteger(patch.max_notifications_per_hour) ||
+          patch.max_notifications_per_hour < 0
+        ) {
+          throw new Error("Invalid max_notifications_per_hour: expected integer >= 0");
+        }
+        next.max_notifications_per_hour = patch.max_notifications_per_hour;
       }
       if (patch.enabled_rituals !== undefined) {
+        if (!Array.isArray(patch.enabled_rituals)) {
+          throw new Error("Invalid enabled_rituals: expected array");
+        }
         for (const r of patch.enabled_rituals) {
           if (!VALID_RITUAL_TYPES.has(r)) {
             throw new Error(`Invalid ritual type: ${String(r)}`);
           }
         }
+        next.enabled_rituals = [...patch.enabled_rituals];
       }
-      const next: ScheduleConfig = {
-        ...current,
-        ...sanitizeRecord(patch as Record<string, unknown>),
-      };
+      if (patch.approved_background_connectors !== undefined) {
+        if (!Array.isArray(patch.approved_background_connectors)) {
+          throw new Error(
+            "Invalid approved_background_connectors: expected array"
+          );
+        }
+        const validated: string[] = [];
+        for (const entry of patch.approved_background_connectors) {
+          const connector = assertNonEmpty(
+            entry,
+            "approved_background_connectors entry"
+          );
+          if (connector.includes("*")) {
+            throw new Error(
+              `Wildcard connector grant forbidden: ${connector}`
+            );
+          }
+          validated.push(connector);
+        }
+        next.approved_background_connectors = validated;
+      }
+      if (patch.sidecar_enabled !== undefined) {
+        if (typeof patch.sidecar_enabled !== "boolean") {
+          throw new Error("Invalid sidecar_enabled: expected boolean");
+        }
+        next.sidecar_enabled = patch.sidecar_enabled;
+      }
+
       await this.store.put("schedule", "default", next, { mergeFields: false });
       await this.afterWrite();
       return next;

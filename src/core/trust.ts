@@ -15,6 +15,7 @@ const VALID_CATEGORIES = new Set<string>(TRUST_CATEGORIES);
 const VALID_MODES = new Set<string>(TRUST_MODES);
 const VALID_OUTCOMES = new Set<string>(["executed", "declined", "failed"]);
 const SAFE_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const AUDIT_HISTORY_CONCURRENCY = 16;
 
 const TRUST_RANK: Record<TrustMode, number> = {
   auto: 0,
@@ -87,9 +88,32 @@ function assertNonEmptyText(value: string, label: string): string {
 
 export class TrustManager {
   private readonly store: VaultStore;
+  private readonly approvalLocks = new Map<string, Promise<void>>();
 
   constructor(store: VaultStore) {
     this.store = store;
+  }
+
+  private async withApprovalLock<T>(
+    approvalId: string,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    const previous = this.approvalLocks.get(approvalId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.approvalLocks.set(approvalId, tail);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.approvalLocks.get(approvalId) === tail) {
+        this.approvalLocks.delete(approvalId);
+      }
+    }
   }
 
   async check(category: TrustCategory): Promise<{ mode: TrustMode; allowed: boolean }> {
@@ -175,23 +199,25 @@ export class TrustManager {
   ): Promise<ApprovalRecord> {
     assertSafeApprovalId(approvalId);
     assertApprovalOutcome(outcome);
-    const existing = await this.store.get<ApprovalRecord>("approval", approvalId);
-    if (!existing) {
-      throw new Error(`Approval not found: ${approvalId}`);
-    }
-    if (existing.data.status !== "pending") {
-      throw new Error(
-        `Approval ${approvalId} is already resolved with status "${existing.data.status}"`
-      );
-    }
-    const updated: ApprovalRecord = {
-      ...existing.data,
-      status: outcome,
-      resolved_at: new Date().toISOString(),
-      ...(note !== undefined ? { outcome_note: note } : {}),
-    };
-    await this.store.put("approval", approvalId, updated, { mergeFields: false });
-    return updated;
+    return this.withApprovalLock(approvalId, async () => {
+      const existing = await this.store.get<ApprovalRecord>("approval", approvalId);
+      if (!existing) {
+        throw new Error(`Approval not found: ${approvalId}`);
+      }
+      if (existing.data.status !== "pending") {
+        throw new Error(
+          `Approval ${approvalId} is already resolved with status "${existing.data.status}"`
+        );
+      }
+      const updated: ApprovalRecord = {
+        ...existing.data,
+        status: outcome,
+        resolved_at: new Date().toISOString(),
+        ...(note !== undefined ? { outcome_note: note } : {}),
+      };
+      await this.store.put("approval", approvalId, updated, { mergeFields: false });
+      return updated;
+    });
   }
 
   async listPending(): Promise<ApprovalRecord[]> {
@@ -210,10 +236,16 @@ export class TrustManager {
     const records = await this.store.list<ApprovalRecord>("approval", {
       includeDeleted: true,
     });
-    const histories = await Promise.all(
-      records.map((env) => this.store.getHistory<ApprovalRecord>("approval", env.id))
-    );
-    const events = histories.flat();
+    const events = [];
+    for (let i = 0; i < records.length; i += AUDIT_HISTORY_CONCURRENCY) {
+      const batch = records.slice(i, i + AUDIT_HISTORY_CONCURRENCY);
+      const histories = await Promise.all(
+        batch.map((env) => this.store.getHistory<ApprovalRecord>("approval", env.id))
+      );
+      for (const history of histories) {
+        events.push(...history);
+      }
+    }
     events.sort((a, b) => {
       if (a.timestamp_ms !== b.timestamp_ms) {
         return b.timestamp_ms - a.timestamp_ms;

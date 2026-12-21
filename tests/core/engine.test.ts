@@ -471,3 +471,302 @@ test("PerryEngine autoCommit writes opaque vault commits on write ops and uses i
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("upsert merges existing optional fields and preserves status across memory, goal, research, and file_ref", async () => {
+  await withTempEngine(async ({ engine }) => {
+    // memory
+    const mem = await engine.memory.upsert({
+      topic: "Tea",
+      content: "Prefers oolong",
+      tags: ["drink"],
+      importance: "high",
+      source: "onboarding",
+    });
+    const memUpdated = await engine.memory.upsert({
+      id: mem.id,
+      topic: "Tea",
+      content: "Prefers roasted oolong",
+    });
+    assert.deepEqual(memUpdated.data.tags, ["drink"]);
+    assert.equal(memUpdated.data.importance, "high");
+    assert.equal(memUpdated.data.source, "onboarding");
+    assert.equal(memUpdated.data.content, "Prefers roasted oolong");
+
+    // goal
+    const goal = await engine.lifeTracker.upsert_goal({
+      title: "Read 20 books",
+      area: "learning",
+      status: "paused",
+      target_date: "2026-12-31",
+      progress: 40,
+      notes: "Sci-fi and history",
+    });
+    const goalUpdated = await engine.lifeTracker.upsert_goal({
+      id: goal.id,
+      title: "Read 24 books",
+      area: "learning",
+    });
+    assert.equal(goalUpdated.data.status, "paused");
+    assert.equal(goalUpdated.data.target_date, "2026-12-31");
+    assert.equal(goalUpdated.data.progress, 40);
+    assert.equal(goalUpdated.data.notes, "Sci-fi and history");
+
+    // research
+    const research = await engine.research.upsert({
+      title: "Standing desks",
+      status: "monitoring",
+      query: "ergonomic desk 2026",
+      findings: "Two shortlisted",
+      urls: ["https://example.com/desk"],
+      tags: ["office"],
+    });
+    const researchUpdated = await engine.research.upsert({
+      id: research.id,
+      title: "Standing desks comparison",
+    });
+    assert.equal(researchUpdated.data.status, "monitoring");
+    assert.equal(researchUpdated.data.query, "ergonomic desk 2026");
+    assert.equal(researchUpdated.data.findings, "Two shortlisted");
+    assert.deepEqual(researchUpdated.data.urls, ["https://example.com/desk"]);
+    assert.deepEqual(researchUpdated.data.tags, ["office"]);
+
+    // file_ref
+    const fileRef = await engine.filesIndex.register({
+      path: "docs/lease.pdf",
+      title: "Apartment lease",
+      tags: ["home"],
+      digest: "Signed 12-month contract",
+      mime_type: "application/pdf",
+      size_bytes: 2048,
+      registered_at: "2026-01-15T10:00:00Z",
+    });
+    const fileUpdated = await engine.filesIndex.register({
+      id: fileRef.id,
+      path: "docs/lease-v2.pdf",
+      title: "Apartment lease (updated)",
+    });
+    assert.deepEqual(fileUpdated.data.tags, ["home"]);
+    assert.equal(fileUpdated.data.digest, "Signed 12-month contract");
+    assert.equal(fileUpdated.data.mime_type, "application/pdf");
+    assert.equal(fileUpdated.data.size_bytes, 2048);
+    assert.equal(fileUpdated.data.registered_at, "2026-01-15T10:00:00Z");
+  });
+});
+
+test("resolveRecordId strictly rejects non-UUID slugs across write ops", async () => {
+  await withTempEngine(async ({ engine }) => {
+    for (const badId of ["pay-rent-to-ivan", "task-1", "../escape", "not uuid"]) {
+      await assert.rejects(() =>
+        engine.memory.upsert({ id: badId, topic: "T", content: "C" })
+      );
+      await assert.rejects(() =>
+        engine.tasks.upsert({ id: badId, title: "Pay rent" })
+      );
+      await assert.rejects(() =>
+        engine.lifeTracker.upsert_goal({ id: badId, title: "Goal", area: "health" })
+      );
+      await assert.rejects(() =>
+        engine.lifeTracker.log({ id: badId, area: "health", summary: "Run" })
+      );
+      await assert.rejects(() =>
+        engine.research.upsert({ id: badId, title: "Research" })
+      );
+      await assert.rejects(() =>
+        engine.filesIndex.register({ id: badId, path: "a.pdf", title: "A" })
+      );
+    }
+  });
+});
+
+test("lifeTracker.weekly_review converts completed_at into profile timezone", async () => {
+  await withTempEngine(async ({ engine }) => {
+    // 2026-12-22T23:30:00Z is 2026-12-23T08:30:00+09:00 in Asia/Tokyo
+    await engine.profile.patch({ timezone: "Asia/Tokyo" });
+    const task = await engine.tasks.upsert({ title: "Late UTC task" });
+    await engine.tasks.complete(task.id, "2026-12-22T23:30:00Z");
+
+    const dec22 = await engine.lifeTracker.weekly_review({ weekEnding: "2026-12-22" });
+    assert.equal(dec22.completed_tasks.length, 0);
+
+    const dec23 = await engine.lifeTracker.weekly_review({ weekEnding: "2026-12-23" });
+    assert.equal(dec23.completed_tasks.length, 1);
+    assert.equal(dec23.completed_tasks[0].id, task.id);
+  });
+});
+
+test("autoCommit validates repoDir, serializes concurrent writes, and skips commit on idempotent tighten", async () => {
+  await withTempEngine(async ({ store, trust }) => {
+    assert.throws(() => new PerryEngine(store, trust, { autoCommit: true }));
+    assert.throws(
+      () => new PerryEngine(store, trust, { autoCommit: true, repoDir: "   " })
+    );
+  });
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), "perry-concurrent-commit-"));
+  try {
+    await execFileAsync("git", ["init"], { cwd: dir });
+    await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+    await execFileAsync("git", ["config", "user.name", "Test User"], { cwd: dir });
+
+    const vaultDir = path.join(dir, "vault");
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+    const trust = new TrustManager(store);
+    const engine = new PerryEngine(store, trust, { autoCommit: true, repoDir: dir });
+
+    // Parallel writes must not fail with .git/index.lock contention
+    await Promise.all([
+      engine.tasks.upsert({ title: "Concurrent 1" }),
+      engine.tasks.upsert({ title: "Concurrent 2" }),
+      engine.tasks.upsert({ title: "Concurrent 3" }),
+      engine.tasks.upsert({ title: "Concurrent 4" }),
+    ]);
+
+    const { stdout: beforeLog } = await execFileAsync(
+      "git",
+      ["rev-list", "--count", "HEAD"],
+      { cwd: dir }
+    );
+    const countBefore = Number(beforeLog.trim());
+    assert.ok(countBefore >= 1);
+
+    // Idempotent tighten must NOT create an extra commit
+    assert.equal(await engine.trust.tighten("comms_send", "ask"), "ask");
+    const { stdout: afterLog } = await execFileAsync(
+      "git",
+      ["rev-list", "--count", "HEAD"],
+      { cwd: dir }
+    );
+    assert.equal(Number(afterLog.trim()), countBefore);
+    assert.equal((await engine.tasks.list()).length, 4);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("tasks.upsert validates due_at, schedule.update validates fields/wildcards, and notify passes default schedule", async () => {
+  let receivedSchedule: unknown;
+  await withTempEngine(
+    async ({ engine }) => {
+      await assert.rejects(() =>
+        engine.tasks.upsert({ title: "Bad due", due_at: "not-a-date" })
+      );
+
+      await assert.rejects(() => engine.schedule.update({ morning_time: "25:00" }));
+      await assert.rejects(() => engine.schedule.update({ weekly_day: 7 }));
+      await assert.rejects(() =>
+        engine.schedule.update({ max_notifications_per_hour: -1 })
+      );
+      await assert.rejects(() =>
+        engine.schedule.update({ enabled_rituals: "morning" as never })
+      );
+      await assert.rejects(() =>
+        engine.schedule.update({ enabled_rituals: ["bogus" as never] })
+      );
+      await assert.rejects(() =>
+        engine.schedule.update({ approved_background_connectors: "gmail" as never })
+      );
+      await assert.rejects(() =>
+        engine.schedule.update({ approved_background_connectors: ["mcp(*)"] })
+      );
+      await assert.rejects(() =>
+        engine.schedule.update({ approved_background_connectors: ["*"] })
+      );
+
+      const updated = await engine.schedule.update({
+        morning_time: "09:15",
+        approved_background_connectors: ["gmail.read_inbox"],
+        ...({ unexpected_extra: "drop-me" } as Record<string, unknown>),
+      });
+      assert.equal(updated.morning_time, "09:15");
+      assert.deepEqual(updated.approved_background_connectors, ["gmail.read_inbox"]);
+      assert.equal("unexpected_extra" in updated, false);
+
+      await engine.notify({ title: "Check", body: "Hello" });
+      assert.equal((receivedSchedule as { morning_time?: string })?.morning_time, "09:15");
+    },
+    {
+      sendNotification: async (input) => {
+        receivedSchedule = input.schedule;
+        return { sent: true };
+      },
+    }
+  );
+});
+
+test("buildSessionBriefing covers sorting with invalid due_at, disabled/failed rituals, and 24h comms freshness", async () => {
+  await withTempEngine(async ({ store, trust, engine }) => {
+    await engine.profile.patch({ timezone: "UTC" });
+
+    // Persist an invalid due_at directly in VaultStore to verify NaN-safe sorting
+    await store.put("task", "00000000-0000-4000-8000-000000000001", {
+      title: "High invalid due",
+      status: "open",
+      priority: "high",
+      due_at: "not-a-valid-date",
+    });
+    await engine.tasks.upsert({
+      title: "High valid early due",
+      priority: "high",
+      due_at: "2026-12-22T09:00:00Z",
+    });
+    await engine.tasks.upsert({
+      title: "Urgent task",
+      priority: "urgent",
+      due_at: "2026-12-22T11:00:00Z",
+    });
+
+    // Failed morning run still counts as missed
+    await engine.schedule.record_run({
+      ritual_type: "morning",
+      local_date: "2026-12-22",
+      status: "failed",
+    });
+
+    // Comms snapshot without fresh_until -> fresh within 24h, stale after 24h
+    await engine.commsSnapshot.save({
+      captured_at: "2026-12-22T00:00:00Z",
+      inbox_summary: "Fallback window check",
+    });
+
+    const at23h = await buildSessionBriefing(store, trust, new Date("2026-12-22T23:00:00Z"));
+    assert.equal(at23h.missedMorningRitual, true);
+    assert.equal(at23h.comms_snapshot?.inbox_summary, "Fallback window check");
+    assert.deepEqual(
+      at23h.urgent_tasks.map((t) => t.title),
+      ["Urgent task", "High valid early due", "High invalid due"]
+    );
+
+    const at25h = await buildSessionBriefing(store, trust, new Date("2026-12-23T01:00:00Z"));
+    assert.equal(at25h.comms_snapshot, null);
+
+    // Morning ritual disabled -> not missed
+    await engine.schedule.update({ enabled_rituals: ["evening"] });
+    const disabledMorning = await buildSessionBriefing(
+      store,
+      trust,
+      new Date("2026-12-22T12:00:00Z")
+    );
+    assert.equal(disabledMorning.missedMorningRitual, false);
+    assert.deepEqual(disabledMorning.missed_rituals, []);
+  });
+});
+
+test("transcripts.search handles non-positive/NaN limit and get_digest returns null when missing", async () => {
+  await withTempEngine(async ({ store, engine }) => {
+    await store.putTranscriptChunk("claude", "sess-x", {
+      schema_ver: 1,
+      source_platform: "claude",
+      session_id: "sess-x",
+      started_at: "2026-12-22T07:00:00Z",
+      messages: [{ role: "user", text: "Hello Perry" }],
+      digest: "Greeting",
+      is_perry_session: true,
+    });
+
+    assert.deepEqual(await engine.transcripts.search("Hello", { limit: 0 }), []);
+    assert.deepEqual(await engine.transcripts.search("Hello", { limit: -1 }), []);
+    assert.deepEqual(await engine.transcripts.search("Hello", { limit: Number.NaN }), []);
+    assert.equal(await engine.transcripts.get_digest("does-not-exist"), null);
+  });
+});

@@ -35,7 +35,7 @@ export type TrustCategory = (typeof TRUST_CATEGORIES)[number];
 
 export type TranscriptPlatform = "antigravity" | "claude" | "codex";
 
-export type RitualType = "morning" | "evening" | "weekly" | "deadline";
+export type RitualType = "morning" | "evening" | "weekly" | "deadline" | "reminders";
 
 export type OnboardingState = "not_started" | "in_progress" | "paused" | "completed";
 
@@ -259,6 +259,7 @@ export interface SessionBriefing {
   comms_snapshot?: CommsSnapshotData | null;
   latest_handoff?: HandoffData | null;
   missed_rituals: RitualType[];
+  missedMorningRitual: boolean;
   bullets: string[];
   generated_at: string;
 }

@@ -48,6 +48,7 @@ export interface VaultEventEnvelope<T = Record<string, unknown>> {
   schema_ver: number;
   tombstone?: boolean;
   merge_fields?: boolean;
+  reset_after_ms?: number;
   field_timestamps?: Record<string, number>;
   data: T;
 }

@@ -679,4 +679,397 @@ test("searchRecords filters case-insensitively, skips tombstones, respects since
   assert.deepEqual(searchRecords(records, "no-such-term"), []);
   // Does not falsely match JSON property names
   assert.deepEqual(searchRecords(records, "waiting_on"), []);
+
+  // Nested objects, arrays, numbers, booleans, and Cyrillic text
+  const richRecords: VaultEventEnvelope<Record<string, unknown>>[] = [
+    {
+      id: "r1",
+      kind: "research",
+      timestamp_ms: 5000,
+      schema_ver: 1,
+      data: {
+        title: "Запись к кардиологу",
+        nested: { clinic: "Здоровье", floor: 3, confirmed: true },
+        tags: ["Москва", "анализы"],
+      },
+    },
+    {
+      id: "r2",
+      kind: "memory",
+      timestamp_ms: 6000,
+      schema_ver: 1,
+      data: {
+        topic: "Налоги",
+        active: false,
+        amount: 42500,
+      },
+    },
+  ];
+  assert.deepEqual(
+    searchRecords(richRecords, "КАРДИОЛОГУ москва").map((r) => r.id),
+    ["r1"]
+  );
+  assert.deepEqual(
+    searchRecords(richRecords, "здоровье 3 true").map((r) => r.id),
+    ["r1"]
+  );
+  assert.deepEqual(
+    searchRecords(richRecords, "42500 false").map((r) => r.id),
+    ["r2"]
+  );
+});
+
+test("mergeFields: false creates a reset barrier preventing resurrection of older fields", async () => {
+  const vaultDir = await makeTempVaultDir();
+  try {
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+
+    await store.put<ProfileData>("profile", "me", {
+      notes: "old_field",
+      assistant_name: "OldPerry",
+    });
+    await store.put<ProfileData>(
+      "profile",
+      "me",
+      { language: "ru" },
+      { mergeFields: false }
+    );
+    const afterReplace = await store.get<ProfileData>("profile", "me");
+    assert.ok(afterReplace);
+    assert.deepEqual(afterReplace.data, { language: "ru" });
+
+    await store.put<ProfileData>(
+      "profile",
+      "me",
+      { timezone: "UTC" },
+      { mergeFields: true }
+    );
+    const afterPatch = await store.get<ProfileData>("profile", "me");
+    assert.ok(afterPatch);
+    assert.equal(afterPatch.data.notes, undefined);
+    assert.equal(afterPatch.data.assistant_name, undefined);
+    assert.deepEqual(afterPatch.data, { language: "ru", timezone: "UTC" });
+
+    // Same barrier behavior for onboarding
+    await store.put("onboarding", "ob-reset", {
+      state: "in_progress",
+      summary: "stale summary",
+    });
+    await store.put(
+      "onboarding",
+      "ob-reset",
+      { state: "paused" },
+      { mergeFields: false }
+    );
+    await store.put(
+      "onboarding",
+      "ob-reset",
+      { current_module: "trust" },
+      { mergeFields: true }
+    );
+    const ob = await store.get<Record<string, unknown>>("onboarding", "ob-reset");
+    assert.ok(ob);
+    assert.deepEqual(ob.data, { state: "paused", current_module: "trust" });
+  } finally {
+    await rm(vaultDir, { recursive: true, force: true });
+  }
+});
+
+test("compact preserves reset_after_ms so unmerged pre-tombstone and pre-replace branches never resurrect fields", async () => {
+  const vaultDir = await makeTempVaultDir();
+  try {
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+    await store.ensureInitialized();
+
+    // Scenario A: rev1 (1000) -> tombstone (2000) -> recreate (3000) -> compact(2)
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000001000-00000001.enc", {
+      id: "p-tomb",
+      kind: "profile",
+      timestamp_ms: 1000,
+      schema_ver: SCHEMA_VER,
+      merge_fields: true,
+      field_timestamps: { notes: 1000, user_name: 1000 },
+      data: { notes: "legacy secret", user_name: "Old" },
+    });
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000002000-00000002.enc", {
+      id: "p-tomb",
+      kind: "profile",
+      timestamp_ms: 2000,
+      schema_ver: SCHEMA_VER,
+      tombstone: true,
+      data: {},
+    });
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000003000-00000003.enc", {
+      id: "p-tomb",
+      kind: "profile",
+      timestamp_ms: 3000,
+      schema_ver: SCHEMA_VER,
+      merge_fields: true,
+      field_timestamps: { language: 3000 },
+      data: { language: "en" },
+    });
+
+    // Scenario B: rev1 (1000) -> merge_fields: false (2000) -> rev3 (3000) -> compact(2)
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000001000-00000001.enc", {
+      id: "p-replace",
+      kind: "profile",
+      timestamp_ms: 1000,
+      schema_ver: SCHEMA_VER,
+      merge_fields: true,
+      field_timestamps: { notes: 1000 },
+      data: { notes: "before replace" },
+    });
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000002000-00000002.enc", {
+      id: "p-replace",
+      kind: "profile",
+      timestamp_ms: 2000,
+      schema_ver: SCHEMA_VER,
+      merge_fields: false,
+      data: { language: "ru" },
+    });
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000003000-00000003.enc", {
+      id: "p-replace",
+      kind: "profile",
+      timestamp_ms: 3000,
+      schema_ver: SCHEMA_VER,
+      merge_fields: true,
+      field_timestamps: { timezone: 3000 },
+      data: { timezone: "UTC" },
+    });
+
+    // Scenario C: rev1 (1000) -> merge_fields: false (2000) -> compact(2) (snapshot ts === reset_after_ms)
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000001000-00000001.enc", {
+      id: "p-replace-last",
+      kind: "profile",
+      timestamp_ms: 1000,
+      schema_ver: SCHEMA_VER,
+      merge_fields: true,
+      field_timestamps: { notes: 1000 },
+      data: { notes: "stale" },
+    });
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000002000-00000002.enc", {
+      id: "p-replace-last",
+      kind: "profile",
+      timestamp_ms: 2000,
+      schema_ver: SCHEMA_VER,
+      merge_fields: false,
+      data: { language: "de" },
+    });
+
+    const compactRes = await store.compact(2);
+    assert.deepEqual(compactRes, { compactedRecords: 3, removedFiles: 8 });
+
+    const pTombHistory = await store.getHistory<ProfileData>("profile", "p-tomb");
+    assert.equal(pTombHistory.length, 1);
+    assert.equal(pTombHistory[0].reset_after_ms, 2000);
+
+    // Late unmerged branch from ts=1500 must NOT resurrect fields into p-tomb
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000001500-dead0001.enc", {
+      id: "p-tomb",
+      kind: "profile",
+      timestamp_ms: 1500,
+      schema_ver: SCHEMA_VER,
+      merge_fields: true,
+      field_timestamps: { notes: 1500, user_name: 1500 },
+      data: { notes: "zombie", user_name: "Zombie" },
+    });
+    const pTombAfterLate = await store.get<ProfileData>("profile", "p-tomb");
+    assert.ok(pTombAfterLate);
+    assert.deepEqual(pTombAfterLate.data, { language: "en" });
+
+    // Post-tombstone branch from ts=2500 MUST merge cleanly
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000002500-beef0002.enc", {
+      id: "p-tomb",
+      kind: "profile",
+      timestamp_ms: 2500,
+      schema_ver: SCHEMA_VER,
+      merge_fields: true,
+      field_timestamps: { timezone: 2500 },
+      data: { timezone: "Europe/Paris" },
+    });
+    const pTombAfterPost = await store.get<ProfileData>("profile", "p-tomb");
+    assert.ok(pTombAfterPost);
+    assert.deepEqual(pTombAfterPost.data, {
+      language: "en",
+      timezone: "Europe/Paris",
+    });
+
+    // Late unmerged branch from ts=1500 must NOT resurrect fields into p-replace
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000001500-dead0003.enc", {
+      id: "p-replace",
+      kind: "profile",
+      timestamp_ms: 1500,
+      schema_ver: SCHEMA_VER,
+      merge_fields: true,
+      field_timestamps: { notes: 1500 },
+      data: { notes: "zombie replace" },
+    });
+    const pReplaceAfterLate = await store.get<ProfileData>("profile", "p-replace");
+    assert.ok(pReplaceAfterLate);
+    assert.deepEqual(pReplaceAfterLate.data, { language: "ru", timezone: "UTC" });
+
+    // Late unmerged branch from ts=1500 must NOT resurrect fields into p-replace-last, while ts=2500 merges
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000001500-dead0004.enc", {
+      id: "p-replace-last",
+      kind: "profile",
+      timestamp_ms: 1500,
+      schema_ver: SCHEMA_VER,
+      merge_fields: true,
+      field_timestamps: { notes: 1500 },
+      data: { notes: "zombie last" },
+    });
+    const pReplaceLast = await store.get<ProfileData>("profile", "p-replace-last");
+    assert.ok(pReplaceLast);
+    assert.deepEqual(pReplaceLast.data, { language: "de" });
+
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000002500-beef0005.enc", {
+      id: "p-replace-last",
+      kind: "profile",
+      timestamp_ms: 2500,
+      schema_ver: SCHEMA_VER,
+      merge_fields: true,
+      field_timestamps: { timezone: 2500 },
+      data: { timezone: "Europe/Berlin" },
+    });
+    const pReplaceLastMerged = await store.get<ProfileData>(
+      "profile",
+      "p-replace-last"
+    );
+    assert.ok(pReplaceLastMerged);
+    assert.deepEqual(pReplaceLastMerged.data, {
+      language: "de",
+      timezone: "Europe/Berlin",
+    });
+  } finally {
+    await rm(vaultDir, { recursive: true, force: true });
+  }
+});
+
+test("rejects invalid reset_after_ms in event envelope", async () => {
+  const vaultDir = await makeTempVaultDir();
+  try {
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+    await store.ensureInitialized();
+
+    const filename = "0000000001000-00000001.enc";
+    const dir = path.join(vaultDir, "events", "profile", "bad-reset");
+    await mkdir(dir, { recursive: true });
+    const badEnvelope = {
+      id: "bad-reset",
+      kind: "profile",
+      timestamp_ms: 1000,
+      schema_ver: SCHEMA_VER,
+      reset_after_ms: "not-a-number",
+      data: {},
+    };
+    const aad = `bad-reset|profile|${filename}|${SCHEMA_VER}`;
+    await writeFile(
+      path.join(dir, filename),
+      encryptEnvelope(key, Buffer.from(JSON.stringify(badEnvelope), "utf8"), aad)
+    );
+    await assert.rejects(() => store.get("profile", "bad-reset"), VaultIntegrityError);
+  } finally {
+    await rm(vaultDir, { recursive: true, force: true });
+  }
+});
+
+test("get reads single record even when unrelated record in same kind is tampered and detects updates after cache warm", async () => {
+  const vaultDir = await makeTempVaultDir();
+  try {
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+    const otherStore = new VaultStore(vaultDir, key);
+
+    await store.put<TaskData>("task", "good", { title: "Healthy", status: "open" });
+    await store.put<TaskData>("task", "bad", { title: "Corrupt me", status: "open" });
+
+    const badDir = path.join(vaultDir, "events", "task", "bad");
+    const [badFile] = await readdir(badDir);
+    const badPath = path.join(badDir, badFile);
+    const badBuf = await readFile(badPath);
+    badBuf[badBuf.length - 1] ^= 0xff;
+    await writeFile(badPath, badBuf);
+
+    // Cold-cache get("task", "good") only reads events/task/good
+    const good = await store.get<TaskData>("task", "good");
+    assert.equal(good?.data.title, "Healthy");
+    await assert.rejects(() => store.get("task", "bad"), VaultIntegrityError);
+    await assert.rejects(() => store.list("task"), VaultIntegrityError);
+
+    // Fix bad record, warm cache via list(), then update "good" externally and verify get() & list() see update
+    badBuf[badBuf.length - 1] ^= 0xff;
+    await writeFile(badPath, badBuf);
+    assert.equal((await store.list("task")).length, 2);
+    await otherStore.put<TaskData>("task", "good", {
+      title: "Updated externally",
+      status: "completed",
+    });
+    assert.equal((await store.get<TaskData>("task", "good"))?.data.title, "Updated externally");
+    assert.equal(
+      (await store.list<TaskData>("task")).find((r) => r.id === "good")?.data.title,
+      "Updated externally"
+    );
+  } finally {
+    await rm(vaultDir, { recursive: true, force: true });
+  }
+});
+
+test("survives concurrent compact and list/get reads without ENOENT", async () => {
+  const vaultDir = await makeTempVaultDir();
+  try {
+    const key = parseMasterKey(generateMasterKey());
+    const writer = new VaultStore(vaultDir, key);
+    const reader = new VaultStore(vaultDir, key);
+
+    for (let round = 0; round < 5; round += 1) {
+      await writer.put<TaskData>("task", "race", {
+        title: `round-${round}-a`,
+        status: "open",
+      });
+      await writer.put<TaskData>("task", "race", {
+        title: `round-${round}-b`,
+        status: "waiting",
+      });
+      await writer.put<TaskData>("task", "race", {
+        title: `round-${round}-c`,
+        status: "completed",
+      });
+      const [, listResult, getResult] = await Promise.all([
+        writer.compact(2),
+        reader.list<TaskData>("task"),
+        reader.get<TaskData>("task", "race"),
+      ]);
+      assert.equal(listResult.length, 1);
+      assert.equal(listResult[0].data.title, `round-${round}-c`);
+      assert.equal(getResult?.data.title, `round-${round}-c`);
+    }
+  } finally {
+    await rm(vaultDir, { recursive: true, force: true });
+  }
+});
+
+test("validates VaultStore constructor, compact minRevisions, and listTranscripts without transcripts dir", async () => {
+  const vaultDir = await makeTempVaultDir();
+  try {
+    const validKey = parseMasterKey(generateMasterKey());
+    assert.throws(() => new VaultStore("", validKey));
+    assert.throws(() => new VaultStore("   ", validKey));
+    assert.throws(() => new VaultStore(vaultDir, Buffer.alloc(16)));
+    assert.throws(() => new VaultStore(vaultDir, "not-a-buffer" as unknown as Buffer));
+
+    const store = new VaultStore(vaultDir, validKey);
+    await assert.rejects(() => store.compact(1));
+    await assert.rejects(() => store.compact(0));
+    await assert.rejects(() => store.compact(2.5));
+    await assert.rejects(() => store.compact(Number.NaN));
+
+    await store.ensureInitialized();
+    await rm(path.join(vaultDir, "transcripts"), { recursive: true, force: true });
+    assert.deepEqual(await store.listTranscripts(), []);
+  } finally {
+    await rm(vaultDir, { recursive: true, force: true });
+  }
 });

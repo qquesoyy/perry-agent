@@ -1,0 +1,1461 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { createInterface } from "node:readline/promises";
+import type { Readable, Writable } from "node:stream";
+import {
+  evaluateGuardHook,
+  handlePostToolUseHook,
+  type HookInput,
+} from "../adapters/hooks-runner.js";
+import {
+  runDoctor,
+  runInit,
+  runUninstall,
+  runUpgrade,
+  type PlatformName,
+} from "../adapters/installer.js";
+import { PerryEngine } from "../core/engine.js";
+import {
+  DEFAULT_TRUST_POLICIES,
+  TRUST_MODES,
+  TrustManager,
+  type ApprovalOutcome,
+} from "../core/trust.js";
+import { StdioMcpServer } from "../mcp/protocol.js";
+import {
+  exportEncryptedArchive,
+  importEncryptedArchive,
+} from "../portability/archive.js";
+import {
+  syncHostTranscripts,
+  type HostTranscriptRoots,
+} from "../portability/transcripts.js";
+import { sendOsNotification } from "../proactive/notifier.js";
+import { runRitual } from "../proactive/runner.js";
+import { applyLocalSchedules } from "../proactive/scheduler.js";
+import { promptSecretOutOfBand } from "../security/out-of-band.js";
+import {
+  TRUST_CATEGORIES,
+  type GoalData,
+  type LifeLogData,
+  type MemoryData,
+  type ResearchData,
+  type RitualRunData,
+  type RitualType,
+  type TaskData,
+  type TranscriptPlatform,
+  type TrustCategory,
+  type TrustMode,
+} from "../types.js";
+import { generateMasterKey, parseMasterKey, verifyKeyCheck } from "../vault/crypto.js";
+import { syncWorkspaceRepo } from "../vault/git-sync.js";
+import {
+  resolveMasterKey,
+  type KeySource,
+  type KeychainBackend,
+} from "../vault/keychain.js";
+import { VaultStore } from "../vault/store.js";
+import { startUnlockAgent } from "../vault/unlock-agent.js";
+
+const FORBIDDEN_SECRET_FLAGS = new Set([
+  "--key",
+  "--vault-key",
+  "--master-key",
+  "--passphrase",
+  "--recovery-passphrase",
+  "--export-passphrase",
+  "--import-passphrase",
+  "--password",
+]);
+
+const BOOLEAN_FLAGS = new Set([
+  "json",
+  "help",
+  "h",
+  "dry-run",
+  "interactive",
+  "include-completed",
+  "purge-source",
+  "delete-vault",
+  "init-vault",
+  "no-push",
+  "no-pull",
+  "sidecar-enabled",
+  "fallback-used",
+]);
+
+export interface CliRuntimeOptions {
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  homeDir?: string;
+  stdin?: Readable;
+  stdout?: Writable;
+  stderr?: Writable;
+  isTTY?: boolean;
+  outOfBandConfirmed?: boolean;
+  keychain?: KeychainBackend;
+  socketPath?: string;
+  transcriptRoots?: HostTranscriptRoots;
+}
+
+interface ParsedArgs {
+  positionals: string[];
+  flags: Map<string, string | boolean | string[]>;
+}
+
+function redactSecrets(message: string): string {
+  return message.replace(/perry_v1_[A-Za-z0-9_-]+/g, "perry_v1_[REDACTED]");
+}
+
+function parseArgs(argv: string[]): ParsedArgs {
+  const positionals: string[] = [];
+  const flags = new Map<string, string | boolean | string[]>();
+
+  const setFlag = (key: string, value: string | boolean): void => {
+    const existing = flags.get(key);
+    if (existing === undefined) {
+      flags.set(key, value);
+    } else if (Array.isArray(existing)) {
+      existing.push(String(value));
+    } else if (typeof existing === "string" && typeof value === "string") {
+      flags.set(key, [existing, value]);
+    } else {
+      flags.set(key, value);
+    }
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (!token.startsWith("-") || token === "-") {
+      positionals.push(token);
+      continue;
+    }
+
+    const eqIdx = token.indexOf("=");
+    const rawFlag = eqIdx === -1 ? token : token.slice(0, eqIdx);
+    if (FORBIDDEN_SECRET_FLAGS.has(rawFlag)) {
+      throw new Error(
+        `Secrets and passphrases must not be passed as CLI arguments (${rawFlag}). Use env/keychain/unlock-agent or out-of-band prompts.`
+      );
+    }
+
+    if (rawFlag === "-h") {
+      flags.set("help", true);
+      continue;
+    }
+    if (!rawFlag.startsWith("--")) {
+      positionals.push(token);
+      continue;
+    }
+
+    const key = rawFlag.slice(2);
+    if (eqIdx !== -1) {
+      setFlag(key, token.slice(eqIdx + 1));
+      continue;
+    }
+    if (BOOLEAN_FLAGS.has(key)) {
+      setFlag(key, true);
+      continue;
+    }
+    const next = argv[i + 1];
+    if (next !== undefined && !next.startsWith("--")) {
+      setFlag(key, next);
+      i += 1;
+    } else {
+      setFlag(key, true);
+    }
+  }
+
+  return { positionals, flags };
+}
+
+function getStringFlag(parsed: ParsedArgs, name: string): string | undefined {
+  const val = parsed.flags.get(name);
+  if (typeof val === "string") return val;
+  if (Array.isArray(val)) return val[val.length - 1];
+  return undefined;
+}
+
+function getStringArrayFlag(parsed: ParsedArgs, name: string): string[] | undefined {
+  const val = parsed.flags.get(name);
+  if (val === undefined) return undefined;
+  if (typeof val === "string") {
+    return val
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (Array.isArray(val)) {
+    return val
+      .flatMap((item) => item.split(","))
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return undefined;
+}
+
+function getBoolFlag(parsed: ParsedArgs, name: string): boolean {
+  const val = parsed.flags.get(name);
+  if (val === true || val === "true" || val === "1") return true;
+  return false;
+}
+
+function getNumberFlag(parsed: ParsedArgs, name: string): number | undefined {
+  const raw = getStringFlag(parsed, name);
+  if (raw === undefined) return undefined;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) {
+    throw new Error(`Invalid numeric value for --${name}: "${raw}"`);
+  }
+  return num;
+}
+
+function parseJsonFlag(parsed: ParsedArgs): Record<string, unknown> {
+  const raw =
+    getStringFlag(parsed, "data") ??
+    getStringFlag(parsed, "input") ??
+    getStringFlag(parsed, "json-input");
+  if (!raw) return {};
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Invalid JSON payload: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (parsedJson === null || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
+    throw new Error("Expected JSON object for --data/--input");
+  }
+  return parsedJson as Record<string, unknown>;
+}
+
+function assertCategory(raw: string): TrustCategory {
+  if (!(TRUST_CATEGORIES as readonly string[]).includes(raw)) {
+    throw new Error(`Invalid trust category "${raw}". Expected one of: ${TRUST_CATEGORIES.join(", ")}`);
+  }
+  return raw as TrustCategory;
+}
+
+function assertTrustMode(raw: string): TrustMode {
+  if (!(TRUST_MODES as readonly string[]).includes(raw)) {
+    throw new Error(`Invalid trust mode "${raw}". Expected one of: ${TRUST_MODES.join(", ")}`);
+  }
+  return raw as TrustMode;
+}
+
+function normalizeAction(raw?: string): string {
+  return (raw ?? "").trim().toLowerCase().replaceAll("-", "_");
+}
+
+async function readAllStdin(stream: Readable): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function confirmOnTty(
+  promptText: string,
+  expectedPhrase: string,
+  stdin: Readable,
+  stderr: Writable
+): Promise<boolean> {
+  const rl = createInterface({ input: stdin, output: stderr });
+  try {
+    const answer = await rl.question(promptText);
+    return answer.trim() === expectedPhrase;
+  } finally {
+    rl.close();
+  }
+}
+
+export async function createWorkspaceEngine(opts?: {
+  workspaceDir?: string;
+  env?: NodeJS.ProcessEnv;
+  socketPath?: string;
+  keychain?: KeychainBackend;
+  transcriptRoots?: HostTranscriptRoots;
+  autoCommit?: boolean;
+}): Promise<{
+  engine: PerryEngine;
+  store: VaultStore;
+  trust: TrustManager;
+  keySource: KeySource;
+  workspaceDir: string;
+}> {
+  const env = opts?.env ?? process.env;
+  const workspaceDir = path.resolve(
+    opts?.workspaceDir ?? env.PERRY_AGENT_HOME ?? process.cwd()
+  );
+  const { key, source } = await resolveMasterKey({
+    env,
+    socketPath: opts?.socketPath,
+    keychain: opts?.keychain,
+  });
+
+  const store = new VaultStore(path.join(workspaceDir, "vault"), key);
+  key.fill(0);
+  const trust = new TrustManager(store);
+
+  const engine = new PerryEngine(store, trust, {
+    autoCommit: opts?.autoCommit,
+    repoDir: opts?.autoCommit ? workspaceDir : undefined,
+    // Defense-in-depth: agent-accessible engine sync MUST NEVER purge source transcripts.
+    syncTranscripts: (syncOpts) =>
+      syncHostTranscripts(store, {
+        roots: opts?.transcriptRoots,
+        scope: syncOpts?.scope,
+        approvedPersonalDirs: syncOpts?.approvedPersonalDirs,
+        sinceMs: syncOpts?.sinceMs,
+        purgeSource: false,
+        confirmedPurge: false,
+      }),
+    sendNotification: (input) =>
+      sendOsNotification(input.title, input.body, {
+        schedule: input.schedule,
+        now: input.now,
+      }),
+  });
+
+  return { engine, store, trust, keySource: source, workspaceDir };
+}
+
+const HELP_TEXT = `Usage: perry <command> [subcommand] [options]
+
+Domain commands (--json supported):
+  briefing | session-briefing      Show compact session briefing
+  profile [get|patch]              Read or merge-patch profile
+  onboarding [status|record-turn|pause|complete]
+  memory [search|upsert|forget]
+  tasks [list|upsert|complete|snooze]
+  life-tracker [summary|log|upsert-goal|weekly-review]
+  research [list|upsert|archive]
+  files-index [search|register|remove]
+  comms-snapshot [get|save]
+  trust [list-policies|check|tighten|set --interactive]
+  approvals [list-pending|request|record-outcome|audit-log]
+  handoff [latest|save]
+  transcripts [sync|search|get-digest|archive]
+  notify --title <t> --body <b>
+  schedule [get|update|record-run|list-runs|apply]
+
+Runtime & admin commands:
+  mcp                              Start stdio JSON-RPC 2.0 MCP server
+  init                             Initialize workspace and platform adapters
+  sync                             Commit & sync encrypted vault/ with git
+  vault compact                    Compact vault event histories
+  export <out.perry>               Export encrypted PERRY1 archive (OOB prompt)
+  import <in.perry> [--merge]      Import encrypted PERRY1 archive (OOB prompt)
+  unlock [--ttl-hours <n>]         Run RAM-only unlock agent socket
+  doctor [--json]                  Check vault, key source, platforms, schedules
+  run-ritual <ritual>              Execute a proactive ritual with dedup
+  hook <pre-tool-use|post-tool-use> [--platform claude|antigravity]
+  upgrade                          Refresh vendored bundle, rules, and skills
+  uninstall                        Remove platform adapters (keeps vault/)
+`;
+
+function formatHuman(command: string, result: unknown): string {
+  if (command === "briefing" && result && typeof result === "object") {
+    const b = result as { assistant_name?: string; bullets?: string[] };
+    const header = `${b.assistant_name ?? "Perry"} briefing`;
+    const bullets = Array.isArray(b.bullets) ? b.bullets : [];
+    return bullets.length > 0
+      ? `${header}\n${bullets.map((line) => `- ${line}`).join("\n")}\n`
+      : `${header}\n- No urgent items.\n`;
+  }
+  if (command === "doctor" && result && typeof result === "object") {
+    const d = result as {
+      ok: boolean;
+      workspaceDir: string;
+      vault: { initialized: boolean; manifestValid: boolean; keyMatch: boolean | null };
+      key: { status: string; available: boolean };
+      platforms: { antigravity: boolean; claude: boolean; codex: boolean };
+      schedules: { configured: boolean; artifacts: string[]; sidecars: string[] };
+    };
+    const detected = (["antigravity", "claude", "codex"] as const)
+      .filter((p) => d.platforms[p])
+      .join(", ");
+    return [
+      `Status: ${d.ok ? "OK" : "NOT READY"}`,
+      `Workspace: ${d.workspaceDir}`,
+      `Vault: initialized=${d.vault.initialized}, manifest=${d.vault.manifestValid}, keyMatch=${String(d.vault.keyMatch)}`,
+      `Key source: ${d.key.status} (available=${d.key.available})`,
+      `Platforms: ${detected || "none"}`,
+      `Schedules: configured=${d.schedules.configured} (${d.schedules.artifacts.length} OS artifacts, ${d.schedules.sidecars.length} sidecars)`,
+      "",
+    ].join("\n");
+  }
+  return `${JSON.stringify(result, null, 2)}\n`;
+}
+
+export async function runCli(
+  argv: string[],
+  runtime?: CliRuntimeOptions
+): Promise<number> {
+  const env = runtime?.env ?? process.env;
+  const stdin = runtime?.stdin ?? process.stdin;
+  const stdout = runtime?.stdout ?? process.stdout;
+  const stderr = runtime?.stderr ?? process.stderr;
+  const isTTY = runtime?.isTTY ?? Boolean(process.stdin.isTTY);
+  const homeDir = runtime?.homeDir;
+
+  let parsed: ParsedArgs;
+  try {
+    parsed = parseArgs(argv);
+  } catch (err) {
+    stderr.write(`${redactSecrets(err instanceof Error ? err.message : String(err))}\n`);
+    return 1;
+  }
+
+  const wantJson = getBoolFlag(parsed, "json");
+  const cmd = parsed.positionals[0]?.toLowerCase() ?? "";
+  const canonicalCmd = normalizeAction(cmd);
+  const workspaceDir = path.resolve(
+    getStringFlag(parsed, "workspace") ??
+      getStringFlag(parsed, "home") ??
+      env.PERRY_AGENT_HOME ??
+      runtime?.cwd ??
+      process.cwd()
+  );
+
+  const emit = (label: string, result: unknown): void => {
+    if (wantJson) {
+      stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      stdout.write(formatHuman(label, result));
+    }
+  };
+
+  if (!cmd || getBoolFlag(parsed, "help")) {
+    stdout.write(HELP_TEXT);
+    return 0;
+  }
+
+  try {
+    // Commands that do NOT require an unlocked vault key first:
+    if (canonicalCmd === "doctor") {
+      const report = await runDoctor({
+        homeDir,
+        workspaceDir,
+        env,
+        socketPath: runtime?.socketPath,
+        keychain: runtime?.keychain,
+      });
+      emit("doctor", report);
+      return 0;
+    }
+
+    if (canonicalCmd === "init") {
+      const platformsRaw = getStringArrayFlag(parsed, "platforms");
+      const validPlatforms = new Set<string>(["antigravity", "claude", "codex"]);
+      if (platformsRaw) {
+        for (const p of platformsRaw) {
+          if (!validPlatforms.has(p)) {
+            throw new Error(`Invalid platform "${p}". Expected: antigravity, claude, codex.`);
+          }
+        }
+      }
+      const platforms = platformsRaw as PlatformName[] | undefined;
+      const shouldInitVault = getBoolFlag(parsed, "init-vault");
+      let keyBuf: Buffer | undefined;
+      let generatedKey: string | undefined;
+      if (shouldInitVault) {
+        try {
+          const existing = await resolveMasterKey({
+            env,
+            socketPath: runtime?.socketPath,
+            keychain: runtime?.keychain,
+          });
+          keyBuf = existing.key;
+        } catch {
+          generatedKey = generateMasterKey();
+          keyBuf = parseMasterKey(generatedKey);
+        }
+      }
+      try {
+        const res = await runInit({
+          homeDir,
+          workspaceDir,
+          assetsDir: getStringFlag(parsed, "assets-dir"),
+          perryBin: getStringFlag(parsed, "perry-bin"),
+          platforms,
+          dryRun: getBoolFlag(parsed, "dry-run"),
+          initVault: shouldInitVault,
+          key: keyBuf,
+        });
+        if (generatedKey) {
+          stderr.write(
+            "Generated a new master key. Save it securely in your password manager/keychain (not echoed here in JSON mode).\n"
+          );
+          if (!wantJson && isTTY) {
+            stderr.write(`Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}\n`);
+          }
+        }
+        emit("init", res);
+        return 0;
+      } finally {
+        keyBuf?.fill(0);
+      }
+    }
+
+    if (canonicalCmd === "upgrade") {
+      const res = await runUpgrade({
+        homeDir,
+        workspaceDir,
+        assetsDir: getStringFlag(parsed, "assets-dir"),
+        bundleSourcePath: getStringFlag(parsed, "bundle"),
+        perryBin: getStringFlag(parsed, "perry-bin"),
+        dryRun: getBoolFlag(parsed, "dry-run"),
+      });
+      emit("upgrade", res);
+      return 0;
+    }
+
+    if (canonicalCmd === "uninstall") {
+      const deleteVault = getBoolFlag(parsed, "delete-vault");
+      let confirmedDeleteVault = false;
+      if (deleteVault) {
+        if (!isTTY) {
+          throw new Error(
+            "Refusing --delete-vault in non-interactive mode. Run from an interactive TTY."
+          );
+        }
+        confirmedDeleteVault = await confirmOnTty(
+          `Type "DELETE VAULT" to permanently delete ${path.join(workspaceDir, "vault")}: `,
+          "DELETE VAULT",
+          stdin,
+          stderr
+        );
+        if (!confirmedDeleteVault) {
+          throw new Error("Vault deletion aborted: confirmation phrase did not match.");
+        }
+      }
+      const res = await runUninstall({
+        homeDir,
+        workspaceDir,
+        deleteVault,
+        confirmedDeleteVault,
+        dryRun: getBoolFlag(parsed, "dry-run"),
+      });
+      emit("uninstall", res);
+      return 0;
+    }
+
+    if (canonicalCmd === "sync") {
+      const res = await syncWorkspaceRepo(workspaceDir, {
+        pull: !getBoolFlag(parsed, "no-pull"),
+        push: !getBoolFlag(parsed, "no-push"),
+      });
+      emit("sync", res);
+      return 0;
+    }
+
+    if (canonicalCmd === "hook") {
+      const sub = normalizeAction(parsed.positionals[1]);
+      const platform = (getStringFlag(parsed, "platform") ?? "claude").toLowerCase();
+      const rawStdin = await readAllStdin(stdin);
+      const payload = (rawStdin.trim().length > 0 ? JSON.parse(rawStdin) : {}) as HookInput;
+
+      if (sub === "pre_tool_use" || sub === "pre") {
+        let trustChecker: Pick<TrustManager, "check">;
+        try {
+          const ctx = await createWorkspaceEngine({
+            workspaceDir,
+            env,
+            socketPath: runtime?.socketPath,
+            keychain: runtime?.keychain,
+            transcriptRoots: runtime?.transcriptRoots,
+          });
+          trustChecker = ctx.trust;
+        } catch {
+          // Fail closed using default trust policies when vault is locked.
+          trustChecker = {
+            check: async (cat) => ({
+              mode: DEFAULT_TRUST_POLICIES[cat],
+              allowed: DEFAULT_TRUST_POLICIES[cat] === "auto",
+            }),
+          };
+        }
+        const decision = await evaluateGuardHook(payload, trustChecker);
+        if (platform === "claude") {
+          stdout.write(
+            `${JSON.stringify({
+              hookSpecificOutput: {
+                hookEventName: "PreToolUse",
+                permissionDecision: decision.decision,
+                ...(decision.reason ? { permissionDecisionReason: decision.reason } : {}),
+              },
+            })}\n`
+          );
+        } else {
+          stdout.write(`${JSON.stringify(decision)}\n`);
+        }
+        return 0;
+      }
+
+      if (sub === "post_tool_use" || sub === "post") {
+        const ctx = await createWorkspaceEngine({
+          workspaceDir,
+          env,
+          socketPath: runtime?.socketPath,
+          keychain: runtime?.keychain,
+          transcriptRoots: runtime?.transcriptRoots,
+        });
+        const res = await handlePostToolUseHook(payload, ctx.trust);
+        stdout.write(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+
+      throw new Error(`Unknown hook subcommand "${parsed.positionals[1] ?? ""}". Expected pre-tool-use or post-tool-use.`);
+    }
+
+    if (canonicalCmd === "unlock") {
+      const ttlHours = getNumberFlag(parsed, "ttl-hours") ?? 8;
+      let masterKey: string;
+      try {
+        const resolved = await resolveMasterKey({
+          env,
+          socketPath: runtime?.socketPath,
+          keychain: runtime?.keychain,
+        });
+        masterKey = `perry_v1_${resolved.key.toString("base64url")}`;
+        resolved.key.fill(0);
+      } catch {
+        masterKey = await promptSecretOutOfBand({
+          title: "Unlock Perry Vault",
+          label: "Master key (perry_v1_...)",
+        });
+      }
+      const keycheckPath = path.join(workspaceDir, "vault", "keycheck.enc");
+      const keyBuf = parseMasterKey(masterKey);
+      try {
+        let blob: Buffer | null = null;
+        try {
+          blob = await readFile(keycheckPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+        }
+        if (blob && !verifyKeyCheck(keyBuf, blob)) {
+          throw new Error("Master key does not match vault/keycheck.enc.");
+        }
+      } finally {
+        keyBuf.fill(0);
+      }
+      const handle = await startUnlockAgent(masterKey, {
+        socketPath: runtime?.socketPath,
+        ttlMs: ttlHours * 60 * 60 * 1000,
+      });
+      stderr.write(`Perry unlock agent listening on ${handle.socketPath}\n`);
+      await new Promise<void>((resolve) => {
+        const stop = (): void => {
+          void handle.close().finally(resolve);
+        };
+        process.once("SIGINT", stop);
+        process.once("SIGTERM", stop);
+      });
+      return 0;
+    }
+
+    if (canonicalCmd === "export") {
+      const outPath = parsed.positionals[1] ?? getStringFlag(parsed, "out");
+      if (!outPath) throw new Error("Usage: perry export <out.perry>");
+      const { key } = await resolveMasterKey({
+        env,
+        socketPath: runtime?.socketPath,
+        keychain: runtime?.keychain,
+      });
+      try {
+        const passphrase = await promptSecretOutOfBand({
+          title: "Export Perry Vault",
+          label: "Archive passphrase",
+          confirm: true,
+        });
+        const res = await exportEncryptedArchive(
+          path.join(workspaceDir, "vault"),
+          key,
+          passphrase,
+          outPath
+        );
+        emit("export", res);
+        return 0;
+      } finally {
+        key.fill(0);
+      }
+    }
+
+    if (canonicalCmd === "import") {
+      const inPath = parsed.positionals[1] ?? getStringFlag(parsed, "in");
+      if (!inPath) throw new Error("Usage: perry import <in.perry> [--mode restore|merge]");
+      const modeRaw = getStringFlag(parsed, "mode") ?? "restore";
+      if (modeRaw !== "restore" && modeRaw !== "merge") {
+        throw new Error(`Invalid import mode "${modeRaw}". Expected restore or merge.`);
+      }
+      const { key } = await resolveMasterKey({
+        env,
+        socketPath: runtime?.socketPath,
+        keychain: runtime?.keychain,
+      });
+      try {
+        const passphrase = await promptSecretOutOfBand({
+          title: "Import Perry Vault",
+          label: "Archive passphrase",
+        });
+        const res = await importEncryptedArchive(
+          inPath,
+          passphrase,
+          path.join(workspaceDir, "vault"),
+          key,
+          { mode: modeRaw }
+        );
+        emit("import", res);
+        return 0;
+      } finally {
+        key.fill(0);
+      }
+    }
+
+    // Commands below require an unlocked vault key via resolveMasterKey().
+    const ctx = await createWorkspaceEngine({
+      workspaceDir,
+      env,
+      socketPath: runtime?.socketPath,
+      keychain: runtime?.keychain,
+      transcriptRoots: runtime?.transcriptRoots,
+    });
+    const { engine, store, trust } = ctx;
+
+    if (canonicalCmd === "mcp") {
+      const server = new StdioMcpServer(engine, {
+        input: stdin,
+        output: stdout,
+        error: stderr,
+      });
+      server.start();
+      await new Promise<void>((resolve) => {
+        stdin.once("end", resolve);
+        stdin.once("close", resolve);
+      });
+      return 0;
+    }
+
+    if (canonicalCmd === "vault") {
+      const sub = normalizeAction(parsed.positionals[1]);
+      if (sub === "compact") {
+        const minRevs = getNumberFlag(parsed, "min-revisions") ?? 20;
+        const res = await store.compact(minRevs);
+        emit("vault", res);
+        return 0;
+      }
+      throw new Error(`Unknown vault subcommand "${parsed.positionals[1] ?? ""}". Expected compact.`);
+    }
+
+    if (canonicalCmd === "run_ritual") {
+      const ritual = (parsed.positionals[1] ?? getStringFlag(parsed, "ritual")) as RitualType;
+      if (!ritual) throw new Error("Usage: perry run-ritual <morning|evening|weekly|reminders>");
+      const engineRaw = getStringFlag(parsed, "engine") ?? "deterministic";
+      if (engineRaw !== "claude" && engineRaw !== "codex" && engineRaw !== "deterministic") {
+        throw new Error(`Invalid engine "${engineRaw}". Expected claude, codex, or deterministic.`);
+      }
+      const res = await runRitual(store, trust, ritual, { activeEngine: engineRaw });
+      emit("run-ritual", res);
+      return 0;
+    }
+
+    // 1. briefing / session-briefing / session_briefing
+    if (canonicalCmd === "briefing" || canonicalCmd === "session_briefing") {
+      emit("briefing", await engine.sessionBriefing());
+      return 0;
+    }
+
+    // 2. profile
+    if (canonicalCmd === "profile") {
+      const sub = normalizeAction(parsed.positionals[1] || "get");
+      if (sub === "get") {
+        emit("profile", await engine.profile.get());
+        return 0;
+      }
+      if (sub === "patch") {
+        const jsonData = parseJsonFlag(parsed);
+        const patch: Record<string, unknown> = { ...jsonData };
+        for (const [flag, field] of [
+          ["assistant-name", "assistant_name"],
+          ["user-name", "user_name"],
+          ["language", "language"],
+          ["timezone", "timezone"],
+          ["tone", "tone"],
+          ["daily-rhythm", "daily_rhythm"],
+          ["notes", "notes"],
+        ] as const) {
+          const val = getStringFlag(parsed, flag);
+          if (val !== undefined) patch[field] = val;
+        }
+        const roles = getStringArrayFlag(parsed, "roles");
+        if (roles !== undefined) patch.roles = roles;
+        emit("profile", await engine.profile.patch(patch));
+        return 0;
+      }
+      throw new Error(`Unknown profile action "${parsed.positionals[1]}"`);
+    }
+
+    // 3. onboarding
+    if (canonicalCmd === "onboarding") {
+      const sub = normalizeAction(parsed.positionals[1] || "status");
+      if (sub === "status") {
+        emit("onboarding", await engine.onboarding.status());
+        return 0;
+      }
+      if (sub === "record_turn") {
+        const d = parseJsonFlag(parsed);
+        emit(
+          "onboarding",
+          await engine.onboarding.record_turn({
+            module: String(getStringFlag(parsed, "module") ?? d.module ?? ""),
+            question: String(getStringFlag(parsed, "question") ?? d.question ?? ""),
+            answer: String(getStringFlag(parsed, "answer") ?? d.answer ?? ""),
+            open_branches:
+              getStringArrayFlag(parsed, "open-branches") ??
+              (d.open_branches as string[] | undefined),
+            recorded_at:
+              getStringFlag(parsed, "recorded-at") ??
+              (d.recorded_at as string | undefined),
+          })
+        );
+        return 0;
+      }
+      if (sub === "pause") {
+        const d = parseJsonFlag(parsed);
+        emit(
+          "onboarding",
+          await engine.onboarding.pause({
+            current_module:
+              getStringFlag(parsed, "current-module") ??
+              (d.current_module as string | undefined),
+            open_branches:
+              getStringArrayFlag(parsed, "open-branches") ??
+              (d.open_branches as string[] | undefined),
+            summary: getStringFlag(parsed, "summary") ?? (d.summary as string | undefined),
+          })
+        );
+        return 0;
+      }
+      if (sub === "complete") {
+        const d = parseJsonFlag(parsed);
+        emit(
+          "onboarding",
+          await engine.onboarding.complete({
+            summary: getStringFlag(parsed, "summary") ?? (d.summary as string | undefined),
+          })
+        );
+        return 0;
+      }
+      throw new Error(`Unknown onboarding action "${parsed.positionals[1]}"`);
+    }
+
+    // 4. memory
+    if (canonicalCmd === "memory") {
+      const sub = normalizeAction(parsed.positionals[1] || "search");
+      if (sub === "search") {
+        const query = getStringFlag(parsed, "query") ?? parsed.positionals[2] ?? "";
+        emit(
+          "memory",
+          await engine.memory.search(query, {
+            limit: getNumberFlag(parsed, "limit"),
+            sinceMs: getNumberFlag(parsed, "since-ms"),
+            tag: getStringFlag(parsed, "tag"),
+          })
+        );
+        return 0;
+      }
+      if (sub === "upsert") {
+        const d = parseJsonFlag(parsed);
+        emit(
+          "memory",
+          await engine.memory.upsert({
+            id: getStringFlag(parsed, "id") ?? (d.id as string | undefined),
+            topic: String(getStringFlag(parsed, "topic") ?? d.topic ?? ""),
+            content: String(getStringFlag(parsed, "content") ?? d.content ?? ""),
+            tags: getStringArrayFlag(parsed, "tags") ?? (d.tags as string[] | undefined),
+            importance: (getStringFlag(parsed, "importance") ??
+              d.importance) as MemoryData["importance"],
+            source: getStringFlag(parsed, "source") ?? (d.source as string | undefined),
+          })
+        );
+        return 0;
+      }
+      if (sub === "forget") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        emit("memory", await engine.memory.forget(id));
+        return 0;
+      }
+      throw new Error(`Unknown memory action "${parsed.positionals[1]}"`);
+    }
+
+    // 5. tasks
+    if (canonicalCmd === "tasks") {
+      const sub = normalizeAction(parsed.positionals[1] || "list");
+      if (sub === "list") {
+        emit(
+          "tasks",
+          await engine.tasks.list({
+            status: getStringFlag(parsed, "status") as TaskData["status"] | undefined,
+            priority: getStringFlag(parsed, "priority") as TaskData["priority"] | undefined,
+            project: getStringFlag(parsed, "project"),
+            query: getStringFlag(parsed, "query"),
+            includeCompleted: getBoolFlag(parsed, "include-completed"),
+            limit: getNumberFlag(parsed, "limit"),
+          })
+        );
+        return 0;
+      }
+      if (sub === "upsert") {
+        const d = parseJsonFlag(parsed);
+        emit(
+          "tasks",
+          await engine.tasks.upsert({
+            id: getStringFlag(parsed, "id") ?? (d.id as string | undefined),
+            title: String(getStringFlag(parsed, "title") ?? d.title ?? ""),
+            status: (getStringFlag(parsed, "status") ?? d.status) as TaskData["status"] | undefined,
+            due_at: getStringFlag(parsed, "due-at") ?? (d.due_at as string | undefined),
+            snoozed_until:
+              getStringFlag(parsed, "snoozed-until") ??
+              (d.snoozed_until as string | undefined),
+            priority: (getStringFlag(parsed, "priority") ??
+              d.priority) as TaskData["priority"] | undefined,
+            project: getStringFlag(parsed, "project") ?? (d.project as string | undefined),
+            waiting_on:
+              getStringFlag(parsed, "waiting-on") ?? (d.waiting_on as string | undefined),
+            notes: getStringFlag(parsed, "notes") ?? (d.notes as string | undefined),
+            completed_at:
+              getStringFlag(parsed, "completed-at") ??
+              (d.completed_at as string | undefined),
+          })
+        );
+        return 0;
+      }
+      if (sub === "complete") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        emit(
+          "tasks",
+          await engine.tasks.complete(id, getStringFlag(parsed, "completed-at"))
+        );
+        return 0;
+      }
+      if (sub === "snooze") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        const until =
+          getStringFlag(parsed, "until") ??
+          getStringFlag(parsed, "snoozed-until") ??
+          parsed.positionals[3] ??
+          "";
+        emit("tasks", await engine.tasks.snooze(id, until));
+        return 0;
+      }
+      throw new Error(`Unknown tasks action "${parsed.positionals[1]}"`);
+    }
+
+    // 6. life-tracker / life_tracker
+    if (canonicalCmd === "life_tracker") {
+      const sub = normalizeAction(parsed.positionals[1] || "summary");
+      if (sub === "summary") {
+        emit(
+          "life-tracker",
+          await engine.lifeTracker.summary({
+            since: getStringFlag(parsed, "since"),
+            until: getStringFlag(parsed, "until"),
+            area: getStringFlag(parsed, "area") as LifeLogData["area"] | undefined,
+          })
+        );
+        return 0;
+      }
+      if (sub === "log") {
+        const d = parseJsonFlag(parsed);
+        emit(
+          "life-tracker",
+          await engine.lifeTracker.log({
+            id: getStringFlag(parsed, "id") ?? (d.id as string | undefined),
+            area: (getStringFlag(parsed, "area") ?? d.area) as LifeLogData["area"],
+            date: getStringFlag(parsed, "date") ?? (d.date as string | undefined),
+            summary: String(getStringFlag(parsed, "summary") ?? d.summary ?? ""),
+            value: getNumberFlag(parsed, "value") ?? (d.value as number | undefined),
+            unit: getStringFlag(parsed, "unit") ?? (d.unit as string | undefined),
+            goal_id: getStringFlag(parsed, "goal-id") ?? (d.goal_id as string | undefined),
+            habit_id: getStringFlag(parsed, "habit-id") ?? (d.habit_id as string | undefined),
+            tags: getStringArrayFlag(parsed, "tags") ?? (d.tags as string[] | undefined),
+          })
+        );
+        return 0;
+      }
+      if (sub === "upsert_goal") {
+        const d = parseJsonFlag(parsed);
+        emit(
+          "life-tracker",
+          await engine.lifeTracker.upsert_goal({
+            id: getStringFlag(parsed, "id") ?? (d.id as string | undefined),
+            title: String(getStringFlag(parsed, "title") ?? d.title ?? ""),
+            area: (getStringFlag(parsed, "area") ?? d.area) as GoalData["area"],
+            status: (getStringFlag(parsed, "status") ?? d.status) as GoalData["status"] | undefined,
+            target_date:
+              getStringFlag(parsed, "target-date") ?? (d.target_date as string | undefined),
+            progress: getNumberFlag(parsed, "progress") ?? (d.progress as number | undefined),
+            notes: getStringFlag(parsed, "notes") ?? (d.notes as string | undefined),
+          })
+        );
+        return 0;
+      }
+      if (sub === "weekly_review") {
+        emit(
+          "life-tracker",
+          await engine.lifeTracker.weekly_review({
+            weekEnding: getStringFlag(parsed, "week-ending"),
+          })
+        );
+        return 0;
+      }
+      throw new Error(`Unknown life-tracker action "${parsed.positionals[1]}"`);
+    }
+
+    // 7. research
+    if (canonicalCmd === "research") {
+      const sub = normalizeAction(parsed.positionals[1] || "list");
+      if (sub === "list") {
+        emit(
+          "research",
+          await engine.research.list({
+            status: getStringFlag(parsed, "status") as ResearchData["status"] | undefined,
+            query: getStringFlag(parsed, "query"),
+            limit: getNumberFlag(parsed, "limit"),
+          })
+        );
+        return 0;
+      }
+      if (sub === "upsert") {
+        const d = parseJsonFlag(parsed);
+        emit(
+          "research",
+          await engine.research.upsert({
+            id: getStringFlag(parsed, "id") ?? (d.id as string | undefined),
+            title: String(getStringFlag(parsed, "title") ?? d.title ?? ""),
+            status: (getStringFlag(parsed, "status") ??
+              d.status) as ResearchData["status"] | undefined,
+            query: getStringFlag(parsed, "query") ?? (d.query as string | undefined),
+            findings: getStringFlag(parsed, "findings") ?? (d.findings as string | undefined),
+            urls: getStringArrayFlag(parsed, "urls") ?? (d.urls as string[] | undefined),
+            tags: getStringArrayFlag(parsed, "tags") ?? (d.tags as string[] | undefined),
+          })
+        );
+        return 0;
+      }
+      if (sub === "archive") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        emit("research", await engine.research.archive(id));
+        return 0;
+      }
+      throw new Error(`Unknown research action "${parsed.positionals[1]}"`);
+    }
+
+    // 8. files-index / files_index
+    if (canonicalCmd === "files_index") {
+      const sub = normalizeAction(parsed.positionals[1] || "search");
+      if (sub === "search") {
+        const query = getStringFlag(parsed, "query") ?? parsed.positionals[2] ?? "";
+        emit(
+          "files-index",
+          await engine.filesIndex.search(query, {
+            tag: getStringFlag(parsed, "tag"),
+            limit: getNumberFlag(parsed, "limit"),
+          })
+        );
+        return 0;
+      }
+      if (sub === "register") {
+        const d = parseJsonFlag(parsed);
+        emit(
+          "files-index",
+          await engine.filesIndex.register({
+            id: getStringFlag(parsed, "id") ?? (d.id as string | undefined),
+            path: String(getStringFlag(parsed, "path") ?? d.path ?? ""),
+            title: String(getStringFlag(parsed, "title") ?? d.title ?? ""),
+            tags: getStringArrayFlag(parsed, "tags") ?? (d.tags as string[] | undefined),
+            digest: getStringFlag(parsed, "digest") ?? (d.digest as string | undefined),
+            mime_type:
+              getStringFlag(parsed, "mime-type") ?? (d.mime_type as string | undefined),
+            size_bytes:
+              getNumberFlag(parsed, "size-bytes") ?? (d.size_bytes as number | undefined),
+            registered_at:
+              getStringFlag(parsed, "registered-at") ??
+              (d.registered_at as string | undefined),
+          })
+        );
+        return 0;
+      }
+      if (sub === "remove") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        emit("files-index", await engine.filesIndex.remove(id));
+        return 0;
+      }
+      throw new Error(`Unknown files-index action "${parsed.positionals[1]}"`);
+    }
+
+    // 9. comms-snapshot / comms_snapshot
+    if (canonicalCmd === "comms_snapshot") {
+      const sub = normalizeAction(parsed.positionals[1] || "get");
+      if (sub === "get") {
+        emit("comms-snapshot", await engine.commsSnapshot.get());
+        return 0;
+      }
+      if (sub === "save") {
+        const d = parseJsonFlag(parsed);
+        emit(
+          "comms-snapshot",
+          await engine.commsSnapshot.save({
+            captured_at:
+              getStringFlag(parsed, "captured-at") ??
+              (d.captured_at as string | undefined),
+            fresh_until:
+              getStringFlag(parsed, "fresh-until") ??
+              (d.fresh_until as string | undefined),
+            source: getStringFlag(parsed, "source") ?? (d.source as string | undefined),
+            inbox_summary:
+              getStringFlag(parsed, "inbox-summary") ??
+              (d.inbox_summary as string | undefined),
+            highlights:
+              getStringArrayFlag(parsed, "highlights") ??
+              (d.highlights as string[] | undefined),
+            meetings: d.meetings as
+              | Array<{
+                  title: string;
+                  start_at: string;
+                  end_at?: string;
+                  location?: string;
+                  attendees?: string[];
+                }>
+              | undefined,
+          })
+        );
+        return 0;
+      }
+      throw new Error(`Unknown comms-snapshot action "${parsed.positionals[1]}"`);
+    }
+
+    // 10. trust (check, list-policies, tighten ONLY; set --interactive requires TTY/OOB)
+    if (canonicalCmd === "trust") {
+      const sub = normalizeAction(parsed.positionals[1] || "list_policies");
+      if (sub === "list_policies") {
+        emit("trust", await engine.trust.list_policies());
+        return 0;
+      }
+      if (sub === "check") {
+        const cat = assertCategory(
+          getStringFlag(parsed, "category") ?? parsed.positionals[2] ?? ""
+        );
+        emit("trust", await engine.trust.check(cat));
+        return 0;
+      }
+      if (sub === "tighten") {
+        const cat = assertCategory(
+          getStringFlag(parsed, "category") ?? parsed.positionals[2] ?? ""
+        );
+        const mode = assertTrustMode(
+          getStringFlag(parsed, "mode") ?? parsed.positionals[3] ?? ""
+        );
+        const updated = await engine.trust.tighten(cat, mode);
+        emit("trust", { category: cat, mode: updated });
+        return 0;
+      }
+      if (sub === "set") {
+        if (!getBoolFlag(parsed, "interactive")) {
+          throw new Error(
+            "Refusing `trust set` without --interactive. Agents may only call `trust tighten`."
+          );
+        }
+        if (!isTTY && !runtime?.outOfBandConfirmed) {
+          throw new Error(
+            "Refusing `trust set --interactive` in non-interactive mode (requires TTY or out-of-band confirmation)."
+          );
+        }
+        const cat = assertCategory(
+          getStringFlag(parsed, "category") ?? parsed.positionals[2] ?? ""
+        );
+        const mode = assertTrustMode(
+          getStringFlag(parsed, "mode") ?? parsed.positionals[3] ?? ""
+        );
+        if (!runtime?.outOfBandConfirmed) {
+          const confirmed = await promptSecretOutOfBand({
+            title: `Confirm trust policy change`,
+            label: `Type YES to set ${cat} = ${mode}`,
+          });
+          if (confirmed.trim().toUpperCase() !== "YES") {
+            throw new Error("Trust policy change aborted: confirmation was not YES.");
+          }
+        }
+        const updated = await trust.setPolicyOutOfBand(cat, mode);
+        emit("trust", { category: cat, mode: updated });
+        return 0;
+      }
+      throw new Error(
+        `Unknown or forbidden trust action "${parsed.positionals[1]}". Allowed: list-policies, check, tighten, set --interactive.`
+      );
+    }
+
+    // 11. approvals
+    if (canonicalCmd === "approvals") {
+      const sub = normalizeAction(parsed.positionals[1] || "list_pending");
+      if (sub === "list_pending") {
+        emit("approvals", await engine.approvals.list_pending());
+        return 0;
+      }
+      if (sub === "audit_log") {
+        emit("approvals", await engine.approvals.audit_log(getNumberFlag(parsed, "limit")));
+        return 0;
+      }
+      if (sub === "request") {
+        const d = parseJsonFlag(parsed);
+        const cat = assertCategory(
+          String(getStringFlag(parsed, "category") ?? d.category ?? "")
+        );
+        emit(
+          "approvals",
+          await engine.approvals.request({
+            category: cat,
+            action: String(
+              getStringFlag(parsed, "operation") ??
+                getStringFlag(parsed, "action") ??
+                d.action ??
+                d.operation ??
+                ""
+            ),
+            target: getStringFlag(parsed, "target") ?? (d.target as string | undefined),
+            preview: String(getStringFlag(parsed, "preview") ?? d.preview ?? ""),
+            impact: getStringFlag(parsed, "impact") ?? (d.impact as string | undefined),
+            platform: getStringFlag(parsed, "platform") ?? (d.platform as string | undefined),
+          })
+        );
+        return 0;
+      }
+      if (sub === "record_outcome") {
+        const d = parseJsonFlag(parsed);
+        const approvalId = String(
+          getStringFlag(parsed, "approval-id") ??
+            getStringFlag(parsed, "id") ??
+            parsed.positionals[2] ??
+            d.approval_id ??
+            ""
+        );
+        const outcome = String(
+          getStringFlag(parsed, "outcome") ?? parsed.positionals[3] ?? d.outcome ?? ""
+        ) as ApprovalOutcome;
+        const note = getStringFlag(parsed, "note") ?? (d.note as string | undefined);
+        emit(
+          "approvals",
+          await engine.approvals.record_outcome(approvalId, outcome, note)
+        );
+        return 0;
+      }
+      throw new Error(`Unknown approvals action "${parsed.positionals[1]}"`);
+    }
+
+    // 12. handoff
+    if (canonicalCmd === "handoff") {
+      const sub = normalizeAction(parsed.positionals[1] || "latest");
+      if (sub === "latest") {
+        emit("handoff", await engine.handoff.latest());
+        return 0;
+      }
+      if (sub === "save") {
+        const d = parseJsonFlag(parsed);
+        emit(
+          "handoff",
+          await engine.handoff.save({
+            summary: String(getStringFlag(parsed, "summary") ?? d.summary ?? ""),
+            platform: String(getStringFlag(parsed, "platform") ?? d.platform ?? ""),
+            workspace:
+              getStringFlag(parsed, "workspace") ?? (d.workspace as string | undefined),
+            next_steps:
+              getStringArrayFlag(parsed, "next-steps") ??
+              (d.next_steps as string[] | undefined),
+            open_questions:
+              getStringArrayFlag(parsed, "open-questions") ??
+              (d.open_questions as string[] | undefined),
+            created_at:
+              getStringFlag(parsed, "created-at") ?? (d.created_at as string | undefined),
+          })
+        );
+        return 0;
+      }
+      throw new Error(`Unknown handoff action "${parsed.positionals[1]}"`);
+    }
+
+    // 13. transcripts
+    if (canonicalCmd === "transcripts") {
+      const sub = normalizeAction(parsed.positionals[1] || "search");
+      if (sub === "sync") {
+        if (getBoolFlag(parsed, "purge-source")) {
+          throw new Error(
+            "Refusing --purge-source on `transcripts sync`. Use `perry transcripts archive --purge-source` in an interactive TTY."
+          );
+        }
+        emit(
+          "transcripts",
+          await engine.transcripts.sync({
+            scope: getStringFlag(parsed, "scope") as "perry-only" | "all" | undefined,
+            approvedPersonalDirs: getStringArrayFlag(parsed, "approved-personal-dirs"),
+            sinceMs: getNumberFlag(parsed, "since-ms"),
+          })
+        );
+        return 0;
+      }
+      if (sub === "archive") {
+        const wantPurge = getBoolFlag(parsed, "purge-source");
+        let confirmedPurge = false;
+        if (wantPurge) {
+          if (!isTTY) {
+            throw new Error(
+              "Refusing --purge-source in non-interactive mode. Run `perry transcripts archive --purge-source` from an interactive TTY."
+            );
+          }
+          confirmedPurge = await confirmOnTty(
+            'Type "DELETE" to permanently delete synced source transcript files: ',
+            "DELETE",
+            stdin,
+            stderr
+          );
+          if (!confirmedPurge) {
+            throw new Error("Transcript purge aborted: confirmation phrase did not match.");
+          }
+        }
+        const res = await syncHostTranscripts(store, {
+          roots: runtime?.transcriptRoots,
+          scope: getStringFlag(parsed, "scope") as "perry-only" | "all" | undefined,
+          approvedPersonalDirs: getStringArrayFlag(parsed, "approved-personal-dirs"),
+          sinceMs: getNumberFlag(parsed, "since-ms"),
+          purgeSource: wantPurge,
+          confirmedPurge,
+        });
+        emit("transcripts", res);
+        return 0;
+      }
+      if (sub === "search") {
+        const query = getStringFlag(parsed, "query") ?? parsed.positionals[2] ?? "";
+        emit(
+          "transcripts",
+          await engine.transcripts.search(query, {
+            platform: getStringFlag(parsed, "platform") as TranscriptPlatform | undefined,
+            limit: getNumberFlag(parsed, "limit"),
+          })
+        );
+        return 0;
+      }
+      if (sub === "get_digest") {
+        const sessionId = getStringFlag(parsed, "session-id") ?? parsed.positionals[2] ?? "";
+        const platform = getStringFlag(parsed, "platform") as
+          | TranscriptPlatform
+          | undefined;
+        emit("transcripts", await engine.transcripts.get_digest(sessionId, platform));
+        return 0;
+      }
+      throw new Error(`Unknown transcripts action "${parsed.positionals[1]}"`);
+    }
+
+    // 14. notify
+    if (canonicalCmd === "notify") {
+      const title = getStringFlag(parsed, "title") ?? parsed.positionals[1] ?? "";
+      const body = getStringFlag(parsed, "body") ?? parsed.positionals[2] ?? "";
+      if (!title || !body) {
+        throw new Error("Usage: perry notify --title <title> --body <body>");
+      }
+      emit("notify", await engine.notify({ title, body }));
+      return 0;
+    }
+
+    // 15. schedule
+    if (canonicalCmd === "schedule") {
+      const sub = normalizeAction(parsed.positionals[1] || "get");
+      if (sub === "get") {
+        emit("schedule", await engine.schedule.get());
+        return 0;
+      }
+      if (sub === "update") {
+        const d = parseJsonFlag(parsed);
+        const enabledRaw = getStringArrayFlag(parsed, "enabled-rituals");
+        const connectorsRaw = getStringArrayFlag(parsed, "approved-background-connectors");
+        const patch: Record<string, unknown> = { ...d };
+        for (const [flag, field] of [
+          ["timezone", "timezone"],
+          ["morning-time", "morning_time"],
+          ["evening-time", "evening_time"],
+          ["weekly-time", "weekly_time"],
+          ["quiet-hours-start", "quiet_hours_start"],
+          ["quiet-hours-end", "quiet_hours_end"],
+        ] as const) {
+          const val = getStringFlag(parsed, flag);
+          if (val !== undefined) patch[field] = val;
+        }
+        const weeklyDay = getNumberFlag(parsed, "weekly-day");
+        if (weeklyDay !== undefined) patch.weekly_day = weeklyDay;
+        const maxPerHour = getNumberFlag(parsed, "max-notifications-per-hour");
+        if (maxPerHour !== undefined) patch.max_notifications_per_hour = maxPerHour;
+        if (enabledRaw !== undefined) patch.enabled_rituals = enabledRaw;
+        if (connectorsRaw !== undefined) patch.approved_background_connectors = connectorsRaw;
+        if (parsed.flags.has("sidecar-enabled")) {
+          patch.sidecar_enabled = getBoolFlag(parsed, "sidecar-enabled");
+        }
+        emit("schedule", await engine.schedule.update(patch));
+        return 0;
+      }
+      if (sub === "record_run") {
+        const d = parseJsonFlag(parsed);
+        emit(
+          "schedule",
+          await engine.schedule.record_run({
+            ritual_type: (getStringFlag(parsed, "ritual-type") ??
+              d.ritual_type) as RitualType,
+            local_date: String(getStringFlag(parsed, "local-date") ?? d.local_date ?? ""),
+            status: (getStringFlag(parsed, "status") ?? d.status) as RitualRunData["status"],
+            summary: getStringFlag(parsed, "summary") ?? (d.summary as string | undefined),
+            delivered_via:
+              getStringFlag(parsed, "delivered-via") ??
+              (d.delivered_via as string | undefined),
+            fallback_used: parsed.flags.has("fallback-used")
+              ? getBoolFlag(parsed, "fallback-used")
+              : (d.fallback_used as boolean | undefined),
+            ran_at: getStringFlag(parsed, "ran-at") ?? (d.ran_at as string | undefined),
+          })
+        );
+        return 0;
+      }
+      if (sub === "list_runs") {
+        emit(
+          "schedule",
+          await engine.schedule.list_runs({
+            ritual_type: getStringFlag(parsed, "ritual-type") as RitualType | undefined,
+            local_date: getStringFlag(parsed, "local-date"),
+            limit: getNumberFlag(parsed, "limit"),
+          })
+        );
+        return 0;
+      }
+      if (sub === "apply") {
+        const platform = (getStringFlag(parsed, "platform") ??
+          process.platform) as NodeJS.Platform;
+        const res = await applyLocalSchedules(store, {
+          platform,
+          dryRun: getBoolFlag(parsed, "dry-run"),
+          configRoot: getStringFlag(parsed, "config-root"),
+          perryBin: getStringFlag(parsed, "perry-bin"),
+        });
+        emit("schedule", res);
+        return 0;
+      }
+      throw new Error(`Unknown schedule action "${parsed.positionals[1]}"`);
+    }
+
+    throw new Error(`Unknown command "${cmd}". Run \`perry --help\` for usage.`);
+  } catch (err) {
+    stderr.write(`${redactSecrets(err instanceof Error ? err.message : String(err))}\n`);
+    return 1;
+  }
+}

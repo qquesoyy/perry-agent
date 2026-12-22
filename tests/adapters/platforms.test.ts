@@ -1,0 +1,708 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { promisify } from "node:util";
+import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
+import { VaultStore } from "../../src/vault/store.js";
+import {
+  detectInstalledPlatforms,
+  FENCE_END,
+  FENCE_START,
+} from "../../src/adapters/detect.js";
+import {
+  installAntigravity,
+  uninstallAntigravity,
+} from "../../src/adapters/antigravity.js";
+import { installClaude, uninstallClaude } from "../../src/adapters/claude.js";
+import { installCodex, uninstallCodex } from "../../src/adapters/codex.js";
+import {
+  runDoctor,
+  runInit,
+  runUninstall,
+  runUpgrade,
+} from "../../src/adapters/installer.js";
+import { createWorkspaceEngine, runCli } from "../../src/cli/commands.js";
+
+const execFileAsync = promisify(execFile);
+
+async function exists(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  let count = 0;
+  let pos = 0;
+  while (true) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx === -1) return count;
+    count += 1;
+    pos = idx + needle.length;
+  }
+}
+
+async function seedAssetsDir(root: string): Promise<string> {
+  const assetsDir = path.join(root, "assets");
+  await mkdir(path.join(assetsDir, "rules"), { recursive: true });
+  await mkdir(path.join(assetsDir, "skills", "perry-briefing"), { recursive: true });
+  await mkdir(path.join(assetsDir, "skills", "perry-onboarding"), { recursive: true });
+
+  await writeFile(
+    path.join(assetsDir, "rules", "PERRY_CORE.md"),
+    "# Perry Core Rules\nKeep briefings short and mobile-first.\n",
+    "utf8"
+  );
+  await writeFile(
+    path.join(assetsDir, "skills", "perry-briefing", "SKILL.md"),
+    "---\nname: perry-briefing\ndescription: Session briefing\n---\nRun briefing.\n",
+    "utf8"
+  );
+  await writeFile(
+    path.join(assetsDir, "skills", "perry-onboarding", "SKILL.md"),
+    "---\nname: perry-onboarding\ndescription: Deep onboarding\n---\nRun onboarding.\n",
+    "utf8"
+  );
+  return assetsDir;
+}
+
+async function seedFakeHome(root: string): Promise<{
+  homeDir: string;
+  claudeJsonInitial: Record<string, unknown>;
+  claudeMdInitial: string;
+  claudeSettingsInitial: Record<string, unknown>;
+  codexTomlInitial: string;
+  codexAgentsInitial: string;
+  antigravityUserConfigInitial: string;
+}> {
+  const homeDir = path.join(root, "home");
+  await mkdir(path.join(homeDir, ".gemini", "config", "plugins", "other-plugin"), {
+    recursive: true,
+  });
+  await mkdir(path.join(homeDir, ".gemini", "config", "sidecars", "other-sidecar"), {
+    recursive: true,
+  });
+  await mkdir(path.join(homeDir, ".claude", "skills", "my-custom-skill"), {
+    recursive: true,
+  });
+  await mkdir(path.join(homeDir, ".codex", "skills", "custom-codex"), {
+    recursive: true,
+  });
+
+  const antigravityUserConfigInitial = JSON.stringify(
+    { sidecars: { "other-sidecar": { enabled: true } } },
+    null,
+    2
+  );
+  await writeFile(
+    path.join(homeDir, ".gemini", "config", "user_config.json"),
+    antigravityUserConfigInitial,
+    "utf8"
+  );
+  await writeFile(
+    path.join(homeDir, ".gemini", "config", "plugins", "other-plugin", "plugin.json"),
+    JSON.stringify({ name: "other-plugin" }),
+    "utf8"
+  );
+  await writeFile(
+    path.join(homeDir, ".gemini", "config", "sidecars", "other-sidecar", "sidecar.json"),
+    JSON.stringify({ builtin: "custom" }),
+    "utf8"
+  );
+
+  const claudeJsonInitial = {
+    theme: "dark",
+    customFlag: 42,
+    mcpServers: {
+      github: {
+        command: "npx",
+        args: ["-y", "@modelcontextprotocol/server-github"],
+      },
+    },
+  };
+  await writeFile(
+    path.join(homeDir, ".claude.json"),
+    JSON.stringify(claudeJsonInitial, null, 2) + "\n",
+    "utf8"
+  );
+
+  const claudeMdInitial = "# My Custom Rules\nAlways use strict TypeScript.\n";
+  await writeFile(path.join(homeDir, ".claude", "CLAUDE.md"), claudeMdInitial, "utf8");
+  await writeFile(
+    path.join(homeDir, ".claude", "skills", "my-custom-skill", "SKILL.md"),
+    "---\nname: my-custom-skill\n---\nKeep me.\n",
+    "utf8"
+  );
+
+  const claudeSettingsInitial = {
+    model: "sonnet",
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: "Bash",
+          hooks: [{ type: "command", command: "echo user-pre-hook" }],
+        },
+      ],
+    },
+  };
+  await writeFile(
+    path.join(homeDir, ".claude", "settings.json"),
+    JSON.stringify(claudeSettingsInitial, null, 2) + "\n",
+    "utf8"
+  );
+
+  const codexTomlInitial = [
+    "# Top-level user comment",
+    "",
+    "[model]",
+    'name = "gpt-5"',
+    "",
+    "[notes]",
+    'body = """',
+    "[mcp_servers.perry_agent]",
+    "this is inside a multiline string and must stay untouched",
+    '"""',
+    "",
+    "[mcp_servers.existing]",
+    'command = "existing-bin"',
+    'args = ["--flag"]',
+    "# Trailing user comment",
+    "",
+  ].join("\n");
+  await writeFile(path.join(homeDir, ".codex", "config.toml"), codexTomlInitial, "utf8");
+
+  const codexAgentsInitial = "# Codex User Instructions\nNever rewrite history.\n";
+  await writeFile(path.join(homeDir, ".codex", "AGENTS.md"), codexAgentsInitial, "utf8");
+  await writeFile(
+    path.join(homeDir, ".codex", "skills", "custom-codex", "SKILL.md"),
+    "---\nname: custom-codex\n---\nKeep me.\n",
+    "utf8"
+  );
+
+  return {
+    homeDir,
+    claudeJsonInitial,
+    claudeMdInitial,
+    claudeSettingsInitial,
+    codexTomlInitial,
+    codexAgentsInitial,
+    antigravityUserConfigInitial,
+  };
+}
+
+test("all three platform adapters are non-destructive, idempotent, and cleanly reversible", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-adapters-"));
+  try {
+    const assetsDir = await seedAssetsDir(root);
+    const workspaceDir = path.join(root, "my-perry");
+    await mkdir(workspaceDir, { recursive: true });
+    const fixture = await seedFakeHome(root);
+    const { homeDir } = fixture;
+
+    const detected = await detectInstalledPlatforms(homeDir);
+    assert.equal(detected.antigravity, true);
+    assert.equal(detected.claude, true);
+    assert.equal(detected.codex, true);
+
+    const commonOpts = {
+      homeDir,
+      assetsDir,
+      workspaceDir,
+      perryBin: "/usr/local/bin/perry",
+    };
+
+    // Install TWICE to verify idempotency.
+    await installAntigravity(commonOpts);
+    await installClaude(commonOpts);
+    await installCodex(commonOpts);
+
+    await installAntigravity(commonOpts);
+    await installClaude(commonOpts);
+    await installCodex(commonOpts);
+
+    // --- Antigravity ---
+    const pluginDir = path.join(homeDir, ".gemini", "config", "plugins", "perry-agent");
+    const pluginJson = JSON.parse(await readFile(path.join(pluginDir, "plugin.json"), "utf8"));
+    assert.equal(pluginJson.name, "perry-agent");
+
+    const agMcpRaw = await readFile(path.join(pluginDir, "mcp_config.json"), "utf8");
+    const agMcp = JSON.parse(agMcpRaw);
+    assert.ok(agMcp.mcpServers["perry-agent"]);
+    assert.doesNotMatch(agMcpRaw, /PERRY_VAULT_KEY|perry_v1_/);
+
+    const agHooks = JSON.parse(await readFile(path.join(pluginDir, "hooks.json"), "utf8"));
+    assert.ok(agHooks.hooks || agHooks.PreToolUse);
+
+    const agRules = await readFile(path.join(pluginDir, "rules", "AGENTS.md"), "utf8");
+    assert.equal(countOccurrences(agRules, FENCE_START), 1);
+    assert.equal(countOccurrences(agRules, FENCE_END), 1);
+    assert.match(agRules, /Keep briefings short/);
+
+    assert.equal(
+      await exists(path.join(pluginDir, "skills", "perry-briefing", "SKILL.md")),
+      true
+    );
+    assert.equal(
+      await exists(path.join(pluginDir, "skills", "perry-onboarding", "SKILL.md")),
+      true
+    );
+    const morningSidecar = JSON.parse(
+      await readFile(
+        path.join(homeDir, ".gemini", "config", "sidecars", "perry-agent-morning", "sidecar.json"),
+        "utf8"
+      )
+    );
+    assert.equal(morningSidecar.builtin, "schedule");
+
+    // user_config.json MUST NEVER be touched to auto-enable sidecars!
+    const userConfigAfter = await readFile(
+      path.join(homeDir, ".gemini", "config", "user_config.json"),
+      "utf8"
+    );
+    assert.equal(userConfigAfter, fixture.antigravityUserConfigInitial);
+
+    // --- Claude Code ---
+    const claudeJsonRaw = await readFile(path.join(homeDir, ".claude.json"), "utf8");
+    const claudeJson = JSON.parse(claudeJsonRaw);
+    assert.equal(claudeJson.theme, "dark");
+    assert.equal(claudeJson.customFlag, 42);
+    assert.deepEqual(claudeJson.mcpServers.github, fixture.claudeJsonInitial.mcpServers && (fixture.claudeJsonInitial.mcpServers as Record<string, unknown>).github);
+    assert.ok(claudeJson.mcpServers["perry-agent"]);
+    assert.doesNotMatch(claudeJsonRaw, /PERRY_VAULT_KEY|perry_v1_/);
+
+    const claudeMd = await readFile(path.join(homeDir, ".claude", "CLAUDE.md"), "utf8");
+    assert.ok(claudeMd.startsWith(fixture.claudeMdInitial));
+    assert.equal(countOccurrences(claudeMd, FENCE_START), 1);
+    assert.equal(countOccurrences(claudeMd, FENCE_END), 1);
+
+    assert.equal(
+      await exists(path.join(homeDir, ".claude", "skills", "my-custom-skill", "SKILL.md")),
+      true
+    );
+    assert.equal(
+      await exists(path.join(homeDir, ".claude", "skills", "perry-briefing", "SKILL.md")),
+      true
+    );
+
+    const claudeSettings = JSON.parse(
+      await readFile(path.join(homeDir, ".claude", "settings.json"), "utf8")
+    );
+    assert.equal(claudeSettings.model, "sonnet");
+    assert.equal(claudeSettings.hooks.PreToolUse.length, 2);
+    assert.equal(claudeSettings.hooks.PreToolUse[0].matcher, "Bash");
+    assert.equal(claudeSettings.hooks.PostToolUse.length, 1);
+
+    // --- Codex ---
+    const codexToml = await readFile(path.join(homeDir, ".codex", "config.toml"), "utf8");
+    assert.ok(codexToml.includes("# Top-level user comment"));
+    assert.ok(codexToml.includes('[mcp_servers.existing]\ncommand = "existing-bin"\nargs = ["--flag"]\n# Trailing user comment'));
+    assert.ok(codexToml.includes("this is inside a multiline string and must stay untouched"));
+    assert.equal(countOccurrences(codexToml, "[mcp_servers.perry_agent]\ncommand ="), 1);
+    assert.doesNotMatch(codexToml, /PERRY_VAULT_KEY|perry_v1_/);
+
+    const codexAgents = await readFile(path.join(homeDir, ".codex", "AGENTS.md"), "utf8");
+    assert.ok(codexAgents.startsWith(fixture.codexAgentsInitial));
+    assert.equal(countOccurrences(codexAgents, FENCE_START), 1);
+    assert.equal(countOccurrences(codexAgents, FENCE_END), 1);
+
+    assert.equal(
+      await exists(path.join(homeDir, ".codex", "skills", "custom-codex", "SKILL.md")),
+      true
+    );
+    assert.equal(
+      await exists(path.join(homeDir, ".codex", "skills", "perry-briefing", "SKILL.md")),
+      true
+    );
+
+    // --- Uninstall all 3 ---
+    await uninstallAntigravity({ homeDir });
+    await uninstallClaude({ homeDir });
+    await uninstallCodex({ homeDir });
+
+    assert.equal(await exists(pluginDir), false);
+    assert.equal(
+      await exists(path.join(homeDir, ".gemini", "config", "sidecars", "perry-agent-morning")),
+      false
+    );
+    assert.equal(
+      await exists(path.join(homeDir, ".gemini", "config", "plugins", "other-plugin", "plugin.json")),
+      true
+    );
+    assert.equal(
+      await exists(path.join(homeDir, ".gemini", "config", "sidecars", "other-sidecar", "sidecar.json")),
+      true
+    );
+    assert.equal(
+      await readFile(path.join(homeDir, ".gemini", "config", "user_config.json"), "utf8"),
+      fixture.antigravityUserConfigInitial
+    );
+
+    const claudeJsonAfter = JSON.parse(await readFile(path.join(homeDir, ".claude.json"), "utf8"));
+    assert.deepEqual(claudeJsonAfter, fixture.claudeJsonInitial);
+    assert.equal(
+      await readFile(path.join(homeDir, ".claude", "CLAUDE.md"), "utf8"),
+      fixture.claudeMdInitial
+    );
+    assert.equal(
+      await exists(path.join(homeDir, ".claude", "skills", "my-custom-skill", "SKILL.md")),
+      true
+    );
+    assert.equal(
+      await exists(path.join(homeDir, ".claude", "skills", "perry-briefing")),
+      false
+    );
+    const claudeSettingsAfter = JSON.parse(
+      await readFile(path.join(homeDir, ".claude", "settings.json"), "utf8")
+    );
+    assert.deepEqual(claudeSettingsAfter, fixture.claudeSettingsInitial);
+
+    assert.equal(
+      await readFile(path.join(homeDir, ".codex", "config.toml"), "utf8"),
+      fixture.codexTomlInitial
+    );
+    assert.equal(
+      await readFile(path.join(homeDir, ".codex", "AGENTS.md"), "utf8"),
+      fixture.codexAgentsInitial
+    );
+    assert.equal(
+      await exists(path.join(homeDir, ".codex", "skills", "custom-codex", "SKILL.md")),
+      true
+    );
+    assert.equal(
+      await exists(path.join(homeDir, ".codex", "skills", "perry-briefing")),
+      false
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("fenced block updater replaces in place and rejects malformed markers", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-fence-"));
+  try {
+    const assetsDir = await seedAssetsDir(root);
+    const homeDir = path.join(root, "home");
+    await mkdir(path.join(homeDir, ".claude"), { recursive: true });
+    const claudeMdPath = path.join(homeDir, ".claude", "CLAUDE.md");
+
+    await writeFile(
+      claudeMdPath,
+      `Header\n\n${FENCE_START}\nold rules\n${FENCE_END}\n\nFooter\n`,
+      "utf8"
+    );
+    await installClaude({ homeDir, assetsDir, perryBin: "perry" });
+    const updated = await readFile(claudeMdPath, "utf8");
+    assert.ok(updated.startsWith("Header\n\n" + FENCE_START));
+    assert.ok(updated.endsWith(FENCE_END + "\n\nFooter\n"));
+    assert.doesNotMatch(updated, /old rules/);
+    assert.match(updated, /Keep briefings short/);
+
+    await uninstallClaude({ homeDir });
+    assert.equal(await readFile(claudeMdPath, "utf8"), "Header\n\nFooter\n");
+
+    await writeFile(claudeMdPath, `Header\n${FENCE_START}\nunterminated\n`, "utf8");
+    await assert.rejects(() => installClaude({ homeDir, assetsDir, perryBin: "perry" }));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runInit, runDoctor, runUpgrade, and runUninstall handle vault and bundle safely", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-installer-"));
+  try {
+    const assetsDir = await seedAssetsDir(root);
+    const workspaceDir = path.join(root, "workspace");
+    const homeDir = path.join(root, "home");
+    await mkdir(path.join(homeDir, ".claude"), { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    const masterKeyStr = generateMasterKey();
+    const keyBuf = parseMasterKey(masterKeyStr);
+
+    const initResult = await runInit({
+      homeDir,
+      workspaceDir,
+      assetsDir,
+      perryBin: "/usr/local/bin/perry",
+      initVault: true,
+      key: keyBuf,
+    });
+    assert.equal(initResult.vaultInitialized, true);
+    assert.deepEqual(initResult.installed, ["claude"]);
+
+    const doctorOk = await runDoctor({
+      homeDir,
+      workspaceDir,
+      env: { PERRY_VAULT_KEY: masterKeyStr },
+      platform: "darwin",
+      keychain: {
+        isAvailable: async () => false,
+        get: async () => null,
+        set: async () => {},
+        delete: async () => {},
+      },
+    });
+    assert.equal(doctorOk.ok, true);
+    assert.equal(doctorOk.vault.initialized, true);
+    assert.equal(doctorOk.vault.keyMatch, true);
+    assert.equal(doctorOk.key.status, "env");
+    assert.equal(doctorOk.platforms.claude, true);
+    assert.doesNotMatch(JSON.stringify(doctorOk), /perry_v1_/);
+
+    const wrongKey = generateMasterKey();
+    const doctorBadKey = await runDoctor({
+      homeDir,
+      workspaceDir,
+      env: { PERRY_VAULT_KEY: wrongKey },
+      platform: "darwin",
+      keychain: {
+        isAvailable: async () => false,
+        get: async () => null,
+        set: async () => {},
+        delete: async () => {},
+      },
+    });
+    assert.equal(doctorBadKey.ok, false);
+    assert.equal(doctorBadKey.vault.keyMatch, false);
+    assert.doesNotMatch(JSON.stringify(doctorBadKey), /perry_v1_/);
+
+    const bundleSource = path.join(root, "perry.mjs");
+    await writeFile(bundleSource, "// updated bundle v2\n", "utf8");
+    const upgradeRes = await runUpgrade({
+      homeDir,
+      workspaceDir,
+      assetsDir,
+      bundleSourcePath: bundleSource,
+      perryBin: "/usr/local/bin/perry",
+    });
+    assert.equal(upgradeRes.upgradedBundle, true);
+    assert.equal(
+      await readFile(path.join(workspaceDir, ".perry", "bin", "perry.mjs"), "utf8"),
+      "// updated bundle v2\n"
+    );
+
+    await assert.rejects(() =>
+      runUninstall({ homeDir, workspaceDir, deleteVault: true })
+    );
+    const uninstallRes = await runUninstall({ homeDir, workspaceDir });
+    assert.equal(uninstallRes.vaultDeleted, false);
+    assert.equal(await exists(path.join(workspaceDir, "vault", "manifest.json")), true);
+    assert.equal(await exists(path.join(homeDir, ".claude", "skills", "perry-briefing")), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI supports doctor --json, domain aliases, trust safety, secret rejection, and hooks", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-cli-"));
+  try {
+    const workspaceDir = path.join(root, "workspace");
+    const homeDir = path.join(root, "home");
+    await mkdir(path.join(homeDir, ".claude"), { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    const masterKeyStr = generateMasterKey();
+    const keyBuf = parseMasterKey(masterKeyStr);
+    const store = new VaultStore(path.join(workspaceDir, "vault"), keyBuf);
+    await store.ensureInitialized();
+
+    const env = { ...process.env, PERRY_VAULT_KEY: masterKeyStr, PERRY_AGENT_HOME: workspaceDir };
+    const cliEntry = path.resolve(process.cwd(), "src/cli/index.ts");
+    const cliSrc = await readFile(cliEntry, "utf8");
+    assert.ok(cliSrc.startsWith("#!/usr/bin/env node\n"));
+
+    // Subprocess doctor --json check
+    const doctorProc = await execFileAsync(
+      process.execPath,
+      ["--import", "tsx", cliEntry, "doctor", "--json"],
+      { env: { ...env, HOME: homeDir } }
+    );
+    const doctorJson = JSON.parse(doctorProc.stdout);
+    assert.equal(doctorJson.ok, true);
+    assert.equal(doctorJson.vault.initialized, true);
+    assert.equal(doctorJson.key.status, "env");
+    assert.doesNotMatch(doctorProc.stdout, /perry_v1_/);
+
+    // Helper capturing runCli output directly
+    const captureCli = async (
+      args: string[],
+      opts?: { stdin?: string; isTTY?: boolean; outOfBandConfirmed?: boolean }
+    ): Promise<{ exitCode: number; stdout: string; stderr: string }> => {
+      const stdoutBuf: string[] = [];
+      const stderrBuf: string[] = [];
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.on("data", (c) => stdoutBuf.push(String(c)));
+      stderr.on("data", (c) => stderrBuf.push(String(c)));
+      const stdin = new PassThrough();
+      if (opts?.stdin !== undefined) stdin.end(opts.stdin);
+      else stdin.end();
+      const exitCode = await runCli(args, {
+        env,
+        cwd: workspaceDir,
+        homeDir,
+        stdin,
+        stdout,
+        stderr,
+        isTTY: opts?.isTTY ?? false,
+        outOfBandConfirmed: opts?.outOfBandConfirmed,
+      });
+      return {
+        exitCode,
+        stdout: stdoutBuf.join(""),
+        stderr: stderrBuf.join(""),
+      };
+    };
+
+    // Tasks upsert + briefing --json
+    const taskRes = await captureCli([
+      "tasks",
+      "upsert",
+      "--title",
+      "Ship Task 8",
+      "--priority",
+      "urgent",
+      "--json",
+    ]);
+    assert.equal(taskRes.exitCode, 0, taskRes.stderr);
+
+    const briefingRes = await captureCli(["briefing", "--json"]);
+    assert.equal(briefingRes.exitCode, 0, briefingRes.stderr);
+    const briefing = JSON.parse(briefingRes.stdout);
+    assert.equal(briefing.urgent_tasks[0].title, "Ship Task 8");
+
+    // Kebab-case alias onboarding record-turn
+    const onbRes = await captureCli([
+      "onboarding",
+      "record-turn",
+      "--module",
+      "identity_and_rhythm",
+      "--question",
+      "Timezone?",
+      "--answer",
+      "UTC",
+      "--json",
+    ]);
+    assert.equal(onbRes.exitCode, 0, onbRes.stderr);
+    const onb = JSON.parse(onbRes.stdout);
+    assert.equal(onb.state, "in_progress");
+
+    // Trust tighten works, loosening fails
+    const tightenOk = await captureCli(["trust", "tighten", "comms_send", "deny", "--json"]);
+    assert.equal(tightenOk.exitCode, 0, tightenOk.stderr);
+    const tightenBad = await captureCli(["trust", "tighten", "comms_send", "auto", "--json"]);
+    assert.notEqual(tightenBad.exitCode, 0);
+
+    // trust set --interactive refuses non-TTY agent call
+    const trustSetRefused = await captureCli(
+      ["trust", "set", "comms_send", "ask", "--interactive"],
+      { isTTY: false }
+    );
+    assert.notEqual(trustSetRefused.exitCode, 0);
+    assert.match(trustSetRefused.stderr, /interactive|TTY|out-of-band/i);
+
+    // Secret flags refused
+    const secretFlagRes = await captureCli(["briefing", "--key", masterKeyStr]);
+    assert.notEqual(secretFlagRes.exitCode, 0);
+    assert.match(secretFlagRes.stderr, /CLI arguments|secret/i);
+
+    // transcripts sync --purge-source refused
+    const purgeSyncRes = await captureCli(["transcripts", "sync", "--purge-source"]);
+    assert.notEqual(purgeSyncRes.exitCode, 0);
+
+    // Hook CLI pre-tool-use formats Claude JSON
+    const hookRes = await captureCli(
+      ["hook", "pre-tool-use", "--platform", "claude"],
+      {
+        stdin: JSON.stringify({
+          hook_event_name: "PreToolUse",
+          tool_name: "mcp__gmail__send_email",
+        }),
+      }
+    );
+    assert.equal(hookRes.exitCode, 0, hookRes.stderr);
+    const hookOut = JSON.parse(hookRes.stdout);
+    assert.equal(hookOut.hookSpecificOutput.permissionDecision, "deny");
+
+    // Schedule apply --dry-run
+    const schedApply = await captureCli([
+      "schedule",
+      "apply",
+      "--dry-run",
+      "--config-root",
+      homeDir,
+      "--perry-bin",
+      "/usr/local/bin/perry",
+      "--json",
+    ]);
+    assert.equal(schedApply.exitCode, 0, schedApply.stderr);
+    const schedJson = JSON.parse(schedApply.stdout);
+    assert.ok(Array.isArray(schedJson.applied) && schedJson.applied.length > 0);
+
+    // Invalid platform/engine validation
+    const badPlatform = await captureCli(["init", "--platforms", "bogus"]);
+    assert.notEqual(badPlatform.exitCode, 0);
+    const badEngine = await captureCli(["run-ritual", "morning", "--engine", "bogus"]);
+    assert.notEqual(badEngine.exitCode, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("createWorkspaceEngine hard-forces purgeSource: false when calling transcripts.sync", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-nopurge-"));
+  try {
+    const workspaceDir = path.join(root, "workspace");
+    const claudeDir = path.join(root, "claude-projects", "proj");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(claudeDir, { recursive: true });
+
+    const sessionFile = path.join(claudeDir, "sess1.jsonl");
+    await writeFile(
+      sessionFile,
+      JSON.stringify({
+        type: "user",
+        timestamp: "2026-12-22T10:00:00Z",
+        cwd: workspaceDir,
+        message: { role: "user", content: "perry_session_briefing please" },
+      }) + "\n",
+      "utf8"
+    );
+
+    const masterKeyStr = generateMasterKey();
+    const { engine } = await createWorkspaceEngine({
+      workspaceDir,
+      env: { PERRY_VAULT_KEY: masterKeyStr },
+      transcriptRoots: {
+        antigravityDir: path.join(root, "missing-ag"),
+        claudeDir: path.join(root, "claude-projects"),
+        codexDir: path.join(root, "missing-cx"),
+      },
+    });
+
+    const res = await engine.transcripts.sync({
+      scope: "all",
+      approvedPersonalDirs: [workspaceDir],
+      purgeSource: true,
+      confirmedPurge: true,
+    });
+    assert.equal(res.purged, 0);
+    assert.equal(await exists(sessionFile), true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

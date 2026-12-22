@@ -1,0 +1,208 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
+import { VaultStore } from "../../src/vault/store.js";
+import { TrustManager } from "../../src/core/trust.js";
+import {
+  evaluateGuardHook,
+  handlePostToolUseHook,
+} from "../../src/adapters/hooks-runner.js";
+
+async function setupTrust(): Promise<{
+  dir: string;
+  trust: TrustManager;
+  cleanup: () => Promise<void>;
+}> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "perry-hooks-"));
+  const key = parseMasterKey(generateMasterKey());
+  const store = new VaultStore(path.join(dir, "vault"), key);
+  await store.ensureInitialized();
+  const trust = new TrustManager(store);
+  return {
+    dir,
+    trust,
+    cleanup: () => rm(dir, { recursive: true, force: true }),
+  };
+}
+
+test("evaluateGuardHook enforces trust policies across all tool categories", async () => {
+  const { trust, cleanup } = await setupTrust();
+  try {
+    // Default comms_send is ask
+    const askEmail = await evaluateGuardHook(
+      { event: "PreToolUse", tool_name: "mcp__gmail__send_email" },
+      trust
+    );
+    assert.equal(askEmail.decision, "ask");
+
+    // Tightened comms_send to deny
+    await trust.tighten("comms_send", "deny");
+    const denyEmail = await evaluateGuardHook(
+      { platform: "antigravity", toolName: "mcp__gmail__send_email" },
+      trust
+    );
+    assert.equal(denyEmail.decision, "deny");
+
+    // Out-of-band auto allows comms_send
+    await trust.setPolicyOutOfBand("comms_send", "auto");
+    const allowEmail = await evaluateGuardHook(
+      { tool_name: "mcp__gmail__send_email" },
+      trust
+    );
+    assert.equal(allowEmail.decision, "allow");
+
+    // Payments denied by default
+    for (const tool of [
+      "stripe_charge",
+      "pay_invoice",
+      "checkout_order",
+      "paypal_transfer",
+      "wire_funds",
+      "purchase_item",
+    ]) {
+      const res = await evaluateGuardHook({ tool_name: tool }, trust);
+      assert.equal(res.decision, "deny", `expected deny for ${tool}`);
+    }
+
+    // Read-only allowed by default (and no false positive on "pay" in "payload")
+    for (const tool of [
+      "mcp__gmail__list_messages",
+      "get_calendar_event",
+      "read_file",
+      "search_notes",
+      "find_docs",
+      "fetch_page",
+      "lookup_user",
+      "perry_session_briefing",
+      "get_payload",
+    ]) {
+      const res = await evaluateGuardHook({ tool_name: tool }, trust);
+      assert.equal(res.decision, "allow", `expected allow for ${tool}`);
+    }
+
+    // "display_name" must NOT false-positive as payments ("deny"),
+    // and as an unclassified verb must fail closed to "ask".
+    const displayRes = await evaluateGuardHook({ tool_name: "display_name" }, trust);
+    assert.equal(displayRes.decision, "ask");
+
+    // Calendar write (including delete_event) -> ask (NOT file_delete)
+    await trust.tighten("file_delete", "deny");
+    for (const tool of [
+      "create_event",
+      "update_event",
+      "delete_event",
+      "cancel_event",
+      "reschedule_event",
+    ]) {
+      const res = await evaluateGuardHook({ tool_name: tool }, trust);
+      assert.equal(res.decision, "ask", `expected calendar_write ask for ${tool}`);
+    }
+
+    // File delete -> deny after tightening
+    for (const tool of ["delete_file", "remove_file", "trash_file", "unlink", "fs__rm"]) {
+      const res = await evaluateGuardHook({ tool_name: tool }, trust);
+      assert.equal(res.decision, "deny", `expected file_delete deny for ${tool}`);
+    }
+
+    // File organize & web submit -> ask
+    for (const tool of [
+      "move_file",
+      "rename_file",
+      "organize_downloads",
+      "submit_form",
+      "browser_submit",
+      "post_form",
+    ]) {
+      const res = await evaluateGuardHook({ tool_name: tool }, trust);
+      assert.equal(res.decision, "ask", `expected ask for ${tool}`);
+    }
+
+    // Compound names and unknown tools fail closed (never auto-allow)
+    const compoundPay = await evaluateGuardHook(
+      { tool_name: "get_payload_and_charge" },
+      trust
+    );
+    assert.equal(compoundPay.decision, "deny");
+
+    const compoundDel = await evaluateGuardHook(
+      { tool_name: "read_then_delete_file" },
+      trust
+    );
+    assert.equal(compoundDel.decision, "deny");
+
+    const unknownTool = await evaluateGuardHook({ tool_name: "mystery_action" }, trust);
+    assert.equal(unknownTool.decision, "ask");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("handlePostToolUseHook appends recordOutcome using approval_id or unambiguous category match", async () => {
+  const { trust, cleanup } = await setupTrust();
+  try {
+    const a1 = await trust.requestApproval({
+      category: "comms_send",
+      action: "send_email",
+      preview: "Send status email to Alex",
+      platform: "claude",
+    });
+
+    const out1 = await handlePostToolUseHook(
+      {
+        event: "PostToolUse",
+        tool_name: "mcp__gmail__send_email",
+        approval_id: a1.approval_id,
+      },
+      trust
+    );
+    assert.equal(out1.recorded, true);
+    assert.equal(out1.status, "executed");
+    assert.equal(out1.approval_id, a1.approval_id);
+
+    const a2 = await trust.requestApproval({
+      category: "file_delete",
+      action: "delete_file",
+      preview: "Delete temp.txt",
+      platform: "antigravity",
+    });
+
+    // Unambiguous single pending approval in file_delete matches without explicit approval_id
+    const out2 = await handlePostToolUseHook(
+      {
+        platform: "antigravity",
+        toolName: "delete_file",
+        tool_error: "permission denied",
+      },
+      trust
+    );
+    assert.equal(out2.recorded, true);
+    assert.equal(out2.approval_id, a2.approval_id);
+    assert.equal(out2.status, "failed");
+
+    // Two ambiguous pending approvals in same category -> do NOT guess!
+    await trust.requestApproval({
+      category: "comms_send",
+      action: "send_message",
+      preview: "Message 1",
+    });
+    await trust.requestApproval({
+      category: "comms_send",
+      action: "send_message",
+      preview: "Message 2",
+    });
+    const outAmbiguous = await handlePostToolUseHook(
+      { event: "PostToolUse", tool_name: "send_message" },
+      trust
+    );
+    assert.equal(outAmbiguous.recorded, false);
+
+    const log = await trust.auditLog();
+    assert.ok(log.some((r) => r.approval_id === a1.approval_id && r.status === "executed"));
+    assert.ok(log.some((r) => r.approval_id === a2.approval_id && r.status === "failed"));
+  } finally {
+    await cleanup();
+  }
+});

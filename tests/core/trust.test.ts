@@ -256,3 +256,95 @@ test("listPolicies verifies id === category and prefers newest revision; concurr
     assert.equal((await trust.check("read_only")).mode, "deny");
   });
 });
+
+test("recordDirectOutcome appends a single executed or failed approval record without pending", async () => {
+  await withTempStore(async (store, trust) => {
+    const executedAt = "2026-12-22T12:00:00.000Z";
+    const ok = await trust.recordDirectOutcome({
+      category: "calendar_write",
+      action: "Move conflicting meeting",
+      status: "executed",
+      target: "calendar:primary",
+      preview: "Shift standup by 30m",
+      impact: "Updates calendar event",
+      note: "watcher:w-1",
+      platform: "codex",
+      executed_at: executedAt,
+    });
+    assert.equal(ok.status, "executed");
+    assert.equal(ok.category, "calendar_write");
+    assert.equal(ok.target, "calendar:primary");
+    assert.equal(ok.impact, "Updates calendar event");
+    assert.equal(ok.outcome_note, "watcher:w-1");
+    assert.equal(ok.platform, "codex");
+    assert.equal(ok.requested_at, executedAt);
+    assert.equal(ok.resolved_at, executedAt);
+
+    const failed = await trust.recordDirectOutcome({
+      category: "comms_send",
+      action: "Send digest",
+      status: "failed",
+      preview: "Send daily digest email",
+      note: "HTTP 503",
+    });
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.outcome_note, "HTTP 503");
+    assert.equal(failed.requested_at, failed.resolved_at);
+
+    assert.deepEqual(await trust.listPending(), []);
+
+    const okHistory = await store.getHistory<ApprovalRecord>("approval", ok.approval_id);
+    const failedHistory = await store.getHistory<ApprovalRecord>("approval", failed.approval_id);
+    assert.equal(okHistory.length, 1);
+    assert.equal(failedHistory.length, 1);
+
+    const trail = await trust.auditLog();
+    assert.equal(trail.length, 2);
+    assert.deepEqual(
+      trail.map((r) => r.status).sort(),
+      ["executed", "failed"]
+    );
+
+    await assert.rejects(() =>
+      trust.recordDirectOutcome({
+        category: "invalid_cat" as never,
+        action: "Do thing",
+        status: "executed",
+        preview: "preview",
+      })
+    );
+    await assert.rejects(() =>
+      trust.recordDirectOutcome({
+        category: "calendar_write",
+        action: "   ",
+        status: "executed",
+        preview: "preview",
+      })
+    );
+    await assert.rejects(() =>
+      trust.recordDirectOutcome({
+        category: "calendar_write",
+        action: "Do thing",
+        status: "executed",
+        preview: "",
+      })
+    );
+    await assert.rejects(() =>
+      trust.recordDirectOutcome({
+        category: "calendar_write",
+        action: "Do thing",
+        status: "pending" as never,
+        preview: "preview",
+      })
+    );
+    await assert.rejects(() =>
+      trust.recordDirectOutcome({
+        category: "calendar_write",
+        action: "Do thing",
+        status: "executed",
+        preview: "preview",
+        executed_at: "   ",
+      })
+    );
+  });
+});

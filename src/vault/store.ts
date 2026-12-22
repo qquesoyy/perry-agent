@@ -31,6 +31,9 @@ const KEY_BYTES = 32;
 const VALID_KINDS = new Set<string>(RECORD_KINDS);
 const STAT_CONCURRENCY = 16;
 const MAX_CONCURRENT_RETRIES = 2;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const WATCHER_HASH_LIMIT = 500;
+const WATCHER_DEFERRED_ALERT_LIMIT = 50;
 
 class ConcurrentModificationError extends Error {
   constructor() {
@@ -454,6 +457,129 @@ function compareRevision<T>(a: RevisionEntry<T>, b: RevisionEntry<T>): number {
   return compareLex(a.filename, b.filename);
 }
 
+function compareDetectedAt(a: string, b: string): number {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
+    return aMs - bMs;
+  }
+  return compareLex(a, b);
+}
+
+function reduceWatcherStateRevisions<T>(
+  active: RevisionEntry<T>[],
+  effectiveResetAfterMs: number | undefined
+): VaultEventEnvelope<T> {
+  const latest = active[active.length - 1];
+  const latestData = latest.envelope.data as Record<string, unknown>;
+  let maxTs = latest.envelope.timestamp_ms;
+  for (const rev of active) {
+    if (rev.envelope.timestamp_ms > maxTs) {
+      maxTs = rev.envelope.timestamp_ms;
+    }
+  }
+
+  const seenSet = new Set<string>();
+  const ackedSet = new Set<string>();
+  const actionTsSet = new Set<number>();
+  const notificationTsSet = new Set<number>();
+  const alertMap = new Map<string, Record<string, unknown>>();
+
+  for (const rev of active) {
+    if (!isPlainObject(rev.envelope.data)) continue;
+    const data = rev.envelope.data;
+
+    if (Array.isArray(data.seen_hashes)) {
+      for (const hash of data.seen_hashes) {
+        if (typeof hash !== "string") continue;
+        if (seenSet.has(hash)) seenSet.delete(hash);
+        seenSet.add(hash);
+      }
+    }
+    if (Array.isArray(data.acked_deferred_hashes)) {
+      for (const hash of data.acked_deferred_hashes) {
+        if (typeof hash !== "string") continue;
+        if (ackedSet.has(hash)) ackedSet.delete(hash);
+        ackedSet.add(hash);
+      }
+    }
+    if (Array.isArray(data.recent_action_timestamps_ms)) {
+      for (const ts of data.recent_action_timestamps_ms) {
+        if (typeof ts === "number" && Number.isFinite(ts) && maxTs - ts <= DAY_MS) {
+          actionTsSet.add(ts);
+        }
+      }
+    }
+    if (Array.isArray(data.recent_notification_timestamps_ms)) {
+      for (const ts of data.recent_notification_timestamps_ms) {
+        if (typeof ts === "number" && Number.isFinite(ts) && maxTs - ts <= DAY_MS) {
+          notificationTsSet.add(ts);
+        }
+      }
+    }
+    if (Array.isArray(data.deferred_alerts)) {
+      for (const alert of data.deferred_alerts) {
+        if (
+          !isPlainObject(alert) ||
+          typeof alert.item_hash !== "string" ||
+          typeof alert.detected_at !== "string"
+        ) {
+          continue;
+        }
+        const existing = alertMap.get(alert.item_hash);
+        if (
+          !existing ||
+          compareDetectedAt(alert.detected_at, existing.detected_at as string) >= 0
+        ) {
+          alertMap.set(alert.item_hash, alert);
+        }
+      }
+    }
+  }
+
+  const seenHashes = [...seenSet].slice(-WATCHER_HASH_LIMIT);
+  const ackedDeferredHashes = [...ackedSet].slice(-WATCHER_HASH_LIMIT);
+  const ackedLookup = new Set(ackedDeferredHashes);
+  const recentActionTimestampsMs = [...actionTsSet].sort((a, b) => a - b);
+  const recentNotificationTimestampsMs = [...notificationTsSet].sort((a, b) => a - b);
+  const deferredAlerts = [...alertMap.values()]
+    .filter((alert) => !ackedLookup.has(alert.item_hash as string))
+    .sort((a, b) => {
+      const cmp = compareDetectedAt(a.detected_at as string, b.detected_at as string);
+      if (cmp !== 0) return cmp;
+      return compareLex(a.item_hash as string, b.item_hash as string);
+    })
+    .slice(-WATCHER_DEFERRED_ALERT_LIMIT);
+
+  const mergedData: Record<string, unknown> = {
+    watcher_id: latestData.watcher_id,
+    ...(latestData.last_checked_at !== undefined
+      ? { last_checked_at: latestData.last_checked_at }
+      : {}),
+    last_status: latestData.last_status,
+    seen_hashes: seenHashes,
+    acked_deferred_hashes: ackedDeferredHashes,
+    deferred_alerts: deferredAlerts,
+    recent_action_timestamps_ms: recentActionTimestampsMs,
+    recent_notification_timestamps_ms: recentNotificationTimestampsMs,
+    ...(latestData.last_error !== undefined
+      ? { last_error: latestData.last_error }
+      : {}),
+  };
+
+  const merged: VaultEventEnvelope<T> = {
+    id: latest.envelope.id,
+    kind: "watcher_state",
+    timestamp_ms: maxTs,
+    schema_ver: SCHEMA_VER,
+    data: mergedData as T,
+  };
+  if (effectiveResetAfterMs !== undefined) {
+    merged.reset_after_ms = effectiveResetAfterMs;
+  }
+  return merged;
+}
+
 function reduceRevisions<T>(
   kind: RecordKind,
   revisions: RevisionEntry<T>[]
@@ -532,6 +658,9 @@ function reduceRevisions<T>(
   }
 
   const latest = active[active.length - 1];
+  if (kind === "watcher_state" && isPlainObject(latest.envelope.data)) {
+    return reduceWatcherStateRevisions(active, effectiveResetAfterMs);
+  }
   const shouldMerge =
     latest.envelope.merge_fields === true ||
     (isFieldMergeKind(kind) && latest.envelope.merge_fields !== false);

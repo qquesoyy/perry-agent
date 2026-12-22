@@ -27,10 +27,12 @@ import {
 } from "../../src/vault/store.js";
 import { searchRecords } from "../../src/core/search.js";
 import type {
+  DeferredWatcherAlert,
   ProfileData,
   TaskData,
   TranscriptV1,
   VaultEventEnvelope,
+  WatcherStateData,
 } from "../../src/types.js";
 
 const execFileAsync = promisify(execFile);
@@ -1167,5 +1169,322 @@ test("VaultStore rejects symlinks in vault, uses Object.hasOwn for field_timesta
     );
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("merges concurrent watcher_state revisions by union and preserves acked_deferred_hashes across compact", async () => {
+  const vaultDir = await makeTempVaultDir();
+  try {
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+    await store.ensureInitialized();
+
+    const watcherId = "watcher-1";
+    const dayMs = 24 * 60 * 60 * 1000;
+    const t1 = 1_700_000_000_000;
+    const t2 = t1 + 10_000;
+    const t3 = t1 + 20_000;
+    const staleTs = t3 - dayMs - 1;
+    const boundaryTs = t3 - dayMs;
+
+    const makeHash = (n: number): string => n.toString(16).padStart(64, "0");
+    const makeAlert = (
+      idx: number,
+      minuteOffset: number,
+      summary: string
+    ): DeferredWatcherAlert => ({
+      item_hash: makeHash(1000 + idx),
+      title: `Alert ${idx}`,
+      summary,
+      detected_at: new Date(t1 + minuteOffset * 60_000).toISOString(),
+    });
+
+    const rev1Seen = Array.from({ length: 300 }, (_, i) => makeHash(i));
+    const rev2Seen = [
+      makeHash(0), // re-seen oldest hash should move to tail
+      ...Array.from({ length: 210 }, (_, i) => makeHash(300 + i)),
+    ];
+    const rev1Acked = Array.from({ length: 300 }, (_, i) => makeHash(5000 + i));
+    const rev3Acked = [
+      makeHash(1002), // ack Alert 2
+      ...Array.from({ length: 205 }, (_, i) => makeHash(5300 + i)),
+    ];
+
+    const rev1Alerts = Array.from({ length: 30 }, (_, i) =>
+      makeAlert(i, i, `rev1-${i}`)
+    );
+    const rev2Alerts = [
+      makeAlert(2, 99, "rev2-acked-older-update"), // newer than rev1 alert 2, still acked by rev3
+      makeAlert(5, 120, "rev2-newer-5"), // newer than rev1 alert 5
+      ...Array.from({ length: 25 }, (_, i) => makeAlert(30 + i, 30 + i, `rev2-${30 + i}`)),
+    ];
+
+    // Write concurrent revisions (out-of-order filenames relative to timestamps)
+    await writeRawEventFile<WatcherStateData>(
+      vaultDir,
+      key,
+      "0000000000001-bbbbbbbb.enc",
+      {
+        id: watcherId,
+        kind: "watcher_state",
+        timestamp_ms: t1,
+        schema_ver: SCHEMA_VER,
+        data: {
+          watcher_id: watcherId,
+          last_checked_at: new Date(t1).toISOString(),
+          last_status: "error",
+          seen_hashes: rev1Seen,
+          acked_deferred_hashes: rev1Acked,
+          deferred_alerts: rev1Alerts,
+          recent_action_timestamps_ms: [staleTs, t1 - 500, boundaryTs],
+          recent_notification_timestamps_ms: [staleTs, t1 - 200],
+          last_error: "temporary failure",
+        },
+      }
+    );
+    await writeRawEventFile<WatcherStateData>(
+      vaultDir,
+      key,
+      "0000000000001-aaaaaaaa.enc",
+      {
+        id: watcherId,
+        kind: "watcher_state",
+        timestamp_ms: t2,
+        schema_ver: SCHEMA_VER,
+        data: {
+          watcher_id: watcherId,
+          last_checked_at: new Date(t2).toISOString(),
+          last_status: "deferred_quiet",
+          seen_hashes: rev2Seen,
+          acked_deferred_hashes: [],
+          deferred_alerts: rev2Alerts,
+          recent_action_timestamps_ms: [t2 - 100, t1 - 500],
+          recent_notification_timestamps_ms: [t2 - 50, boundaryTs],
+          last_error: "still retrying",
+        },
+      }
+    );
+    // Older revision that re-adds the acked alert (must still be excluded after merge)
+    await writeRawEventFile<WatcherStateData>(
+      vaultDir,
+      key,
+      "0000000000000-00000001.enc",
+      {
+        id: watcherId,
+        kind: "watcher_state",
+        timestamp_ms: t1 - 1000,
+        schema_ver: SCHEMA_VER,
+        data: {
+          watcher_id: watcherId,
+          last_status: "deferred_quiet",
+          seen_hashes: [],
+          acked_deferred_hashes: [],
+          deferred_alerts: [makeAlert(2, 200, "older-rev-resurrect")],
+          recent_action_timestamps_ms: [],
+          recent_notification_timestamps_ms: [],
+        },
+      }
+    );
+    // Third (latest) revision acknowledging Alert 2 and clearing last_error
+    await writeRawEventFile<WatcherStateData>(
+      vaultDir,
+      key,
+      "0000000000002-cccccccc.enc",
+      {
+        id: watcherId,
+        kind: "watcher_state",
+        timestamp_ms: t3,
+        schema_ver: SCHEMA_VER,
+        data: {
+          watcher_id: watcherId,
+          last_checked_at: new Date(t3).toISOString(),
+          last_status: "ok_silent",
+          seen_hashes: [],
+          acked_deferred_hashes: rev3Acked,
+          deferred_alerts: [],
+          recent_action_timestamps_ms: [t3 - 10],
+          recent_notification_timestamps_ms: [t3 - 20],
+        },
+      }
+    );
+
+    const assertMerged = (state: WatcherStateData) => {
+      assert.equal(state.watcher_id, watcherId);
+      assert.equal(state.last_checked_at, new Date(t3).toISOString());
+      assert.equal(state.last_status, "ok_silent");
+      assert.equal(state.last_error, undefined);
+
+      // seen_hashes: 510 unique total, oldest 10 dropped (1..10), re-seen 0 moved to tail
+      assert.equal(state.seen_hashes.length, 500);
+      assert.equal(state.seen_hashes.includes(makeHash(1)), false);
+      assert.equal(state.seen_hashes.includes(makeHash(10)), false);
+      assert.equal(state.seen_hashes.includes(makeHash(11)), true);
+      assert.equal(state.seen_hashes.includes(makeHash(0)), true);
+      assert.equal(state.seen_hashes[0], makeHash(11));
+      assert.equal(state.seen_hashes[499], makeHash(509));
+
+      // acked_deferred_hashes: 506 unique total, oldest 6 dropped (5000..5005)
+      assert.equal(state.acked_deferred_hashes.length, 500);
+      assert.equal(state.acked_deferred_hashes.includes(makeHash(5005)), false);
+      assert.equal(state.acked_deferred_hashes.includes(makeHash(5006)), true);
+      assert.equal(state.acked_deferred_hashes.includes(makeHash(1002)), true);
+
+      // timestamps pruned (>24h removed, exact 24h boundary kept), deduped, sorted ascending
+      assert.deepEqual(state.recent_action_timestamps_ms, [
+        boundaryTs,
+        t1 - 500,
+        t2 - 100,
+        t3 - 10,
+      ]);
+      assert.deepEqual(state.recent_notification_timestamps_ms, [
+        boundaryTs,
+        t1 - 200,
+        t2 - 50,
+        t3 - 20,
+      ]);
+
+      // deferred_alerts: Alert 2 excluded, Alert 5 has rev2 newer summary, capped at 50 newest, sorted asc
+      assert.equal(state.deferred_alerts.length, 50);
+      assert.equal(
+        state.deferred_alerts.some((a) => a.item_hash === makeHash(1002)),
+        false
+      );
+      const alert5 = state.deferred_alerts.find((a) => a.item_hash === makeHash(1005));
+      assert.ok(alert5);
+      assert.equal(alert5.summary, "rev2-newer-5");
+      assert.equal(state.deferred_alerts[state.deferred_alerts.length - 1].item_hash, makeHash(1005));
+      for (let i = 1; i < state.deferred_alerts.length; i += 1) {
+        assert.ok(
+          Date.parse(state.deferred_alerts[i - 1].detected_at) <=
+            Date.parse(state.deferred_alerts[i].detected_at)
+        );
+      }
+    };
+
+    const beforeCompact = await store.get<WatcherStateData>("watcher_state", watcherId);
+    assert.ok(beforeCompact);
+    assertMerged(beforeCompact.data);
+
+    const compactRes = await store.compact(2);
+    assert.deepEqual(compactRes, { compactedRecords: 1, removedFiles: 4 });
+
+    const afterCompact = await store.get<WatcherStateData>("watcher_state", watcherId);
+    assert.ok(afterCompact);
+    assertMerged(afterCompact.data);
+
+    // Tombstone + re-create resets watcher_state cleanly and survives compact against late branch
+    const tombId = "watcher-reset";
+    await store.put<WatcherStateData>("watcher_state", tombId, {
+      watcher_id: tombId,
+      last_status: "notified",
+      seen_hashes: [makeHash(1)],
+      acked_deferred_hashes: [makeHash(2)],
+      deferred_alerts: [makeAlert(1, 1, "old")],
+      recent_action_timestamps_ms: [Date.now()],
+      recent_notification_timestamps_ms: [Date.now()],
+    });
+    await store.put<WatcherStateData>(
+      "watcher_state",
+      tombId,
+      {
+        watcher_id: tombId,
+        last_status: "ok_silent",
+        seen_hashes: [],
+        acked_deferred_hashes: [],
+        deferred_alerts: [],
+        recent_action_timestamps_ms: [],
+        recent_notification_timestamps_ms: [],
+      },
+      { tombstone: true }
+    );
+    assert.equal(await store.get("watcher_state", tombId), null);
+
+    await store.put<WatcherStateData>("watcher_state", tombId, {
+      watcher_id: tombId,
+      last_status: "ok_silent",
+      seen_hashes: [makeHash(9)],
+      acked_deferred_hashes: [],
+      deferred_alerts: [],
+      recent_action_timestamps_ms: [],
+      recent_notification_timestamps_ms: [],
+    });
+    const afterTombRecreate = await store.get<WatcherStateData>("watcher_state", tombId);
+    assert.ok(afterTombRecreate);
+    assert.deepEqual(afterTombRecreate.data.seen_hashes, [makeHash(9)]);
+    assert.deepEqual(afterTombRecreate.data.acked_deferred_hashes, []);
+    assert.deepEqual(afterTombRecreate.data.deferred_alerts, []);
+
+    // merge_fields: false resets watcher_state cleanly even without tombstone
+    const replaceId = "watcher-replace";
+    await writeRawEventFile<WatcherStateData>(
+      vaultDir,
+      key,
+      "0000000001000-00000001.enc",
+      {
+        id: replaceId,
+        kind: "watcher_state",
+        timestamp_ms: 1000,
+        schema_ver: SCHEMA_VER,
+        data: {
+          watcher_id: replaceId,
+          last_status: "notified",
+          seen_hashes: [makeHash(77)],
+          acked_deferred_hashes: [makeHash(78)],
+          deferred_alerts: [makeAlert(77, 1, "stale")],
+          recent_action_timestamps_ms: [900],
+          recent_notification_timestamps_ms: [900],
+        },
+      }
+    );
+    await writeRawEventFile<WatcherStateData>(
+      vaultDir,
+      key,
+      "0000000002000-00000002.enc",
+      {
+        id: replaceId,
+        kind: "watcher_state",
+        timestamp_ms: 2000,
+        schema_ver: SCHEMA_VER,
+        merge_fields: false,
+        data: {
+          watcher_id: replaceId,
+          last_status: "ok_silent",
+          seen_hashes: [makeHash(88)],
+          acked_deferred_hashes: [],
+          deferred_alerts: [],
+          recent_action_timestamps_ms: [],
+          recent_notification_timestamps_ms: [],
+        },
+      }
+    );
+    await store.compact(2);
+    // Late pre-replace branch must not resurrect hashes
+    await writeRawEventFile<WatcherStateData>(
+      vaultDir,
+      key,
+      "0000000001500-dead0001.enc",
+      {
+        id: replaceId,
+        kind: "watcher_state",
+        timestamp_ms: 1500,
+        schema_ver: SCHEMA_VER,
+        data: {
+          watcher_id: replaceId,
+          last_status: "notified",
+          seen_hashes: [makeHash(99)],
+          acked_deferred_hashes: [],
+          deferred_alerts: [],
+          recent_action_timestamps_ms: [],
+          recent_notification_timestamps_ms: [],
+        },
+      }
+    );
+    const afterReplace = await store.get<WatcherStateData>("watcher_state", replaceId);
+    assert.ok(afterReplace);
+    assert.deepEqual(afterReplace.data.seen_hashes, [makeHash(88)]);
+    assert.deepEqual(afterReplace.data.acked_deferred_hashes, []);
+    assert.deepEqual(afterReplace.data.deferred_alerts, []);
+  } finally {
+    await rm(vaultDir, { recursive: true, force: true });
   }
 });

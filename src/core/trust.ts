@@ -55,6 +55,18 @@ export interface ApprovalRequestInput {
 
 export type ApprovalOutcome = "executed" | "declined" | "failed";
 
+export interface DirectOutcomeInput {
+  category: TrustCategory;
+  action: string;
+  status: "executed" | "failed";
+  target?: string;
+  preview: string;
+  impact?: string;
+  note?: string;
+  platform?: TranscriptPlatform | string;
+  executed_at?: string;
+}
+
 function assertTrustCategory(category: string): asserts category is TrustCategory {
   if (!VALID_CATEGORIES.has(category)) {
     throw new Error(`Invalid trust category: ${category}`);
@@ -225,6 +237,35 @@ export class TrustManager {
       await this.store.put("approval", approvalId, updated, { mergeFields: false });
       return updated;
     });
+  }
+
+  async recordDirectOutcome(input: DirectOutcomeInput): Promise<ApprovalRecord> {
+    assertTrustCategory(input.category);
+    if (input.status !== "executed" && input.status !== "failed") {
+      throw new Error(`Invalid direct outcome status: ${String(input.status)}`);
+    }
+    const action = assertNonEmptyText(input.action, "action");
+    const preview = assertNonEmptyText(input.preview, "preview");
+    const executedAt =
+      input.executed_at !== undefined
+        ? assertNonEmptyText(input.executed_at, "executed_at")
+        : new Date().toISOString();
+    const approvalId = randomUUID();
+    const record: ApprovalRecord = {
+      approval_id: approvalId,
+      status: input.status,
+      category: input.category,
+      action,
+      ...(input.target !== undefined ? { target: input.target } : {}),
+      preview,
+      ...(input.impact !== undefined ? { impact: input.impact } : {}),
+      requested_at: executedAt,
+      resolved_at: executedAt,
+      ...(input.note !== undefined ? { outcome_note: input.note } : {}),
+      ...(input.platform !== undefined ? { platform: input.platform } : {}),
+    };
+    await this.store.put("approval", approvalId, record, { mergeFields: false });
+    return record;
   }
 
   async listPending(): Promise<ApprovalRecord[]> {

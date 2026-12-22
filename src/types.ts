@@ -14,6 +14,8 @@ export const RECORD_KINDS = [
   "handoff",
   "ritual_run",
   "schedule",
+  "watcher",
+  "watcher_state",
 ] as const;
 
 export type RecordKind = (typeof RECORD_KINDS)[number];
@@ -249,6 +251,93 @@ export interface ScheduleConfig {
   sidecar_enabled?: boolean;
 }
 
+export type WatcherSourceKind =
+  | "calendar"
+  | "email"
+  | "web"
+  | "github"
+  | "tasks"
+  | "custom";
+
+export type WatcherTriggerMode = "auto" | "event" | "schedule";
+
+export type WatcherUrgency = "normal" | "urgent";
+
+export type WatcherActionMode = "notify_only" | "auto_act";
+
+export type WatcherStatus =
+  | "ok_silent"
+  | "notified"
+  | "auto_acted"
+  | "deferred_quiet"
+  | "rate_limited"
+  | "error";
+
+export interface WatcherAutoAction {
+  category: Exclude<TrustCategory, "payments">;
+  instruction: string;
+  target_scope: string;
+  allowed_tools?: string[];
+  max_actions_per_hour: number;
+  notify_on_action: boolean;
+  approved_at: string;
+  approved_via: "interactive_chat" | "cli_tty";
+}
+
+export interface WatcherData {
+  title: string;
+  enabled: boolean;
+  source_kind: WatcherSourceKind;
+  condition: string;
+  trigger_mode: WatcherTriggerMode;
+  interval_minutes: number;
+  active_hours?: { start: string; end: string };
+  urgency: WatcherUrgency;
+  action_mode: WatcherActionMode;
+  suggested_action?: string;
+  auto_action?: WatcherAutoAction;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DeferredWatcherAlert {
+  item_hash: string;
+  title: string;
+  summary: string;
+  detected_at: string;
+  suggested_action?: string;
+  urgency?: WatcherUrgency;
+}
+
+export interface WatcherStateData {
+  watcher_id: string;
+  last_checked_at?: string;
+  last_status: WatcherStatus;
+  seen_hashes: string[];
+  acked_deferred_hashes: string[];
+  deferred_alerts: DeferredWatcherAlert[];
+  recent_action_timestamps_ms: number[];
+  recent_notification_timestamps_ms: number[];
+  last_error?: string;
+}
+
+export interface WatcherWithState {
+  id: string;
+  watcher: WatcherData;
+  state: WatcherStateData;
+}
+
+export interface DeferredBriefingAlert {
+  watcher_id: string;
+  watcher_title: string;
+  item_hash: string;
+  title: string;
+  summary: string;
+  detected_at: string;
+  suggested_action?: string;
+  urgency?: WatcherUrgency;
+}
+
 export interface SessionBriefing {
   assistant_name: string;
   tone?: string;
@@ -260,6 +349,8 @@ export interface SessionBriefing {
   latest_handoff?: HandoffData | null;
   missed_rituals: RitualType[];
   missedMorningRitual: boolean;
+  active_watchers_count?: number;
+  deferred_watcher_alerts?: DeferredBriefingAlert[];
   bullets: string[];
   generated_at: string;
 }

@@ -757,6 +757,33 @@ describe("runSelfUpdate", () => {
       redactUrlAndSecrets("git+https://user:secret@github.com/org/repo.git"),
       "git+https://[REDACTED]@github.com/org/repo.git"
     );
+    const ghTokens = [
+      "ghp_1234567890abcdef",
+      "github_pat_11ABCDEF_0123456789",
+      "ghs_serverToken12345",
+      "gho_oauthToken12345",
+      "ghu_userToken12345",
+      "token_ghp_abc123",
+    ];
+    const redactedGh = redactUrlAndSecrets(ghTokens.join(" "));
+    for (const secret of [
+      "ghp_1234567890abcdef",
+      "github_pat_11ABCDEF_0123456789",
+      "ghs_serverToken12345",
+      "gho_oauthToken12345",
+      "ghu_userToken12345",
+      "ghp_abc123",
+    ]) {
+      assert.equal(
+        redactedGh.includes(secret),
+        false,
+        `Expected GitHub token to be redacted: ${secret}`
+      );
+    }
+    assert.equal(
+      redactedGh,
+      "[REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] token_[REDACTED]"
+    );
 
     assert.throws(
       () => validateSelfUpdateRef("https://user:secret@github.com/org/repo.git"),

@@ -6911,6 +6911,7 @@ var URL_SCHEME_REGEX = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
 var GIT_SCP_URL_REGEX = /^git@([A-Za-z0-9][A-Za-z0-9.-]*):([^\s]+)$/;
 var CONTROL_OR_WS_REGEX = /[\s\0-\x1f\x7f]/;
 var SECRET_TOKEN_REGEX = /perry_v1_[A-Za-z0-9_-]+/g;
+var GITHUB_TOKEN_REGEX = /(?<![A-Za-z0-9])(?:ghp_|github_pat_|ghs_|gho_|ghu_)[A-Za-z0-9_]+/g;
 var URL_USERINFO_REGEX = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^\s/"']+@/g;
 var REGEX_PRECEDING_KEYWORDS = /* @__PURE__ */ new Set([
   "return",
@@ -6945,7 +6946,7 @@ var ASI_KEYWORDS = /* @__PURE__ */ new Set([
   "yield"
 ]);
 function redactUrlAndSecrets(text) {
-  return text.replace(URL_USERINFO_REGEX, "$1[REDACTED]@").replace(SECRET_TOKEN_REGEX, "perry_v1_[REDACTED]");
+  return text.replace(URL_USERINFO_REGEX, "$1[REDACTED]@").replace(SECRET_TOKEN_REGEX, "perry_v1_[REDACTED]").replace(GITHUB_TOKEN_REGEX, "[REDACTED]");
 }
 function validateSelfUpdateRef(ref) {
   if (typeof ref !== "string" || !REF_REGEX.test(ref) || ref.startsWith("-") || ref.startsWith("/") || ref.endsWith("/") || ref.endsWith(".lock") || ref.includes("..") || ref.includes("@{") || ref.includes("//")) {
@@ -8087,12 +8088,20 @@ async function pruneEmptyParentDirs(workspaceDir, removedFilePath, stopDir) {
   }
 }
 async function cloneUpstreamRepo(sourceUrl, ref, stageDir) {
+  const gitEnv = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_LFS_SKIP_SMUDGE: "1"
+  };
+  delete gitEnv.PERRY_VAULT_KEY;
   try {
     await execFileAsync3(
       "git",
       [
         "-c",
         "protocol.ext.allow=never",
+        "-c",
+        "protocol.http.allow=never",
         "-c",
         "core.hooksPath=/dev/null",
         "-c",
@@ -8113,11 +8122,7 @@ async function cloneUpstreamRepo(sourceUrl, ref, stageDir) {
       {
         timeout: 6e4,
         maxBuffer: 1024 * 1024,
-        env: {
-          ...process.env,
-          GIT_TERMINAL_PROMPT: "0",
-          GIT_LFS_SKIP_SMUDGE: "1"
-        }
+        env: gitEnv
       }
     );
   } catch (err) {

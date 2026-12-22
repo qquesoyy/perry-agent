@@ -51,6 +51,8 @@ const URL_SCHEME_REGEX = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
 const GIT_SCP_URL_REGEX = /^git@([A-Za-z0-9][A-Za-z0-9.-]*):([^\s]+)$/;
 const CONTROL_OR_WS_REGEX = /[\s\0-\x1f\x7f]/;
 const SECRET_TOKEN_REGEX = /perry_v1_[A-Za-z0-9_-]+/g;
+const GITHUB_TOKEN_REGEX =
+  /(?<![A-Za-z0-9])(?:ghp_|github_pat_|ghs_|gho_|ghu_)[A-Za-z0-9_]+/g;
 const URL_USERINFO_REGEX = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^\s/"']+@/g;
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
@@ -89,7 +91,8 @@ const ASI_KEYWORDS = new Set([
 export function redactUrlAndSecrets(text: string): string {
   return text
     .replace(URL_USERINFO_REGEX, "$1[REDACTED]@")
-    .replace(SECRET_TOKEN_REGEX, "perry_v1_[REDACTED]");
+    .replace(SECRET_TOKEN_REGEX, "perry_v1_[REDACTED]")
+    .replace(GITHUB_TOKEN_REGEX, "[REDACTED]");
 }
 
 export interface SelfUpdateOptions {
@@ -1512,12 +1515,20 @@ async function cloneUpstreamRepo(
   ref: string,
   stageDir: string
 ): Promise<void> {
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_LFS_SKIP_SMUDGE: "1",
+  };
+  delete gitEnv.PERRY_VAULT_KEY;
   try {
     await execFileAsync(
       "git",
       [
         "-c",
         "protocol.ext.allow=never",
+        "-c",
+        "protocol.http.allow=never",
         "-c",
         "core.hooksPath=/dev/null",
         "-c",
@@ -1538,11 +1549,7 @@ async function cloneUpstreamRepo(
       {
         timeout: 60_000,
         maxBuffer: 1024 * 1024,
-        env: {
-          ...process.env,
-          GIT_TERMINAL_PROMPT: "0",
-          GIT_LFS_SKIP_SMUDGE: "1",
-        },
+        env: gitEnv,
       }
     );
   } catch (err) {

@@ -867,11 +867,42 @@ describe("template/.github/workflows/perry-update.yml", () => {
     assert.match(yaml, /perry-update\.json/);
     assert.match(yaml, /\bls-remote\b/);
     assert.match(yaml, /--force-with-lease=refs\/heads\//);
+    assert.match(yaml, /persist-credentials:\s*false/);
+    assert.ok(
+      !/persist-credentials:\s*true/.test(yaml),
+      "Workflow must never persist git credentials to .git/config"
+    );
+    assert.match(
+      yaml,
+      /PERRY_PUSH_TOKEN:\s*\$\{\{\s*secrets\.PERRY_UPDATE_TOKEN\s*\|\|\s*github\.token\s*\}\}/
+    );
     assert.match(yaml, /delete\s+childEnv\["INPUT_GITHUB-TOKEN"\]/);
     assert.match(yaml, /delete\s+childEnv\.GITHUB_TOKEN/);
     assert.match(yaml, /delete\s+childEnv\.GH_TOKEN/);
+    assert.match(yaml, /delete\s+childEnv\.PERRY_PUSH_TOKEN/);
     assert.match(yaml, /delete\s+childEnv\.PERRY_VAULT_KEY/);
+    assert.match(yaml, /gitAuthEnv\.GIT_CONFIG_COUNT\s*=\s*["']1["']/);
+    assert.match(
+      yaml,
+      /gitAuthEnv\.GIT_CONFIG_KEY_0\s*=\s*`http\.\$\{origin\}\/\.extraheader`/
+    );
+    assert.match(
+      yaml,
+      /gitAuthEnv\.GIT_CONFIG_VALUE_0\s*=\s*`AUTHORIZATION:\s*basic\s*\$\{basicAuth\}`/
+    );
+    assert.match(
+      yaml,
+      /\["ls-remote",\s*"--heads",\s*"origin",\s*`refs\/heads\/\$\{headBranch\}`\],\s*\{\s*encoding:\s*"utf8",\s*env:\s*gitAuthEnv\s*\}/
+    );
+    assert.match(
+      yaml,
+      /\["push",\s*leaseArg,\s*"origin",\s*`HEAD:refs\/heads\/\$\{headBranch\}`\],\s*\{\s*stdio:\s*"inherit",\s*env:\s*gitAuthEnv\s*\}/
+    );
     assert.match(yaml, /status\s*===\s*422/);
+    assert.match(
+      yaml,
+      /status\s*===\s*422[\s\S]*?try\s*\{[\s\S]*?github\.rest\.pulls\.list\([\s\S]*?\}\s*catch\s*\(listErr\)\s*\{[\s\S]*?listErr\.status\s*===\s*403[\s\S]*?throw\s+listErr;[\s\S]*?throw\s+createErr;/
+    );
     assert.match(yaml, /actions\/setup-node@v4/);
     assert.match(yaml, /\/\/ PERRY-UPDATE-HELPER:START/);
     assert.match(yaml, /\/\/ PERRY-UPDATE-HELPER:END/);
@@ -952,6 +983,7 @@ describe("template/.github/workflows/perry-update.yml", () => {
     const ghs = "ghs_serverToken12345";
     const gho = "gho_oauthToken12345";
     const ghu = "ghu_userToken12345";
+    const prefixedGhp = "token_ghp_abc123";
     const perryKey = "perry_v1_secretKeyValue_123";
     const redacted = redactErrorText(
       [
@@ -962,6 +994,7 @@ describe("template/.github/workflows/perry-update.yml", () => {
         ghs,
         gho,
         ghu,
+        prefixedGhp,
       ].join(" ")
     );
     for (const secret of [
@@ -972,6 +1005,7 @@ describe("template/.github/workflows/perry-update.yml", () => {
       ghs,
       gho,
       ghu,
+      "ghp_abc123",
     ]) {
       assert.ok(
         !redacted.includes(secret),
@@ -985,6 +1019,7 @@ describe("template/.github/workflows/perry-update.yml", () => {
     assert.match(redacted, /ghs_\[REDACTED\]/);
     assert.match(redacted, /gho_\[REDACTED\]/);
     assert.match(redacted, /ghu_\[REDACTED\]/);
+    assert.match(redacted, /token_ghp_\[REDACTED\]/);
 
     for (const allowed of [
       ".perry/bin/perry.mjs",
@@ -1249,5 +1284,35 @@ describe("template/.github/workflows/perry-update.yml", () => {
       /Allow GitHub Actions to create and approve pull requests/i
     );
     assert.ok(forbiddenWithToken.includes(`](${compareUrl})`));
+
+    const sanitizedPaths = formatUpdateSummary({
+      result: {
+        fromVersion: "0.1.0",
+        toVersion: "0.2.0",
+        changed: true,
+        updated: [".agents/skills/perry-a/foo`[x](https://evil.test)\r\nbar.md"],
+        removed: [".agents/skills/perry-b/baz`qux\nline"],
+        skippedWorkflows: [],
+      },
+      ref: "main",
+      baseBranch: "main",
+      headBranch: "perry/update",
+      prUrl: "https://github.com/octocat/my-perry/pull/43",
+      prAction: "created",
+      compareUrl,
+      permissionDenied: false,
+    });
+    assert.ok(
+      sanitizedPaths.includes(
+        "- `.agents/skills/perry-a/foo'[x](https://evil.test)bar.md`"
+      ),
+      `Expected updated path backticks/newlines to be neutralized, got:\n${sanitizedPaths}`
+    );
+    assert.ok(
+      sanitizedPaths.includes("- `.agents/skills/perry-b/baz'quxline`"),
+      `Expected removed path backticks/newlines to be neutralized, got:\n${sanitizedPaths}`
+    );
+    assert.ok(!sanitizedPaths.includes("foo`"));
+    assert.ok(!sanitizedPaths.includes("baz`"));
   });
 });

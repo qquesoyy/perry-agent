@@ -1190,7 +1190,7 @@ test("flushDeferredWatcherAlerts writes one watcher_state revision per watcher, 
     assert.equal((await manager.get(w2.id)).state.deferred_alerts.length, 1);
     assert.equal((await manager.get(wPaused.id)).state.deferred_alerts.length, 1);
 
-    // Partial persist error on W1 must NOT drop W2's ack & notification timestamp
+    // Partial persist error on W2 (first in deliveredByWatcher order) must NOT drop W1's ack & notification timestamp
     await seedSchedule(store, {
       quiet_hours_start: "00:00",
       quiet_hours_end: "00:00",
@@ -1210,11 +1210,15 @@ test("flushDeferredWatcherAlerts writes one watcher_state revision per watcher, 
       ],
     });
     const origPut = store.put.bind(store);
+    const attemptedWatcherIds: string[] = [];
     let injectedFailure = false;
     store.put = (async (kind: Parameters<VaultStore["put"]>[0], id: string, data: unknown, opts?: Parameters<VaultStore["put"]>[3]) => {
-      if (kind === "watcher_state" && id === w1.id && !injectedFailure) {
-        injectedFailure = true;
-        throw new Error("disk full on w1");
+      if (kind === "watcher_state") {
+        attemptedWatcherIds.push(id);
+        if (id === w2.id && !injectedFailure) {
+          injectedFailure = true;
+          throw new Error("disk full on w2");
+        }
       }
       return origPut(kind, id, data as never, opts);
     }) as VaultStore["put"];
@@ -1228,15 +1232,20 @@ test("flushDeferredWatcherAlerts writes one watcher_state revision per watcher, 
               return { sent: true };
             },
           }),
-        /disk full on w1/
+        /disk full on w2/
       );
     } finally {
       store.put = origPut;
     }
     assert.equal(injectedFailure, true);
-    assert.equal((await manager.get(w1.id)).state.deferred_alerts.length, 1);
-    assert.equal((await manager.get(w2.id)).state.deferred_alerts.length, 0);
-    assert.equal((await manager.get(w2.id)).state.recent_notification_timestamps_ms.length, 1);
+    assert.deepEqual(attemptedWatcherIds, [w2.id, w1.id]);
+    const w2AfterFailure = await manager.get(w2.id);
+    const w1AfterFailure = await manager.get(w1.id);
+    assert.equal(w2AfterFailure.state.deferred_alerts.length, 1);
+    assert.equal(w2AfterFailure.state.acked_deferred_hashes.length, 0);
+    assert.equal(w2AfterFailure.state.recent_notification_timestamps_ms.length, 0);
+    assert.equal(w1AfterFailure.state.deferred_alerts.length, 0);
+    assert.equal(w1AfterFailure.state.recent_notification_timestamps_ms.length, 2);
     assert.equal((await manager.get(wPaused.id)).state.deferred_alerts.length, 1);
     assert.equal(deliveredTitles.some((t) => t.startsWith("WPaused:")), false);
   });

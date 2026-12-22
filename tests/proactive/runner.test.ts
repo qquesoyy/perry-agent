@@ -13,9 +13,18 @@ import {
   SAFE_READ_ONLY_PERRY_TOOLS,
   buildHeadlessAllowlist,
   extractRecentSentTimestampsMs,
+  extractRecentWatcherNotificationTimestampsMs,
+  flushDeferredWatcherAlerts,
   runRitual,
 } from "../../src/proactive/runner.js";
-import type { RitualRunData, ScheduleConfig, TaskData } from "../../src/types.js";
+import { WatcherManager } from "../../src/core/watchers.js";
+import type {
+  RitualRunData,
+  ScheduleConfig,
+  TaskData,
+  VaultEventEnvelope,
+  WatcherStateData,
+} from "../../src/types.js";
 
 async function withTempVault(
   fn: (ctx: { store: VaultStore; trust: TrustManager }) => Promise<void>
@@ -742,5 +751,376 @@ test("extractRecentSentTimestampsMs counts started runs, runRitual skips unknown
         if (origXdg !== undefined) process.env.XDG_RUNTIME_DIR = origXdg;
       }
     }
+  });
+});
+
+test("extractRecentWatcherNotificationTimestampsMs filters to last hour and keeps cross-watcher sends", () => {
+  const nowMs = Date.parse("2026-12-22T12:00:00Z");
+  const makeEnv = (
+    id: string,
+    timestamps: number[]
+  ): VaultEventEnvelope<WatcherStateData> => ({
+    schema_ver: 1,
+    kind: "watcher_state",
+    id,
+    timestamp_ms: nowMs,
+    data: {
+      watcher_id: id,
+      last_status: "notified",
+      seen_hashes: [],
+      acked_deferred_hashes: [],
+      deferred_alerts: [],
+      recent_action_timestamps_ms: [],
+      recent_notification_timestamps_ms: timestamps,
+    },
+  });
+
+  const ts = extractRecentWatcherNotificationTimestampsMs(
+    [
+      makeEnv("w1", [
+        nowMs - 60 * 60_000, // exact 1h boundary -> excluded
+        nowMs - 5 * 60_000,
+        nowMs - 5 * 60_000, // duplicate within same watcher -> deduped
+        nowMs + 1000, // future -> excluded
+        Number.NaN,
+        -10,
+      ]),
+      makeEnv("w2", [nowMs - 5 * 60_000, nowMs - 10 * 60_000]),
+    ],
+    nowMs
+  );
+  assert.deepEqual(
+    ts.sort((a, b) => a - b),
+    [nowMs - 10 * 60_000, nowMs - 5 * 60_000, nowMs - 5 * 60_000]
+  );
+});
+
+test("flushDeferredWatcherAlerts delivers outside quiet hours, bypasses quiet hours for urgent, preserves metadata, and enforces combined rate limit", async () => {
+  await withTempVault(async ({ store, trust }) => {
+    // Anchor all timestamps strictly inside [Date.now() - 24h, Date.now()] so
+    // VaultStore's watcher_state 24h rolling window never prunes them on any date.
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    const quietNow = new Date(Date.now() - 12 * 60 * 60_000);
+    quietNow.setUTCSeconds(0, 0);
+    const qStartHour = quietNow.getUTCHours();
+    const qEndHour = (qStartHour + 2) % 24;
+    const quietStart = `${pad2(qStartHour)}:00`;
+    const quietEnd = `${pad2(qEndHour)}:00`;
+    const checkedAt = new Date(quietNow.getTime() - 10 * 60_000);
+    const urgentAt = new Date(quietNow.getTime() - 5 * 60_000);
+    const quietSecondNow = new Date(quietNow.getTime() + 10 * 60_000);
+    const morningNow = new Date(quietNow.getTime() + 3 * 60 * 60_000);
+    const ritualAt = new Date(morningNow.getTime() - 30 * 60_000);
+    const watcherNotifAt = new Date(morningNow.getTime() - 20 * 60_000);
+    const laterNow = new Date(morningNow.getTime() + 2 * 60 * 60_000);
+    const secondLaterNow = new Date(laterNow.getTime() + 5 * 60_000);
+
+    await seedSchedule(store, {
+      quiet_hours_start: quietStart,
+      quiet_hours_end: quietEnd,
+      max_notifications_per_hour: 2,
+    });
+    const manager = new WatcherManager(store, trust);
+
+    // Empty queue -> silent noop
+    const emptyRes = await flushDeferredWatcherAlerts(store, trust, {
+      now: morningNow,
+      notify: async () => {
+        throw new Error("Should not notify empty queue");
+      },
+    });
+    assert.deepEqual(emptyRes, {
+      flushed: 0,
+      skipped_reason: "empty",
+      written: false,
+    });
+
+    const normalWatcher = await manager.upsert({
+      title: "Studio watcher",
+      source_kind: "calendar",
+      condition: "New booking",
+    });
+    await manager.recordCheck({
+      id: normalWatcher.id,
+      status: "deferred_quiet",
+      checked_at: checkedAt.toISOString(),
+      deferred_alerts: [
+        {
+          item_key: "evt-normal-1",
+          title: "Normal booking",
+          summary: "Room A at 14:00",
+          suggested_action: "Confirm slot",
+          detected_at: checkedAt.toISOString(),
+        },
+        {
+          item_key: "evt-urgent-1",
+          title: "Urgent cancellation",
+          summary: "Client canceled tomorrow",
+          urgency: "urgent",
+          detected_at: urgentAt.toISOString(),
+        },
+      ],
+    });
+
+    // During quiet hours, ONLY urgent alert delivers — even through real sendOsNotification!
+    const deliveredQuiet: Array<{ title: string; body: string }> = [];
+    const quietFlush = await flushDeferredWatcherAlerts(store, trust, {
+      now: quietNow,
+      notify: (title, body, notifyOpts) =>
+        sendOsNotification(title, body, {
+          ...notifyOpts,
+          transport: async (t, b) => {
+            deliveredQuiet.push({ title: t, body: b });
+          },
+        }),
+    });
+    assert.deepEqual(quietFlush, { flushed: 1, written: true });
+    assert.equal(deliveredQuiet.length, 1);
+    assert.match(deliveredQuiet[0].body, /Client canceled tomorrow/);
+
+    // Metadata preserved and notification timestamp recorded
+    const afterUrgent = await manager.get(normalWatcher.id);
+    assert.equal(afterUrgent.state.last_checked_at, checkedAt.toISOString());
+    assert.equal(afterUrgent.state.last_status, "deferred_quiet");
+    assert.equal(afterUrgent.state.deferred_alerts.length, 1);
+    assert.equal(afterUrgent.state.acked_deferred_hashes.length, 1);
+    assert.equal(afterUrgent.state.recent_notification_timestamps_ms.length, 1);
+
+    // Remaining normal alert is skipped during quiet hours
+    const quietSecond = await flushDeferredWatcherAlerts(store, trust, {
+      now: quietSecondNow,
+      notify: async () => {
+        throw new Error("Normal alert must not fire during quiet hours");
+      },
+    });
+    assert.deepEqual(quietSecond, {
+      flushed: 0,
+      skipped_reason: "quiet_hours",
+      written: false,
+    });
+
+    // Outside quiet hours: recent watcher notification (1) + recent ritual_run (1) hits cap (2)
+    await store.put<RitualRunData>(
+      "ritual_run",
+      "ritual-morning-cap",
+      {
+        ritual_type: "morning",
+        local_date: ritualAt.toISOString().slice(0, 10),
+        status: "completed",
+        delivered_via: "os_notification",
+        ran_at: ritualAt.toISOString(),
+      },
+      { mergeFields: false }
+    );
+    await manager.recordCheck({
+      id: normalWatcher.id,
+      status: "notified",
+      notified_count: 1,
+      checked_at: watcherNotifAt.toISOString(),
+    });
+
+    const capped = await flushDeferredWatcherAlerts(store, trust, {
+      now: morningNow,
+      notify: async () => {
+        throw new Error("Must be blocked by combined ritual + watcher cap");
+      },
+    });
+    assert.deepEqual(capped, {
+      flushed: 0,
+      skipped_reason: "rate_limited",
+      written: false,
+    });
+
+    // After the window passes, remaining normal alert delivers and second run is empty
+    const deliveredLater: Array<{ title: string; body: string }> = [];
+    const flushedLater = await flushDeferredWatcherAlerts(store, trust, {
+      now: laterNow,
+      notify: async (title, body) => {
+        deliveredLater.push({ title, body });
+        return { sent: true };
+      },
+    });
+    assert.deepEqual(flushedLater, { flushed: 1, written: true });
+    assert.equal(deliveredLater.length, 1);
+    assert.match(deliveredLater[0].body, /Room A at 14:00/);
+    assert.match(deliveredLater[0].body, /Confirm slot/);
+
+    const secondLater = await flushDeferredWatcherAlerts(store, trust, {
+      now: secondLaterNow,
+      notify: async () => ({ sent: true }),
+    });
+    assert.deepEqual(secondLater, {
+      flushed: 0,
+      skipped_reason: "empty",
+      written: false,
+    });
+  });
+});
+
+test("flushDeferredWatcherAlerts acks delivered alert before notify throw and respects notify false return", async () => {
+  await withTempVault(async ({ store, trust }) => {
+    const baseMs = Math.floor(Date.now() / 60_000) * 60_000 - 3 * 60 * 60_000;
+    const t0 = new Date(baseMs);
+    const t1 = new Date(baseMs + 60_000);
+    const refusedAt = new Date(baseMs + 60 * 60_000);
+    const partialAt = new Date(baseMs + 65 * 60_000);
+
+    await seedSchedule(store, {
+      quiet_hours_start: "00:00",
+      quiet_hours_end: "00:00",
+      max_notifications_per_hour: 5,
+    });
+    const manager = new WatcherManager(store, trust);
+    const w = await manager.upsert({
+      title: "Alerts",
+      source_kind: "web",
+      condition: "price drop",
+    });
+    await manager.recordCheck({
+      id: w.id,
+      status: "deferred_quiet",
+      checked_at: t0.toISOString(),
+      deferred_alerts: [
+        { item_key: "a1", title: "A1", summary: "First", detected_at: t0.toISOString() },
+        { item_key: "a2", title: "A2", summary: "Second", detected_at: t1.toISOString() },
+      ],
+    });
+
+    // notify returning { sent: false, reason: "rate_limited" } leaves queue untouched
+    const refused = await flushDeferredWatcherAlerts(store, trust, {
+      now: refusedAt,
+      notify: async () => ({ sent: false, reason: "rate_limited" }),
+    });
+    assert.deepEqual(refused, {
+      flushed: 0,
+      skipped_reason: "rate_limited",
+      written: false,
+    });
+    assert.equal((await manager.get(w.id)).state.deferred_alerts.length, 2);
+
+    // 1st succeeds, 2nd throws -> 1st is still acked & timestamped, 2nd stays queued
+    let calls = 0;
+    await assert.rejects(() =>
+      flushDeferredWatcherAlerts(store, trust, {
+        now: partialAt,
+        notify: async () => {
+          calls += 1;
+          if (calls === 2) throw new Error("osascript crashed");
+          return { sent: true };
+        },
+      })
+    );
+    const afterPartial = await manager.get(w.id);
+    assert.equal(afterPartial.state.deferred_alerts.length, 1);
+    assert.equal(afterPartial.state.deferred_alerts[0].title, "A2");
+    assert.equal(afterPartial.state.recent_notification_timestamps_ms.length, 1);
+  });
+});
+
+test("runRitual('reminders') flushes deferred watcher alerts even with zero urgent tasks/approvals and counts watcher sends in rate limit", async () => {
+  await withTempVault(async ({ store, trust }) => {
+    const baseMs = Math.floor(Date.now() / 60_000) * 60_000 - 8 * 60 * 60_000;
+    const queuedAt = new Date(baseMs);
+    const firstRunAt = new Date(baseMs + 2 * 60 * 60_000);
+    const blockedAt = new Date(baseMs + 2 * 60 * 60_000 + 30 * 60_000);
+    const taskRunAt = new Date(baseMs + 4 * 60 * 60_000);
+    const afterDupQueueAt = new Date(baseMs + 5 * 60 * 60_000);
+    const afterDupRunAt = new Date(baseMs + 5 * 60 * 60_000 + 5 * 60_000);
+
+    await seedSchedule(store, {
+      quiet_hours_start: "00:00",
+      quiet_hours_end: "00:00",
+      max_notifications_per_hour: 1,
+    });
+    const manager = new WatcherManager(store, trust);
+    const w = await manager.upsert({
+      title: "Calendar watch",
+      source_kind: "calendar",
+      condition: "New booking",
+    });
+    await manager.recordCheck({
+      id: w.id,
+      status: "deferred_quiet",
+      checked_at: queuedAt.toISOString(),
+      deferred_alerts: [
+        {
+          item_key: "evt-empty-reminders",
+          title: "Early booking",
+          summary: "Booked at 07:00",
+          detected_at: queuedAt.toISOString(),
+        },
+      ],
+    });
+
+    const delivered: Array<{ title: string; body: string }> = [];
+    const res = await runRitual(store, trust, "reminders", {
+      now: firstRunAt,
+      notify: async (title, body) => {
+        delivered.push({ title, body });
+        return { sent: true };
+      },
+    });
+    assert.equal(res.status, "sent");
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].body, /Booked at 07:00/);
+
+    // Flush did NOT write a reminders ritual_run record that would suppress real tasks later today
+    assert.equal((await store.list<RitualRunData>("ritual_run")).length, 0);
+
+    // Watcher notification counts toward runRitual rate limit within the same hour
+    await store.put<TaskData>(
+      "task",
+      "task-after-flush",
+      {
+        title: "Call studio",
+        status: "open",
+        priority: "urgent",
+        due_at: blockedAt.toISOString(),
+      },
+      { mergeFields: false }
+    );
+    const blocked = await runRitual(store, trust, "reminders", {
+      now: blockedAt,
+      notify: async () => {
+        throw new Error("Should be rate-limited by watcher send");
+      },
+    });
+    assert.deepEqual(blocked, { status: "skipped_empty", reason: "rate_limited" });
+
+    // Once the hour passes, real reminders run fires cleanly
+    const sentTask = await runRitual(store, trust, "reminders", {
+      now: taskRunAt,
+      notify: async (title, body) => {
+        delivered.push({ title, body });
+        return { sent: true };
+      },
+    });
+    assert.equal(sentTask.status, "sent");
+    assert.equal(delivered.length, 2);
+
+    // Even when reminders is skipped_duplicate later today, a newly queued watcher alert still flushes
+    await manager.recordCheck({
+      id: w.id,
+      status: "deferred_quiet",
+      checked_at: afterDupQueueAt.toISOString(),
+      deferred_alerts: [
+        {
+          item_key: "evt-after-dup",
+          title: "Afternoon booking",
+          summary: "Booked at 12:00",
+          detected_at: afterDupQueueAt.toISOString(),
+        },
+      ],
+    });
+    const flushedAfterDup = await runRitual(store, trust, "reminders", {
+      now: afterDupRunAt,
+      notify: async (title, body) => {
+        delivered.push({ title, body });
+        return { sent: true };
+      },
+    });
+    assert.equal(flushedAfterDup.status, "sent");
+    assert.equal(delivered.length, 3);
+    assert.match(delivered[2].body, /Booked at 12:00/);
   });
 });

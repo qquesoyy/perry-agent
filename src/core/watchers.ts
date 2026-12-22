@@ -44,6 +44,7 @@ const MAX_NOTIFIED_COUNT_PER_CHECK = 100;
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HH_MM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
+const SAFE_TIMEZONE_REGEX = /^[A-Za-z0-9_+\-/]+$/;
 const SAFE_TOOL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const SECRET_TOKEN_RE = /perry_v1_[A-Za-z0-9_-]+/g;
@@ -534,6 +535,110 @@ function buildCronForInterval(intervalMinutes: number): string {
     return `*/${intervalMinutes} * * * *`;
   }
   return "0 * * * *";
+}
+
+function assertValidTimezone(timezone: string): string {
+  if (
+    typeof timezone !== "string" ||
+    timezone.length === 0 ||
+    !SAFE_TIMEZONE_REGEX.test(timezone)
+  ) {
+    throw new Error(`Invalid timezone: "${String(timezone)}"`);
+  }
+  new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+  return timezone;
+}
+
+function buildWatchersPrompt(
+  platform: TranscriptPlatform,
+  timezone: string,
+  schedule: ScheduleConfig,
+  watcherId?: string
+): string {
+  const scopeArg = watcherId ? ` (watcher_id: ${watcherId})` : "";
+  return [
+    `Run the Perry watchers sweep on ${platform}${scopeArg} using isolated --watcher-mode MCP access (perry mcp --watcher-mode).`,
+    `Call perry_watchers (action: "due", platform: "${platform}") first, respecting quiet hours (${schedule.quiet_hours_start}-${schedule.quiet_hours_end} ${timezone}) for notifications.`,
+    "Follow Silence-on-Git: when nothing is new, do not notify and do not write changes; call record_check with status \"ok_silent\".",
+    "For approved auto_act watchers, always call can_auto_act first (allowed even during quiet hours), execute only within target_scope, defer reports to deferred_alerts during quiet hours, and log every executed action via record_check.executed_actions[].",
+  ].join(" ");
+}
+
+export function generateAntigravityWatchersSidecar(
+  watchers: WatcherWithState[],
+  schedule: ScheduleConfig,
+  timezone: string,
+  workspaceDir?: string,
+  opts?: { watcherId?: string }
+): Record<string, unknown> {
+  const tz = assertValidTimezone(timezone);
+  parseHhMmToMinutes(schedule.quiet_hours_start, "quiet_hours_start");
+  parseHhMmToMinutes(schedule.quiet_hours_end, "quiet_hours_end");
+
+  const activeWatchers = watchers.filter((w) => w.watcher.enabled);
+  const intervalSource = activeWatchers.length > 0 ? activeWatchers : watchers;
+  const recommendedInterval =
+    intervalSource.length > 0
+      ? Math.max(
+          MIN_PLATFORM_INTERVAL_MINUTES,
+          Math.min(...intervalSource.map((w) => w.watcher.interval_minutes))
+        )
+      : MIN_PLATFORM_INTERVAL_MINUTES;
+  const cronExpr = buildCronForInterval(recommendedInterval);
+  const prompt = buildWatchersPrompt("antigravity", tz, schedule, opts?.watcherId);
+
+  const grantSet = new Set<string>(
+    buildHeadlessAllowlist(schedule.approved_background_connectors).filter(
+      (tool) => !tool.toLowerCase().startsWith("perry_")
+    )
+  );
+  grantSet.add("perry_watchers");
+  for (const item of activeWatchers) {
+    if (
+      item.watcher.action_mode === "auto_act" &&
+      item.watcher.auto_action &&
+      (item.watcher.auto_action.category as string) !== "payments"
+    ) {
+      for (const tool of item.watcher.auto_action.allowed_tools ?? []) {
+        if (
+          tool.length > 0 &&
+          !tool.includes("*") &&
+          !tool.includes("?") &&
+          !tool.toLowerCase().startsWith("perry_") &&
+          !hasPaymentToken(tool) &&
+          SAFE_TOOL_NAME_RE.test(tool)
+        ) {
+          grantSet.add(tool);
+        }
+      }
+    }
+  }
+
+  const agentPermissions: {
+    workspace_uris?: string[];
+    access_grants: string[];
+  } = {
+    ...(workspaceDir && workspaceDir.trim().length > 0
+      ? { workspace_uris: [pathToFileURL(path.resolve(workspaceDir)).href] }
+      : {}),
+    access_grants: [...grantSet],
+  };
+
+  return {
+    builtin: "schedule",
+    display_name: "Perry Watchers",
+    description:
+      "Universal encrypted watcher sweep using isolated --watcher-mode access.",
+    restart_policy: "always",
+    args: [
+      `CRON_TZ=${tz} ${cronExpr}`,
+      "agentapi",
+      "new-conversation",
+      "--",
+      prompt,
+    ],
+    agent_permissions: agentPermissions,
+  };
 }
 
 function sanitizeAutoActionFields(
@@ -1563,64 +1668,16 @@ export class WatcherManager {
             ? "event"
             : "schedule";
 
-    const scopeArg = watcherId ? ` (watcher_id: ${watcherId})` : "";
-    const prompt = [
-      `Run the Perry watchers sweep on ${platform}${scopeArg} using isolated --watcher-mode MCP access (perry mcp --watcher-mode).`,
-      `Call perry_watchers (action: "due", platform: "${platform}") first, respecting quiet hours (${schedule.quiet_hours_start}-${schedule.quiet_hours_end} ${timezone}) for notifications.`,
-      "Follow Silence-on-Git: when nothing is new, do not notify and do not write changes; call record_check with status \"ok_silent\".",
-      "For approved auto_act watchers, always call can_auto_act first (allowed even during quiet hours), execute only within target_scope, defer reports to deferred_alerts during quiet hours, and log every executed action via record_check.executed_actions[].",
-    ].join(" ");
+    const prompt = buildWatchersPrompt(platform, timezone, schedule, watcherId);
 
     if (platform === "antigravity") {
-      const cronExpr = buildCronForInterval(recommendedInterval);
-      const grantSet = new Set<string>(
-        buildHeadlessAllowlist(schedule.approved_background_connectors).filter(
-          (tool) => !tool.toLowerCase().startsWith("perry_")
-        )
+      const sidecar = generateAntigravityWatchersSidecar(
+        targetWatchers,
+        schedule,
+        timezone,
+        opts?.workspaceDir,
+        { watcherId }
       );
-      grantSet.add("perry_watchers");
-      for (const item of targetWatchers) {
-        if (
-          item.watcher.enabled &&
-          item.watcher.action_mode === "auto_act" &&
-          item.watcher.auto_action &&
-          (item.watcher.auto_action.category as string) !== "payments"
-        ) {
-          for (const tool of item.watcher.auto_action.allowed_tools ?? []) {
-            if (
-              tool.length > 0 &&
-              !tool.includes("*") &&
-              !tool.includes("?") &&
-              !tool.toLowerCase().startsWith("perry_") &&
-              !hasPaymentToken(tool) &&
-              SAFE_TOOL_NAME_RE.test(tool)
-            ) {
-              grantSet.add(tool);
-            }
-          }
-        }
-      }
-      const workspaceUris = opts?.workspaceDir
-        ? [pathToFileURL(path.resolve(opts.workspaceDir)).href]
-        : [];
-      const sidecar: Record<string, unknown> = {
-        builtin: "schedule",
-        display_name: "Perry Watchers",
-        description:
-          "Universal encrypted watcher sweep using isolated --watcher-mode access.",
-        restart_policy: "always",
-        args: [
-          `CRON_TZ=${timezone} ${cronExpr}`,
-          "agentapi",
-          "new-conversation",
-          "--",
-          prompt,
-        ],
-        agent_permissions: {
-          workspace_uris: workspaceUris,
-          access_grants: [...grantSet],
-        },
-      };
       const instructions = [
         `Antigravity setup (unified cron sweep every ${recommendedInterval} min in ${timezone}):`,
         "1. Connect an isolated MCP profile running `perry mcp --watcher-mode`.",

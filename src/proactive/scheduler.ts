@@ -5,6 +5,11 @@ import { access, lstat, mkdir, open, readdir, rename, unlink, type FileHandle } 
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { TrustManager } from "../core/trust.js";
+import {
+  WatcherManager,
+  generateAntigravityWatchersSidecar,
+} from "../core/watchers.js";
 import type { RitualType, ScheduleConfig } from "../types.js";
 import type { VaultStore } from "../vault/store.js";
 import {
@@ -14,6 +19,8 @@ import {
   readScheduleConfig,
   type CanonicalRitualType,
 } from "./runner.js";
+
+export { generateAntigravityWatchersSidecar };
 
 const execFileAsync = promisify(execFile);
 
@@ -390,6 +397,7 @@ export async function applyLocalSchedules(
     dryRun?: boolean;
     configRoot?: string;
     perryBin?: string;
+    workspaceDir?: string;
   }
 ): Promise<{ applied: string[] }> {
   const { platform } = opts;
@@ -466,6 +474,30 @@ export async function applyLocalSchedules(
     artifacts.push({
       targetPath: path.join(root, ".gemini", "config", "sidecars", `perry-agent-${ritual}`, "sidecar.json"),
       content: `${JSON.stringify(sidecar, null, 2)}\n`,
+    });
+  }
+
+  const enabledWatchers = await new WatcherManager(
+    store,
+    new TrustManager(store)
+  ).list({ enabled_only: true });
+  if (enabledWatchers.length > 0) {
+    const watchersSidecar = generateAntigravityWatchersSidecar(
+      enabledWatchers,
+      schedule,
+      timezone,
+      opts.workspaceDir
+    );
+    artifacts.push({
+      targetPath: path.join(
+        root,
+        ".gemini",
+        "config",
+        "sidecars",
+        "perry-agent-watchers",
+        "sidecar.json"
+      ),
+      content: `${JSON.stringify(watchersSidecar, null, 2)}\n`,
     });
   }
 

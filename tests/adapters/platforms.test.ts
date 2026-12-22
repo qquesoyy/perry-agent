@@ -1459,3 +1459,64 @@ test("CLI hardens secret flags, unknown commands, import --merge --mode, mcp --r
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("installAntigravity and runInit preserve existing perry-agent-watchers sidecar without touching user_config.json, and uninstallAntigravity removes it", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-ag-watchers-"));
+  try {
+    const assetsDir = await seedAssetsDir(root);
+    const workspaceDir = path.join(root, "ws");
+    const fixture = await seedFakeHome(root);
+    const { homeDir } = fixture;
+    await mkdir(workspaceDir, { recursive: true });
+
+    const watchersSidecarPath = path.join(
+      homeDir,
+      ".gemini",
+      "config",
+      "sidecars",
+      "perry-agent-watchers",
+      "sidecar.json"
+    );
+    const customSidecarContent = JSON.stringify({
+      builtin: "schedule",
+      display_name: "Perry Watchers Custom",
+      args: ["CRON_TZ=UTC */15 * * * *", "agentapi", "new-conversation", "--", "custom"],
+    });
+    await mkdir(path.dirname(watchersSidecarPath), { recursive: true });
+    await writeFile(watchersSidecarPath, customSidecarContent, "utf8");
+
+    await runInit({
+      homeDir,
+      workspaceDir,
+      assetsDir,
+      perryBin: "/usr/local/bin/perry",
+      platforms: ["antigravity"],
+    });
+    assert.equal(await readFile(watchersSidecarPath, "utf8"), customSidecarContent);
+    assert.equal(
+      await readFile(path.join(homeDir, ".gemini", "config", "user_config.json"), "utf8"),
+      fixture.antigravityUserConfigInitial
+    );
+
+    await installAntigravity({
+      homeDir,
+      workspaceDir,
+      assetsDir,
+      perryBin: "/usr/local/bin/perry",
+    });
+    assert.equal(await readFile(watchersSidecarPath, "utf8"), customSidecarContent);
+    assert.equal(
+      await readFile(path.join(homeDir, ".gemini", "config", "user_config.json"), "utf8"),
+      fixture.antigravityUserConfigInitial
+    );
+
+    await uninstallAntigravity({ homeDir });
+    assert.equal(await exists(path.dirname(watchersSidecarPath)), false);
+    assert.equal(
+      await readFile(path.join(homeDir, ".gemini", "config", "user_config.json"), "utf8"),
+      fixture.antigravityUserConfigInitial
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

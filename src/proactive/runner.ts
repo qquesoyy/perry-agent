@@ -8,6 +8,7 @@ import {
   getLocalDateAndTime,
 } from "../core/briefing.js";
 import type { TrustManager } from "../core/trust.js";
+import { WatcherManager } from "../core/watchers.js";
 import type {
   ProfileData,
   RitualRunData,
@@ -15,6 +16,7 @@ import type {
   ScheduleConfig,
   SessionBriefing,
   VaultEventEnvelope,
+  WatcherStateData,
 } from "../types.js";
 import type { VaultStore } from "../vault/store.js";
 import {
@@ -42,6 +44,7 @@ const VALID_RITUAL_TYPES = new Set<RitualType>([
 ]);
 
 const ONE_HOUR_MS = 60 * 60 * 1000;
+const ONE_DAY_MS = 24 * ONE_HOUR_MS;
 const STALE_LOCK_MS = 60 * 1000;
 const LOCK_WAIT_MS = 15;
 const LOCK_MAX_WAIT_MS = 10 * 1000;
@@ -284,6 +287,207 @@ export function extractRecentSentTimestampsMs(
   return timestamps;
 }
 
+export function extractRecentWatcherNotificationTimestampsMs(
+  states: VaultEventEnvelope<WatcherStateData>[],
+  nowMs: number
+): number[] {
+  const timestamps: number[] = [];
+  for (const env of states) {
+    const rawList = env.data?.recent_notification_timestamps_ms;
+    if (!Array.isArray(rawList)) continue;
+    const perWatcher = new Set<number>();
+    for (const ts of rawList) {
+      if (
+        typeof ts === "number" &&
+        Number.isFinite(ts) &&
+        ts >= 0 &&
+        ts <= nowMs &&
+        nowMs - ts < ONE_HOUR_MS
+      ) {
+        perWatcher.add(ts);
+      }
+    }
+    timestamps.push(...perWatcher);
+  }
+  return timestamps;
+}
+
+function makeUniqueTimestampMs(used: Set<number>, candidateMs: number): number {
+  let ts = candidateMs;
+  while (used.has(ts) && ts > 0) {
+    ts -= 1;
+  }
+  used.add(ts);
+  return ts;
+}
+
+function pruneTimestamps24h(timestamps: number[], refMs: number): number[] {
+  const unique = new Set<number>();
+  let maxMs = refMs;
+  for (const ts of timestamps) {
+    if (typeof ts === "number" && Number.isFinite(ts) && ts > maxMs) {
+      maxMs = ts;
+    }
+  }
+  for (const ts of timestamps) {
+    if (
+      typeof ts === "number" &&
+      Number.isFinite(ts) &&
+      ts >= 0 &&
+      ts <= maxMs &&
+      maxMs - ts <= ONE_DAY_MS
+    ) {
+      unique.add(ts);
+    }
+  }
+  return [...unique].sort((a, b) => a - b);
+}
+
+export async function flushDeferredWatcherAlerts(
+  store: VaultStore,
+  trust: TrustManager,
+  opts?: { now?: Date; notify?: NotifyFn }
+): Promise<{
+  flushed: number;
+  skipped_reason?: "quiet_hours" | "rate_limited" | "empty";
+  written: boolean;
+}> {
+  const now = opts?.now ?? new Date();
+  const nowMs = now.getTime();
+  const manifest = await store.ensureInitialized();
+  const [schedule, profileTz] = await Promise.all([
+    readScheduleConfig(store),
+    readProfileTimezone(store),
+  ]);
+  const effectiveTz = profileTz?.trim() || schedule.timezone;
+  const { timeZone } = getLocalDateAndTime(now, effectiveTz);
+  const effectiveSchedule: ScheduleConfig = { ...schedule, timezone: timeZone };
+  const notifyFn = opts?.notify ?? sendOsNotification;
+
+  return withVaultRitualLock(manifest.vault_id, async () => {
+    const manager = new WatcherManager(store, trust);
+    const enabledWatchers = await manager.list({ enabled_only: true });
+    const hasAnyDeferred = enabledWatchers.some((entry) => {
+      const acked = new Set(entry.state.acked_deferred_hashes);
+      return entry.state.deferred_alerts.some((a) => !acked.has(a.item_hash));
+    });
+    if (!hasAnyDeferred) {
+      return { flushed: 0, skipped_reason: "empty", written: false };
+    }
+
+    const { alerts: readyAlerts, in_quiet_hours: inQuietHours } =
+      await manager.listDeferredReady(now);
+    if (readyAlerts.length === 0) {
+      return { flushed: 0, skipped_reason: "quiet_hours", written: false };
+    }
+
+    const [existingRuns, existingStates] = await Promise.all([
+      store.list<RitualRunData>("ritual_run"),
+      store.list<WatcherStateData>("watcher_state"),
+    ]);
+    const recentSentTimestampsMs = [
+      ...extractRecentSentTimestampsMs(existingRuns, nowMs),
+      ...extractRecentWatcherNotificationTimestampsMs(existingStates, nowMs),
+    ];
+    const maxPerHour = effectiveSchedule.max_notifications_per_hour;
+    if (
+      !Number.isFinite(maxPerHour) ||
+      maxPerHour <= 0 ||
+      recentSentTimestampsMs.length >= maxPerHour
+    ) {
+      return { flushed: 0, skipped_reason: "rate_limited", written: false };
+    }
+
+    const scheduleForNotify: ScheduleConfig = inQuietHours
+      ? {
+          ...effectiveSchedule,
+          quiet_hours_start: "00:00",
+          quiet_hours_end: "00:00",
+        }
+      : effectiveSchedule;
+
+    const deliveredByWatcher = new Map<
+      string,
+      { hashes: string[]; timestamps: number[] }
+    >();
+    const usedTs = new Set<number>(recentSentTimestampsMs);
+    let flushed = 0;
+    let skippedReason: "quiet_hours" | "rate_limited" | undefined;
+    let written = false;
+
+    try {
+      for (const alert of readyAlerts) {
+        if (recentSentTimestampsMs.length >= maxPerHour) {
+          skippedReason = "rate_limited";
+          break;
+        }
+        const title = `${alert.watcher_title}: ${alert.title}`;
+        const body = alert.suggested_action
+          ? `${alert.summary}\nSuggested: ${alert.suggested_action}`
+          : alert.summary;
+        const notifyResult = await notifyFn(title, body, {
+          schedule: scheduleForNotify,
+          now,
+          recentSentTimestampsMs,
+        });
+        if (!notifyResult.sent) {
+          skippedReason = notifyResult.reason;
+          break;
+        }
+        const ts = makeUniqueTimestampMs(usedTs, nowMs);
+        recentSentTimestampsMs.push(ts);
+        flushed += 1;
+        let bucket = deliveredByWatcher.get(alert.watcher_id);
+        if (!bucket) {
+          bucket = { hashes: [], timestamps: [] };
+          deliveredByWatcher.set(alert.watcher_id, bucket);
+        }
+        bucket.hashes.push(alert.item_hash);
+        bucket.timestamps.push(ts);
+      }
+    } finally {
+      for (const [watcherId, bucket] of deliveredByWatcher.entries()) {
+        const ackRes = await manager.ackDeferred(watcherId, bucket.hashes);
+        if (ackRes.written) {
+          written = true;
+        }
+        const refreshed = await store.get<WatcherStateData>(
+          "watcher_state",
+          watcherId
+        );
+        if (refreshed) {
+          const nextNotificationTs = pruneTimestamps24h(
+            [
+              ...(refreshed.data.recent_notification_timestamps_ms ?? []),
+              ...bucket.timestamps,
+            ],
+            nowMs
+          );
+          await store.put<WatcherStateData>(
+            "watcher_state",
+            watcherId,
+            {
+              ...refreshed.data,
+              recent_notification_timestamps_ms: nextNotificationTs,
+            },
+            { mergeFields: true }
+          );
+          written = true;
+        }
+      }
+    }
+
+    if (flushed === 0) {
+      return {
+        flushed: 0,
+        ...(skippedReason ? { skipped_reason: skippedReason } : {}),
+        written,
+      };
+    }
+    return { flushed, written };
+  });
+}
+
 function makeRitualRunId(canonicalRitual: CanonicalRitualType, localDate: string): string {
   const digest = createHash("sha256")
     .update(`${canonicalRitual}|${localDate}`)
@@ -340,7 +544,10 @@ export async function runRitual(
         recentSentTimestampsMs: number[];
       }
   > => {
-    const existingRuns = await store.list<RitualRunData>("ritual_run");
+    const [existingRuns, existingWatcherStates] = await Promise.all([
+      store.list<RitualRunData>("ritual_run"),
+      store.list<WatcherStateData>("watcher_state"),
+    ]);
     const alreadyRan = existingRuns.some((env) => {
       if (!VALID_RITUAL_TYPES.has(env.data.ritual_type)) return false;
       return (
@@ -363,7 +570,10 @@ export async function runRitual(
       return { proceed: false, result: { status: "skipped_empty" } };
     }
 
-    const recentSentTimestampsMs = extractRecentSentTimestampsMs(existingRuns, nowMs);
+    const recentSentTimestampsMs = [
+      ...extractRecentSentTimestampsMs(existingRuns, nowMs),
+      ...extractRecentWatcherNotificationTimestampsMs(existingWatcherStates, nowMs),
+    ];
 
     // Enforce quiet hours and rate limit BEFORE recording "started" or invoking headless AI,
     // so suppressed rituals do not burn quota and can retry cleanly once the window opens.
@@ -409,6 +619,26 @@ export async function runRitual(
   });
 
   if (!gate.proceed) {
+    if (canonicalRitual === "reminders") {
+      const flushRes = await flushDeferredWatcherAlerts(store, trust, {
+        now,
+        notify: opts?.notify,
+      });
+      if (flushRes.flushed > 0) {
+        return {
+          status: "sent",
+          summary: `Flushed ${flushRes.flushed} deferred watcher alert${flushRes.flushed === 1 ? "" : "s"}.`,
+        };
+      }
+      if (
+        gate.result.status === "skipped_empty" &&
+        !gate.result.reason &&
+        (flushRes.skipped_reason === "quiet_hours" ||
+          flushRes.skipped_reason === "rate_limited")
+      ) {
+        return { status: "skipped_empty", reason: flushRes.skipped_reason };
+      }
+    }
     return gate.result;
   }
   const { briefing, recentSentTimestampsMs } = gate;
@@ -492,6 +722,18 @@ export async function runRitual(
       },
       { mergeFields: false }
     );
+    if (canonicalRitual === "reminders") {
+      const flushRes = await flushDeferredWatcherAlerts(store, trust, {
+        now,
+        notify: opts?.notify,
+      });
+      if (flushRes.flushed > 0) {
+        return {
+          status: "sent",
+          summary: `Flushed ${flushRes.flushed} deferred watcher alert${flushRes.flushed === 1 ? "" : "s"}.`,
+        };
+      }
+    }
     return {
       status: "skipped_empty",
       ...(notifyResult.reason ? { reason: notifyResult.reason } : {}),
@@ -512,6 +754,13 @@ export async function runRitual(
     },
     { mergeFields: false }
   );
+
+  if (canonicalRitual === "reminders") {
+    await flushDeferredWatcherAlerts(store, trust, {
+      now,
+      notify: opts?.notify,
+    });
+  }
 
   return { status: resultStatus, summary };
 }

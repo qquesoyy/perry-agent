@@ -6,9 +6,12 @@ import path from "node:path";
 import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
 import { VaultStore } from "../../src/vault/store.js";
 import { DEFAULT_SCHEDULE_CONFIG } from "../../src/core/briefing.js";
+import { TrustManager } from "../../src/core/trust.js";
+import { WatcherManager } from "../../src/core/watchers.js";
 import {
   applyLocalSchedules,
   generateAntigravitySidecar,
+  generateAntigravityWatchersSidecar,
   generateLaunchdPlist,
   generateSystemdUnits,
   generateWindowsSchtasksArgs,
@@ -388,6 +391,172 @@ test("scheduler wraps JS scripts in process.execPath, rejects .ts in resolveDefa
   } finally {
     process.env.PATH = origPath;
     process.argv[1] = origArgv1;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("generateAntigravityWatchersSidecar validates timezone, omits workspace_uris when unset, clamps cron, and isolates grants", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "perry-watchers-sidecar-"));
+  try {
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(path.join(dir, "vault"), key);
+    const trust = new TrustManager(store);
+    const manager = new WatcherManager(store, trust);
+
+    const autoWatcher = await manager.upsert({
+      title: "Studio sync",
+      source_kind: "calendar",
+      condition: "New booking for Kirill",
+      interval_minutes: 5,
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Create mirror event",
+        target_scope: "Stability calendar",
+        allowed_tools: ["google_calendar_create_event"],
+      },
+    });
+    const pausedWatcher = await manager.upsert({
+      title: "Paused sync",
+      source_kind: "calendar",
+      condition: "Paused rule",
+      interval_minutes: 5,
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Should not grant",
+        target_scope: "None",
+        allowed_tools: ["google_calendar_delete_paused"],
+      },
+    });
+    await manager.pause(pausedWatcher.id);
+
+    const list = await manager.list();
+    assert.equal(list.length, 2);
+
+    const sidecarNoWs = generateAntigravityWatchersSidecar(
+      list,
+      SAMPLE_SCHEDULE,
+      "Europe/Moscow"
+    );
+    assert.equal(sidecarNoWs.builtin, "schedule");
+    assert.equal(sidecarNoWs.restart_policy, "always");
+    assert.ok(typeof sidecarNoWs.display_name === "string" && sidecarNoWs.display_name.length > 0);
+    assert.ok(typeof sidecarNoWs.description === "string" && sidecarNoWs.description.length > 0);
+    const args = sidecarNoWs.args as string[];
+    assert.equal(args[0], "CRON_TZ=Europe/Moscow */15 * * * *");
+    const prompt = args[args.indexOf("--") + 1];
+    assert.match(prompt, /perry mcp --watcher-mode/);
+    const perms = sidecarNoWs.agent_permissions as {
+      workspace_uris?: string[];
+      access_grants: string[];
+    };
+    assert.equal("workspace_uris" in perms, false);
+    assert.ok(perms.access_grants.includes("google_calendar_create_event"));
+    assert.ok(perms.access_grants.includes("calendar_list_events"));
+    assert.ok(perms.access_grants.includes("perry_watchers"));
+    assert.equal(perms.access_grants.includes("perry_session_briefing"), false);
+    assert.equal(perms.access_grants.includes("google_calendar_delete_paused"), false);
+    assert.equal(perms.access_grants.includes("gmail_send"), false);
+    assert.equal(perms.access_grants.includes("stripe_pay"), false);
+    for (const grant of perms.access_grants) {
+      assert.equal(grant.includes("*"), false, `Wildcard grant forbidden: ${grant}`);
+      assert.equal(grant.includes("?"), false, `Wildcard grant forbidden: ${grant}`);
+    }
+
+    assert.throws(() =>
+      generateAntigravityWatchersSidecar([autoWatcher], SAMPLE_SCHEDULE, "Invalid/Zone")
+    );
+    assert.throws(() =>
+      generateAntigravityWatchersSidecar([autoWatcher], SAMPLE_SCHEDULE, "UTC\nrm -rf /")
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("applyLocalSchedules emits perry-agent-watchers/sidecar.json only when enabled watchers exist", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "perry-sched-watchers-"));
+  try {
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(path.join(dir, "vault"), key);
+    const trust = new TrustManager(store);
+    const manager = new WatcherManager(store, trust);
+    const workspaceDir = path.join(dir, "my-perry");
+    const configRoot = path.join(dir, "home");
+    await store.put("schedule", "default", SAMPLE_SCHEDULE, { mergeFields: false });
+
+    // Paused watcher alone must NOT emit watchers sidecar (keeps darwin count at 8)
+    const paused = await manager.upsert({
+      title: "Paused",
+      source_kind: "calendar",
+      condition: "paused",
+    });
+    await manager.pause(paused.id);
+    const onlyPaused = await applyLocalSchedules(store, {
+      platform: "darwin",
+      dryRun: false,
+      configRoot: path.join(configRoot, "paused"),
+      perryBin: "/usr/local/bin/perry",
+      workspaceDir,
+    });
+    assert.equal(onlyPaused.applied.length, 8);
+    assert.equal(
+      onlyPaused.applied.some((p) => p.includes("perry-agent-watchers")),
+      false
+    );
+
+    // Enable 1 auto_act watcher with exact tool
+    await manager.upsert({
+      title: "Calendar mirror",
+      source_kind: "calendar",
+      condition: "New booking",
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Create mirror event",
+        target_scope: "Stability calendar",
+        allowed_tools: ["google_calendar_create_event"],
+      },
+    });
+    const withWatcher = await applyLocalSchedules(store, {
+      platform: "darwin",
+      dryRun: false,
+      configRoot: path.join(configRoot, "active"),
+      perryBin: "/usr/local/bin/perry",
+      workspaceDir,
+    });
+    assert.equal(withWatcher.applied.length, 9);
+    const watchersPath = withWatcher.applied.find((p) =>
+      p.endsWith(path.join("perry-agent-watchers", "sidecar.json"))
+    );
+    assert.ok(watchersPath);
+    const parsed = JSON.parse(await readFile(watchersPath, "utf8")) as {
+      display_name?: string;
+      args?: string[];
+      agent_permissions?: { workspace_uris?: string[]; access_grants?: string[] };
+    };
+    assert.ok(parsed.display_name);
+    assert.ok(parsed.args?.[0]?.startsWith("CRON_TZ=Europe/Moscow "));
+    const prompt = parsed.args?.[parsed.args.indexOf("--") + 1] ?? "";
+    assert.match(prompt, /perry mcp --watcher-mode/);
+    assert.ok(
+      parsed.agent_permissions?.workspace_uris?.some((u) => u.startsWith("file://"))
+    );
+    assert.ok(
+      parsed.agent_permissions?.access_grants?.includes("google_calendar_create_event")
+    );
+    for (const grant of parsed.agent_permissions?.access_grants ?? []) {
+      assert.equal(grant.includes("*"), false);
+    }
+    assert.equal(
+      await exists(path.join(configRoot, "active", ".gemini", "config", "user_config.json")),
+      false
+    );
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

@@ -77,6 +77,13 @@ const COND_KEYWORDS = new Set([
   "catch",
 ]);
 const BLOCK_KEYWORDS = new Set(["else", "do", "try", "finally", "catch"]);
+const ASI_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "break",
+  "continue",
+  "yield",
+]);
 
 function redactUrlAndSecrets(text: string): string {
   return text
@@ -479,6 +486,10 @@ function scanBundleImports(content: string): string[] {
   let nextBraceIsBlock = false;
   let prevIsDot = false;
   let lastIdentWasCond = false;
+  let lastIdentWasFor = false;
+  let lastIdentWasAsiKeyword = false;
+  let pendingCaseLabel = false;
+  let ternaryDepth = 0;
   let prevWasStmtStartIdent = false;
   let hadNewline = false;
   let pendingExportDecl = false;
@@ -498,6 +509,8 @@ function scanBundleImports(content: string): string[] {
     nextBlock?: boolean;
     dot?: boolean;
     cond?: boolean;
+    forKw?: boolean;
+    asi?: boolean;
     stmtIdent?: boolean;
     keepExport?: boolean;
     keepAsync?: boolean;
@@ -509,6 +522,8 @@ function scanBundleImports(content: string): string[] {
     nextBraceIsBlock = opts.nextBlock ?? false;
     prevIsDot = opts.dot ?? false;
     lastIdentWasCond = opts.cond ?? false;
+    lastIdentWasFor = opts.forKw ?? false;
+    lastIdentWasAsiKeyword = opts.asi ?? false;
     prevWasStmtStartIdent = opts.stmtIdent ?? false;
     if (!opts.keepExport) pendingExportDecl = false;
     if (!opts.keepAsync) pendingAsyncDecl = false;
@@ -915,6 +930,13 @@ function scanBundleImports(content: string): string[] {
         !isPropertyAccess &&
         ident === "class" &&
         (isDeclPos || wasAfterExportDecl);
+      const isForKw = !isPropertyAccess && ident === "for";
+      const isForAwait =
+        !isPropertyAccess && ident === "await" && lastIdentWasFor;
+      const isCaseLabel =
+        !isPropertyAccess &&
+        (ident === "case" || (ident === "default" && !wasAfterExportDecl)) &&
+        inStatementContainer();
       const isKeyword =
         !isPropertyAccess &&
         (COND_KEYWORDS.has(ident) ||
@@ -928,13 +950,16 @@ function scanBundleImports(content: string): string[] {
         regex:
           isDefaultAfterExport ||
           (!isPropertyAccess && REGEX_PRECEDING_KEYWORDS.has(ident)),
-        cond: !isPropertyAccess && COND_KEYWORDS.has(ident),
+        cond: (!isPropertyAccess && COND_KEYWORDS.has(ident)) || isForAwait,
+        forKw: isForKw,
+        asi: !isPropertyAccess && ASI_KEYWORDS.has(ident),
         nextBlock: !isPropertyAccess && BLOCK_KEYWORDS.has(ident),
         stmtIdent: wasAtStmtStart && !isPropertyAccess && !isKeyword,
         keepExport: isDefaultAfterExport,
         keepFn,
         keepClass,
       });
+      if (isCaseLabel) pendingCaseLabel = true;
       if (isAsyncDecl) pendingAsyncDecl = true;
       if (isFnDecl) pendingFnDecl = true;
       if (isClassDecl) pendingClassDecl = true;
@@ -1005,13 +1030,18 @@ function scanBundleImports(content: string): string[] {
       const isBlock =
         nextBraceIsBlock ||
         atStmtStart ||
-        (tokenHadNewline && !canStartRegex && inStatementContainer()) ||
+        (tokenHadNewline &&
+          (!canStartRegex || lastIdentWasAsiKeyword) &&
+          inStatementContainer()) ||
         (pendingClassDecl && parenStack.length === 0 && bracketDepth === 0);
+      if (isBlock) pendingCaseLabel = false;
       braceStack.push(isBlock ? "block" : "expr");
       resetFlags({
         regex: true,
         stmtStart: isBlock,
-        keepClass: pendingClassDecl && !isBlock,
+        keepClass:
+          pendingClassDecl &&
+          (!isBlock || parenStack.length > 0 || bracketDepth > 0),
       });
       i += 1;
       continue;
@@ -1023,6 +1053,7 @@ function scanBundleImports(content: string): string[] {
         continue;
       }
       const wasBlock = kind === "block";
+      if (wasBlock) pendingCaseLabel = false;
       resetFlags({
         regex: wasBlock,
         stmtStart: wasBlock && inStatementContainer(),
@@ -1044,12 +1075,42 @@ function scanBundleImports(content: string): string[] {
       continue;
     }
     if (ch === ";") {
+      pendingCaseLabel = false;
       resetFlags({ regex: true, stmtStart: inStatementContainer() });
       i += 1;
       continue;
     }
+    if (ch === "?") {
+      if (content[i + 1] === "?") {
+        resetFlags({ regex: true });
+        i += 2;
+        continue;
+      }
+      if (
+        content[i + 1] !== "." &&
+        braceStack[braceStack.length - 1] !== "expr"
+      ) {
+        ternaryDepth += 1;
+      }
+      resetFlags({ regex: true });
+      i += 1;
+      continue;
+    }
     if (ch === ":") {
-      resetFlags({ regex: true, stmtStart: prevWasStmtStartIdent });
+      const inNonExprBrace = braceStack[braceStack.length - 1] !== "expr";
+      let isCaseColon = false;
+      if (inNonExprBrace) {
+        if (ternaryDepth > 0) {
+          ternaryDepth -= 1;
+        } else if (pendingCaseLabel && inStatementContainer()) {
+          isCaseColon = true;
+          pendingCaseLabel = false;
+        }
+      }
+      resetFlags({
+        regex: true,
+        stmtStart: prevWasStmtStartIdent || isCaseColon,
+      });
       i += 1;
       continue;
     }
@@ -1059,7 +1120,7 @@ function scanBundleImports(content: string): string[] {
       continue;
     }
     if (ch === "=" && content[i + 1] === ">") {
-      resetFlags({ regex: true, nextBlock: true });
+      resetFlags({ regex: true, nextBlock: true, keepClass: pendingClassDecl });
       i += 2;
       continue;
     }
@@ -1076,6 +1137,8 @@ function scanBundleImports(content: string): string[] {
   return [...violations].sort();
 }
 
+// Linear O(n) static import hygiene / defense-in-depth check, not a JS execution sandbox.
+// Bundle authenticity comes from HTTPS/SSH upstream sources and human PR review.
 export function validateBundleText(content: string, byteLength: number): void {
   if (
     !Number.isFinite(byteLength) ||

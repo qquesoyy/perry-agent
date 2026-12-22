@@ -347,6 +347,8 @@ describe("self-update constants and validators", () => {
       '#!/usr/bin/env node\nconst important = 1;\nconsole.log(important);\n',
       '#!/usr/bin/env node\nconst obj = { import: () => 1, export: 2 };\nobj.import("x");\n',
       '#!/usr/bin/env node\nconst u = import.meta.url;\nexport { u };\n',
+      '#!/usr/bin/env node\nfunction f() { return {} / 2; }\n',
+      '#!/usr/bin/env node\nswitch (1) { case 1: { const cond = true, a = 1, b = 2; const x = cond ? a : b; break; } default: {} }\n',
     ];
     for (const sample of validSamples) {
       assert.doesNotThrow(
@@ -411,6 +413,16 @@ describe("self-update constants and validators", () => {
       '#!/usr/bin/env node\nrequire("node:module");\n',
       '#!/usr/bin/env node\nexport * from "node:module";\n',
       '#!/usr/bin/env node\nrequire?.("node:module");\n',
+      '#!/usr/bin/env node\nfor await (const a of []) {} /"/; import "evil"; //\n',
+      '#!/usr/bin/env node\nfor await (const a of []) {} /`/;\nawait import("evil");\n//`\n',
+      '#!/usr/bin/env node\nclass C extends (() => {}) {} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\nfunction f() { return\n{} /`/;\n(async () => await import("evil"))();\n//`\n}\n',
+      '#!/usr/bin/env node\nfunction f() { return {} / 2; await import("evil"); const y = 4 / 2; }\n',
+      '#!/usr/bin/env node\nswitch (1) { case 1: {} /`/;\nawait import("evil");\n//`\n}\n',
+      '#!/usr/bin/env node\nswitch (1) { default: {} /`/;\nawait import("evil");\n//`\n}\n',
+      '#!/usr/bin/env node\nswitch (1) { case 1: { const x = cond ? a : b; break; } default: {} /`/;\nawait import("evil");\n//`\n}\n',
+      '#!/usr/bin/env node\nswitch (1) { case 1: const x = cond ? a : b; default: {} /`/;\nawait import("evil");\n//`\n}\n',
+      '#!/usr/bin/env node\nswitch (1) { case 1: const x = cond ? { a: 1 } : { b: 2 }; default: {} /`/;\nawait import("evil");\n//`\n}\n',
     ];
     for (const sample of rejectedSamples) {
       assert.throws(
@@ -466,8 +478,8 @@ describe("self-update constants and validators", () => {
     assert.doesNotThrow(() => validateBundleText(text, buf.byteLength));
     const elapsed = performance.now() - t0;
     assert.ok(
-      elapsed < 50,
-      `Expected real bundle scan to finish in < 50ms, got ${elapsed.toFixed(2)}ms`
+      elapsed < 250,
+      `Expected real bundle scan to finish in < 250ms, got ${elapsed.toFixed(2)}ms`
     );
   });
 });

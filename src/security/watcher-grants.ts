@@ -11,6 +11,10 @@ import {
 } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import {
+  hasPaymentToolPattern,
+  isPerryToolName,
+} from "../proactive/allowlist.js";
 import { TRUST_CATEGORIES, type TrustCategory } from "../types.js";
 
 export const WATCHER_GRANT_TTL_MS = 120_000;
@@ -51,7 +55,9 @@ function isSafeExactToolName(value: unknown): value is string {
     trimmed === value &&
     !trimmed.includes("*") &&
     !trimmed.includes("?") &&
-    SAFE_TOOL_NAME_RE.test(trimmed)
+    SAFE_TOOL_NAME_RE.test(trimmed) &&
+    !isPerryToolName(trimmed) &&
+    !hasPaymentToolPattern(trimmed)
   );
 }
 
@@ -190,13 +196,13 @@ async function readGrantFile(filePath: string): Promise<WatcherGrantRecord | nul
   }
   let allowedTools: string[] | undefined;
   if (rec.allowed_tools !== undefined) {
-    if (!Array.isArray(rec.allowed_tools)) return null;
+    if (!Array.isArray(rec.allowed_tools) || rec.allowed_tools.length === 0) {
+      return null;
+    }
     for (const tool of rec.allowed_tools) {
       if (!isSafeExactToolName(tool)) return null;
     }
-    if (rec.allowed_tools.length > 0) {
-      allowedTools = [...rec.allowed_tools];
-    }
+    allowedTools = [...rec.allowed_tools];
   }
   return {
     grant_id: rec.grant_id,
@@ -244,9 +250,29 @@ export async function issueWatcherGrant(input: {
     if (!Array.isArray(input.allowedTools)) {
       throw new Error("Invalid allowedTools: expected array");
     }
+    if (input.allowedTools.length === 0) {
+      throw new Error(
+        "allowed_tools cannot be empty; provide a narrow non-empty list of exact tool names or omit allowed_tools"
+      );
+    }
     const seen = new Set<string>();
     const list: string[] = [];
     for (const rawTool of input.allowedTools) {
+      if (typeof rawTool !== "string") {
+        throw new Error(
+          `Invalid or wildcard tool name in allowedTools: "${String(rawTool)}"`
+        );
+      }
+      if (isPerryToolName(rawTool)) {
+        throw new Error(
+          `Perry control tool is forbidden in allowedTools: "${rawTool}"`
+        );
+      }
+      if (hasPaymentToolPattern(rawTool)) {
+        throw new Error(
+          `Payment tool is forbidden in allowedTools: "${rawTool}"`
+        );
+      }
       if (!isSafeExactToolName(rawTool)) {
         throw new Error(
           `Invalid or wildcard tool name in allowedTools: "${String(rawTool)}"`
@@ -257,9 +283,7 @@ export async function issueWatcherGrant(input: {
         list.push(rawTool);
       }
     }
-    if (list.length > 0) {
-      normalizedTools = list;
-    }
+    normalizedTools = list;
   }
 
   const dir = await ensureSafeGrantsDir(input.grantsDir);
@@ -300,6 +324,56 @@ function isGrantActiveAt(record: WatcherGrantRecord, nowMs: number): boolean {
   );
 }
 
+export async function countActiveWatcherGrants(
+  watcherId: string,
+  nowMs?: number,
+  grantsDir?: string
+): Promise<number> {
+  if (!isSafeSegment(watcherId)) {
+    return 0;
+  }
+  const ts = nowMs ?? Date.now();
+  if (!Number.isFinite(ts)) {
+    return 0;
+  }
+
+  const dir = grantsDir ?? resolveWatcherGrantsDir();
+  try {
+    if (!grantsDir) {
+      await assertSafeOwnedDir(path.dirname(dir));
+    }
+    await assertSafeOwnedDir(dir);
+  } catch {
+    return 0;
+  }
+
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return 0;
+  }
+
+  let count = 0;
+  for (const name of names) {
+    if (!GRANT_FILE_RE.test(name)) continue;
+    const filePath = path.join(dir, name);
+    const record = await readGrantFile(filePath);
+    if (!record) continue;
+    if (record.expires_at_ms <= ts) {
+      await unlink(filePath).catch(() => {});
+      continue;
+    }
+    if (!isGrantActiveAt(record, ts)) {
+      continue;
+    }
+    if (record.watcher_id === watcherId) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export async function consumeMatchingWatcherGrant(
   category: TrustCategory,
   toolName: string,
@@ -319,7 +393,9 @@ export async function consumeMatchingWatcherGrant(
   if (
     normalizedTool.length === 0 ||
     normalizedTool.includes("*") ||
-    normalizedTool.includes("?")
+    normalizedTool.includes("?") ||
+    isPerryToolName(normalizedTool) ||
+    hasPaymentToolPattern(normalizedTool)
   ) {
     return null;
   }

@@ -293,6 +293,276 @@ function formatPerryHookCommand(event, platform, perryBin, workspaceDir) {
   return `${prefix} hook ${event} --platform ${platform}${wsPart} --source perry-agent`;
 }
 
+// src/proactive/allowlist.ts
+var SAFE_READ_ONLY_PERRY_TOOLS = Object.freeze([
+  "perry_session_briefing",
+  "perry_tasks",
+  "perry_life_tracker",
+  "perry_research",
+  "perry_memory",
+  "perry_comms_snapshot",
+  "perry_approvals",
+  "perry_handoff",
+  "perry_schedule"
+]);
+var SAFE_READ_ONLY_PERRY_SET = new Set(SAFE_READ_ONLY_PERRY_TOOLS);
+var SAFE_TOOL_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+var ALLOWED_READ_ONLY_VERBS = /* @__PURE__ */ new Set([
+  "list",
+  "get",
+  "read",
+  "search",
+  "find",
+  "lookup",
+  "view",
+  "show",
+  "count",
+  "summarize",
+  "digest",
+  "check",
+  "status"
+]);
+var FORBIDDEN_TOOL_TOKENS = /* @__PURE__ */ new Set([
+  "write",
+  "send",
+  "sendmail",
+  "deliver",
+  "dm",
+  "mail",
+  "email",
+  "message",
+  "comment",
+  "delete",
+  "del",
+  "remove",
+  "rm",
+  "unlink",
+  "purge",
+  "erase",
+  "trash",
+  "destroy",
+  "drop",
+  "dropdb",
+  "truncate",
+  "alter",
+  "replace",
+  "cancel",
+  "reschedule",
+  "close",
+  "reopen",
+  "complete",
+  "resolve",
+  "assign",
+  "mark",
+  "flag",
+  "pay",
+  "payment",
+  "payments",
+  "invoice",
+  "checkout",
+  "wire",
+  "charge",
+  "purchase",
+  "buy",
+  "sell",
+  "order",
+  "withdraw",
+  "transfer",
+  "refund",
+  "exec",
+  "execute",
+  "eval",
+  "spawn",
+  "curl",
+  "wget",
+  "shell",
+  "bash",
+  "cmd",
+  "powershell",
+  "terminal",
+  "click",
+  "submit",
+  "post",
+  "push",
+  "put",
+  "patch",
+  "update",
+  "upsert",
+  "create",
+  "insert",
+  "add",
+  "append",
+  "modify",
+  "edit",
+  "set",
+  "reply",
+  "forward",
+  "compose",
+  "book",
+  "invite",
+  "publish",
+  "merge",
+  "commit",
+  "apply",
+  "deploy",
+  "sign",
+  "import",
+  "export",
+  "subscribe",
+  "unsubscribe",
+  "trigger",
+  "dispatch",
+  "invoke",
+  "decline",
+  "share",
+  "enable",
+  "disable",
+  "and",
+  "or",
+  "then",
+  "loosen",
+  "escalate",
+  "approve",
+  "grant",
+  "revoke",
+  "archive",
+  "forget",
+  "clear",
+  "reset",
+  "sync",
+  "notify",
+  "call",
+  "run",
+  "install",
+  "uninstall",
+  "upload",
+  "move",
+  "rename",
+  "copy",
+  "chmod",
+  "chown"
+]);
+var FORBIDDEN_TOOL_SUBSTRINGS = [
+  "sendmail",
+  "dropdb",
+  "checkout",
+  "removetask",
+  "deletetask",
+  "deletemail",
+  "deletefile",
+  "removefile",
+  "removeitem",
+  "deleteitem",
+  "sendemail",
+  "sendmessage",
+  "writefile",
+  "unsubscribe",
+  "withdraw",
+  "truncate",
+  "uninstall",
+  "reschedule",
+  "overwrite",
+  "dispatch",
+  "broadcast",
+  "remove",
+  "delete",
+  "destroy",
+  "unlink"
+];
+var PAYMENT_TOOL_TOKENS = /* @__PURE__ */ new Set([
+  "pay",
+  "payment",
+  "payments",
+  "payout",
+  "debit",
+  "invoice",
+  "billing",
+  "checkout",
+  "wire",
+  "charge",
+  "purchase",
+  "buy",
+  "order",
+  "subscribe",
+  "withdraw",
+  "transfer",
+  "refund",
+  "stripe",
+  "paypal"
+]);
+var PAYMENT_TOOL_SUBSTRINGS = [
+  "payment",
+  "checkout",
+  "withdraw",
+  "payout",
+  "stripe",
+  "paypal",
+  "wiretransfer",
+  "banktransfer",
+  "refund",
+  "billing",
+  "invoice",
+  "purchase",
+  "charge",
+  "debit",
+  "wallet",
+  "money",
+  "crypto"
+];
+function splitIdentifierTokens(name) {
+  return name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+}
+function isPerryToolName(name) {
+  return name.toLowerCase().includes("perry");
+}
+function hasPaymentToolPattern(name) {
+  const tokens = splitIdentifierTokens(name);
+  if (tokens.some((tok) => PAYMENT_TOOL_TOKENS.has(tok))) {
+    return true;
+  }
+  const compact = name.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return PAYMENT_TOOL_SUBSTRINGS.some((sub) => compact.includes(sub));
+}
+function isSafeApprovedTool(rawName) {
+  if (typeof rawName !== "string") return false;
+  const name = rawName.trim();
+  if (name.length === 0 || name.includes("*") || name.includes("?")) {
+    return false;
+  }
+  if (!SAFE_TOOL_NAME_REGEX.test(name)) {
+    return false;
+  }
+  if (isPerryToolName(name)) {
+    return SAFE_READ_ONLY_PERRY_SET.has(name);
+  }
+  const allTokens = splitIdentifierTokens(name);
+  if (allTokens.length === 0) return false;
+  if (allTokens.some((tok) => FORBIDDEN_TOOL_TOKENS.has(tok))) {
+    return false;
+  }
+  const compact = name.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (FORBIDDEN_TOOL_SUBSTRINGS.some((sub) => compact.includes(sub))) {
+    return false;
+  }
+  const segments = name.split(/[:/.]|__/).filter(Boolean);
+  const lastSegment = segments[segments.length - 1] ?? name;
+  const actionTokens = splitIdentifierTokens(lastSegment);
+  if (actionTokens.length === 0) return false;
+  return ALLOWED_READ_ONLY_VERBS.has(actionTokens[0]) || segments.length === 1 && actionTokens.length >= 3 && ALLOWED_READ_ONLY_VERBS.has(actionTokens[1]);
+}
+function buildHeadlessAllowlist(approvedReadOnlyTools) {
+  const result = new Set(SAFE_READ_ONLY_PERRY_TOOLS);
+  if (!approvedReadOnlyTools) {
+    return [...result];
+  }
+  for (const raw of approvedReadOnlyTools) {
+    if (isSafeApprovedTool(raw)) {
+      result.add(raw.trim());
+    }
+  }
+  return [...result];
+}
+
 // src/security/watcher-grants.ts
 import { randomBytes as randomBytes2, randomUUID } from "node:crypto";
 import { constants as fsConstants2 } from "node:fs";
@@ -350,7 +620,7 @@ function isSafeSegment(value) {
 function isSafeExactToolName(value) {
   if (typeof value !== "string") return false;
   const trimmed = value.trim();
-  return trimmed.length > 0 && trimmed === value && !trimmed.includes("*") && !trimmed.includes("?") && SAFE_TOOL_NAME_RE.test(trimmed);
+  return trimmed.length > 0 && trimmed === value && !trimmed.includes("*") && !trimmed.includes("?") && SAFE_TOOL_NAME_RE.test(trimmed) && !isPerryToolName(trimmed) && !hasPaymentToolPattern(trimmed);
 }
 function isEnoent2(err) {
   return typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT";
@@ -453,13 +723,13 @@ async function readGrantFile(filePath) {
   }
   let allowedTools;
   if (rec.allowed_tools !== void 0) {
-    if (!Array.isArray(rec.allowed_tools)) return null;
+    if (!Array.isArray(rec.allowed_tools) || rec.allowed_tools.length === 0) {
+      return null;
+    }
     for (const tool of rec.allowed_tools) {
       if (!isSafeExactToolName(tool)) return null;
     }
-    if (rec.allowed_tools.length > 0) {
-      allowedTools = [...rec.allowed_tools];
-    }
+    allowedTools = [...rec.allowed_tools];
   }
   return {
     grant_id: rec.grant_id,
@@ -495,9 +765,29 @@ async function issueWatcherGrant(input) {
     if (!Array.isArray(input.allowedTools)) {
       throw new Error("Invalid allowedTools: expected array");
     }
+    if (input.allowedTools.length === 0) {
+      throw new Error(
+        "allowed_tools cannot be empty; provide a narrow non-empty list of exact tool names or omit allowed_tools"
+      );
+    }
     const seen = /* @__PURE__ */ new Set();
     const list = [];
     for (const rawTool of input.allowedTools) {
+      if (typeof rawTool !== "string") {
+        throw new Error(
+          `Invalid or wildcard tool name in allowedTools: "${String(rawTool)}"`
+        );
+      }
+      if (isPerryToolName(rawTool)) {
+        throw new Error(
+          `Perry control tool is forbidden in allowedTools: "${rawTool}"`
+        );
+      }
+      if (hasPaymentToolPattern(rawTool)) {
+        throw new Error(
+          `Payment tool is forbidden in allowedTools: "${rawTool}"`
+        );
+      }
       if (!isSafeExactToolName(rawTool)) {
         throw new Error(
           `Invalid or wildcard tool name in allowedTools: "${String(rawTool)}"`
@@ -508,9 +798,7 @@ async function issueWatcherGrant(input) {
         list.push(rawTool);
       }
     }
-    if (list.length > 0) {
-      normalizedTools = list;
-    }
+    normalizedTools = list;
   }
   const dir = await ensureSafeGrantsDir(input.grantsDir);
   const grantId = randomUUID();
@@ -544,6 +832,49 @@ async function issueWatcherGrant(input) {
 function isGrantActiveAt(record, nowMs) {
   return record.issued_at_ms <= nowMs && record.expires_at_ms > nowMs && record.expires_at_ms - nowMs <= WATCHER_GRANT_TTL_MS;
 }
+async function countActiveWatcherGrants(watcherId, nowMs, grantsDir) {
+  if (!isSafeSegment(watcherId)) {
+    return 0;
+  }
+  const ts = nowMs ?? Date.now();
+  if (!Number.isFinite(ts)) {
+    return 0;
+  }
+  const dir = grantsDir ?? resolveWatcherGrantsDir();
+  try {
+    if (!grantsDir) {
+      await assertSafeOwnedDir(path2.dirname(dir));
+    }
+    await assertSafeOwnedDir(dir);
+  } catch {
+    return 0;
+  }
+  let names;
+  try {
+    names = await readdir2(dir);
+  } catch {
+    return 0;
+  }
+  let count = 0;
+  for (const name of names) {
+    if (!GRANT_FILE_RE.test(name)) continue;
+    const filePath = path2.join(dir, name);
+    const record = await readGrantFile(filePath);
+    if (!record) continue;
+    if (record.expires_at_ms <= ts) {
+      await unlink2(filePath).catch(() => {
+      });
+      continue;
+    }
+    if (!isGrantActiveAt(record, ts)) {
+      continue;
+    }
+    if (record.watcher_id === watcherId) {
+      count += 1;
+    }
+  }
+  return count;
+}
 async function consumeMatchingWatcherGrant(category, toolName, opts) {
   if (typeof category !== "string" || !VALID_CATEGORIES.has(category) || category === "payments") {
     return null;
@@ -552,7 +883,7 @@ async function consumeMatchingWatcherGrant(category, toolName, opts) {
     return null;
   }
   const normalizedTool = toolName.trim();
-  if (normalizedTool.length === 0 || normalizedTool.includes("*") || normalizedTool.includes("?")) {
+  if (normalizedTool.length === 0 || normalizedTool.includes("*") || normalizedTool.includes("?") || isPerryToolName(normalizedTool) || hasPaymentToolPattern(normalizedTool)) {
     return null;
   }
   const nowMs = opts?.nowMs ?? Date.now();
@@ -630,20 +961,6 @@ async function consumeMatchingWatcherGrant(category, toolName, opts) {
 }
 
 // src/adapters/hooks-runner.ts
-var PAYMENT_TOKENS = /* @__PURE__ */ new Set([
-  "pay",
-  "payment",
-  "payments",
-  "purchase",
-  "charge",
-  "checkout",
-  "wire",
-  "invoice",
-  "stripe",
-  "paypal",
-  "transfer",
-  "refund"
-]);
 var BUILTIN_READ_ONLY_TOOLS = /* @__PURE__ */ new Set([
   "Read",
   "Glob",
@@ -750,7 +1067,7 @@ var CALENDAR_PHRASES = [
 var FILE_DELETE_PHRASES = ["delete_file", "remove_file", "trash_file"];
 var FILE_ORGANIZE_PHRASES = ["move_file", "rename_file"];
 var WEB_SUBMIT_PHRASES = ["submit_form", "browser_submit", "post_form"];
-function splitIdentifierTokens(name) {
+function splitIdentifierTokens2(name) {
   return name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 }
 function getToolName(payload) {
@@ -808,11 +1125,11 @@ function classifyToolCategory(toolName, toolInput) {
   if (perryResult.matched) {
     return perryResult.category;
   }
-  const allTokensList = splitIdentifierTokens(normalized);
+  const allTokensList = splitIdentifierTokens2(normalized);
   if (allTokensList.length === 0) return null;
   const allTokens = new Set(allTokensList);
   const snake = allTokensList.join("_");
-  if (allTokensList.some((tok) => PAYMENT_TOKENS.has(tok))) {
+  if (hasPaymentToolPattern(normalized)) {
     return "payments";
   }
   if (hasAnyPhrase(snake, COMMS_PHRASES) || allTokens.has("deliver") || allTokens.has("dm") || hasAllTokens(
@@ -867,7 +1184,7 @@ async function evaluateGuardHook(payload, trust, opts) {
   }
   const policy = await trust.check(category);
   const decision = modeToDecision(policy.mode);
-  const isPerryTool = /^(?:mcp__perry[-_]agent__)?perry_/i.test(toolName);
+  const isPerryTool = isPerryToolName(toolName);
   if (decision === "ask" && category !== "payments" && !isPerryTool && opts?.allowWatcherGrants !== false) {
     let grant = null;
     try {
@@ -1362,225 +1679,6 @@ async function sendOsNotification(title, body, opts) {
   return { sent: true };
 }
 
-// src/proactive/allowlist.ts
-var SAFE_READ_ONLY_PERRY_TOOLS = Object.freeze([
-  "perry_session_briefing",
-  "perry_tasks",
-  "perry_life_tracker",
-  "perry_research",
-  "perry_memory",
-  "perry_comms_snapshot",
-  "perry_approvals",
-  "perry_handoff",
-  "perry_schedule"
-]);
-var SAFE_READ_ONLY_PERRY_SET = new Set(SAFE_READ_ONLY_PERRY_TOOLS);
-var SAFE_TOOL_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
-var ALLOWED_READ_ONLY_VERBS = /* @__PURE__ */ new Set([
-  "list",
-  "get",
-  "read",
-  "search",
-  "find",
-  "lookup",
-  "view",
-  "show",
-  "count",
-  "summarize",
-  "digest",
-  "check",
-  "status"
-]);
-var FORBIDDEN_TOOL_TOKENS = /* @__PURE__ */ new Set([
-  "write",
-  "send",
-  "sendmail",
-  "deliver",
-  "dm",
-  "mail",
-  "email",
-  "message",
-  "comment",
-  "delete",
-  "del",
-  "remove",
-  "rm",
-  "unlink",
-  "purge",
-  "erase",
-  "trash",
-  "destroy",
-  "drop",
-  "dropdb",
-  "truncate",
-  "alter",
-  "replace",
-  "cancel",
-  "reschedule",
-  "close",
-  "reopen",
-  "complete",
-  "resolve",
-  "assign",
-  "mark",
-  "flag",
-  "pay",
-  "payment",
-  "payments",
-  "invoice",
-  "checkout",
-  "wire",
-  "charge",
-  "purchase",
-  "buy",
-  "sell",
-  "order",
-  "withdraw",
-  "transfer",
-  "refund",
-  "exec",
-  "execute",
-  "eval",
-  "spawn",
-  "curl",
-  "wget",
-  "shell",
-  "bash",
-  "cmd",
-  "powershell",
-  "terminal",
-  "click",
-  "submit",
-  "post",
-  "push",
-  "put",
-  "patch",
-  "update",
-  "upsert",
-  "create",
-  "insert",
-  "add",
-  "append",
-  "modify",
-  "edit",
-  "set",
-  "reply",
-  "forward",
-  "compose",
-  "book",
-  "invite",
-  "publish",
-  "merge",
-  "commit",
-  "apply",
-  "deploy",
-  "sign",
-  "import",
-  "export",
-  "subscribe",
-  "unsubscribe",
-  "trigger",
-  "dispatch",
-  "invoke",
-  "decline",
-  "share",
-  "enable",
-  "disable",
-  "and",
-  "or",
-  "then",
-  "loosen",
-  "escalate",
-  "approve",
-  "grant",
-  "revoke",
-  "archive",
-  "forget",
-  "clear",
-  "reset",
-  "sync",
-  "notify",
-  "call",
-  "run",
-  "install",
-  "uninstall",
-  "upload",
-  "move",
-  "rename",
-  "copy",
-  "chmod",
-  "chown"
-]);
-var FORBIDDEN_TOOL_SUBSTRINGS = [
-  "sendmail",
-  "dropdb",
-  "checkout",
-  "removetask",
-  "deletetask",
-  "deletemail",
-  "deletefile",
-  "removefile",
-  "removeitem",
-  "deleteitem",
-  "sendemail",
-  "sendmessage",
-  "writefile",
-  "unsubscribe",
-  "withdraw",
-  "truncate",
-  "uninstall",
-  "reschedule",
-  "overwrite",
-  "dispatch",
-  "broadcast",
-  "remove",
-  "delete",
-  "destroy",
-  "unlink"
-];
-function splitIdentifierTokens2(name) {
-  return name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-}
-function isSafeApprovedTool(rawName) {
-  if (typeof rawName !== "string") return false;
-  const name = rawName.trim();
-  if (name.length === 0 || name.includes("*") || name.includes("?")) {
-    return false;
-  }
-  if (!SAFE_TOOL_NAME_REGEX.test(name)) {
-    return false;
-  }
-  if (name.toLowerCase().includes("perry")) {
-    return SAFE_READ_ONLY_PERRY_SET.has(name);
-  }
-  const allTokens = splitIdentifierTokens2(name);
-  if (allTokens.length === 0) return false;
-  if (allTokens.some((tok) => FORBIDDEN_TOOL_TOKENS.has(tok))) {
-    return false;
-  }
-  const compact = name.toLowerCase().replace(/[^a-z0-9]/g, "");
-  if (FORBIDDEN_TOOL_SUBSTRINGS.some((sub) => compact.includes(sub))) {
-    return false;
-  }
-  const segments = name.split(/[:/.]|__/).filter(Boolean);
-  const lastSegment = segments[segments.length - 1] ?? name;
-  const actionTokens = splitIdentifierTokens2(lastSegment);
-  if (actionTokens.length === 0) return false;
-  return ALLOWED_READ_ONLY_VERBS.has(actionTokens[0]) || segments.length === 1 && actionTokens.length >= 3 && ALLOWED_READ_ONLY_VERBS.has(actionTokens[1]);
-}
-function buildHeadlessAllowlist(approvedReadOnlyTools) {
-  const result = new Set(SAFE_READ_ONLY_PERRY_TOOLS);
-  if (!approvedReadOnlyTools) {
-    return [...result];
-  }
-  for (const raw of approvedReadOnlyTools) {
-    if (isSafeApprovedTool(raw)) {
-      result.add(raw.trim());
-    }
-  }
-  return [...result];
-}
-
 // src/core/watchers.ts
 var WATCHER_DEFAULT_INTERVAL_MINUTES = 15;
 var WATCHER_MIN_INTERVAL_MINUTES = 5;
@@ -1691,27 +1789,15 @@ function isWithinActiveHours(now, activeHours, timezone) {
   }
   return currentMin >= startMin || currentMin < endMin;
 }
-var PAYMENT_TOOL_TOKENS = /* @__PURE__ */ new Set([
-  "pay",
-  "payment",
-  "payments",
-  "invoice",
-  "checkout",
-  "wire",
-  "charge",
-  "purchase",
-  "refund",
-  "transfer",
-  "withdraw"
-]);
-function hasPaymentToken(name) {
-  const tokens = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-  return tokens.some((tok) => PAYMENT_TOOL_TOKENS.has(tok));
-}
 function parseExactToolList(raw) {
   if (raw === void 0) return void 0;
   if (!Array.isArray(raw)) {
     throw new Error("Invalid allowed_tools: expected array of exact tool names");
+  }
+  if (raw.length === 0) {
+    throw new Error(
+      "allowed_tools cannot be empty; provide a narrow non-empty list of exact tool names or omit allowed_tools"
+    );
   }
   const seen = /* @__PURE__ */ new Set();
   const out = [];
@@ -1725,12 +1811,12 @@ function parseExactToolList(raw) {
         `Invalid or wildcard tool name in allowed_tools: "${item}"`
       );
     }
-    if (trimmed.toLowerCase().startsWith("perry_")) {
+    if (isPerryToolName(trimmed)) {
       throw new Error(
         `Perry control tool is forbidden in auto_action.allowed_tools: "${trimmed}"`
       );
     }
-    if (hasPaymentToken(trimmed)) {
+    if (hasPaymentToolPattern(trimmed)) {
       throw new Error(
         `Payment tool is forbidden in auto_action.allowed_tools: "${trimmed}"`
       );
@@ -1908,14 +1994,14 @@ function generateAntigravityWatchersSidecar(watchers, schedule, timezone, worksp
   const prompt = buildWatchersPrompt("antigravity", tz, schedule, opts?.watcherId);
   const grantSet = new Set(
     buildHeadlessAllowlist(schedule.approved_background_connectors).filter(
-      (tool) => !tool.toLowerCase().startsWith("perry_")
+      (tool) => !isPerryToolName(tool)
     )
   );
   grantSet.add("perry_watchers");
   for (const item of activeWatchers) {
     if (item.watcher.action_mode === "auto_act" && item.watcher.auto_action && item.watcher.auto_action.category !== "payments") {
       for (const tool of item.watcher.auto_action.allowed_tools ?? []) {
-        if (tool.length > 0 && !tool.includes("*") && !tool.includes("?") && !tool.toLowerCase().startsWith("perry_") && !hasPaymentToken(tool) && SAFE_TOOL_NAME_RE2.test(tool)) {
+        if (tool.length > 0 && !tool.includes("*") && !tool.includes("?") && !isPerryToolName(tool) && !hasPaymentToolPattern(tool) && SAFE_TOOL_NAME_RE2.test(tool)) {
           grantSet.add(tool);
         }
       }
@@ -2401,8 +2487,9 @@ var WatcherManager = class {
     }
     const nowMs = now.getTime();
     const usedThisHour = countInLastHour(state.recent_action_timestamps_ms, nowMs);
-    const remaining = Math.max(0, max_actions_per_hour - usedThisHour);
-    if (remaining <= 0) {
+    const activeGrants = await countActiveWatcherGrants(id, nowMs, this.grantsDir);
+    const remaining = Math.max(0, max_actions_per_hour - usedThisHour - activeGrants);
+    if (usedThisHour + activeGrants >= max_actions_per_hour) {
       return {
         allowed: false,
         reason: "rate_limited",
@@ -3290,7 +3377,7 @@ async function runRitual(store, trust, ritual, opts) {
 import { execFile as execFile2 } from "node:child_process";
 import { randomBytes as randomBytes3 } from "node:crypto";
 import { constants } from "node:fs";
-import { access as access2, lstat as lstat4, mkdir as mkdir4, open as open4, readdir as readdir3, rename as rename3, unlink as unlink4 } from "node:fs/promises";
+import { access as access2, lstat as lstat4, mkdir as mkdir4, open as open4, readdir as readdir3, rename as rename3, rmdir, unlink as unlink4 } from "node:fs/promises";
 import os4 from "node:os";
 import path5 from "node:path";
 import { promisify as promisify2 } from "node:util";
@@ -3885,6 +3972,15 @@ async function applyLocalSchedules(store, opts) {
 `
     });
   }
+  const watchersSidecarPath = path5.join(
+    root,
+    ".gemini",
+    "config",
+    "sidecars",
+    "perry-agent-watchers",
+    "sidecar.json"
+  );
+  assertInsideDir2(root, watchersSidecarPath);
   const enabledWatchers = await new WatcherManager(
     store,
     new TrustManager(store)
@@ -3897,14 +3993,7 @@ async function applyLocalSchedules(store, opts) {
       opts.workspaceDir
     );
     artifacts.push({
-      targetPath: path5.join(
-        root,
-        ".gemini",
-        "config",
-        "sidecars",
-        "perry-agent-watchers",
-        "sidecar.json"
-      ),
+      targetPath: watchersSidecarPath,
       content: `${JSON.stringify(watchersSidecar, null, 2)}
 `
     });
@@ -3918,6 +4007,15 @@ async function applyLocalSchedules(store, opts) {
   }
   for (const artifact of artifacts) {
     await writeFileAtomic2(artifact.targetPath, artifact.content);
+  }
+  if (enabledWatchers.length === 0) {
+    await unlink4(watchersSidecarPath).catch((err) => {
+      if (!isEnoentErr(err)) throw err;
+    });
+    await rmdir(path5.dirname(watchersSidecarPath)).catch((err) => {
+      const code = err.code;
+      if (code !== "ENOENT" && code !== "ENOTEMPTY") throw err;
+    });
   }
   if (!opts.configRoot && platform === process.platform) {
     if (platform === "darwin") {
@@ -13018,7 +13116,7 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
           );
           if (!runtime?.outOfBandConfirmed) {
             const promptSecret = runtime?.promptSecret ?? promptSecretOutOfBand;
-            const toolsSummary = validatedAutoAction.allowed_tools && validatedAutoAction.allowed_tools.length > 0 ? validatedAutoAction.allowed_tools.join(", ") : "(none)";
+            const toolsSummary = validatedAutoAction.allowed_tools && validatedAutoAction.allowed_tools.length > 0 ? validatedAutoAction.allowed_tools.join(", ") : `(ALL tools in category ${JSON.stringify(validatedAutoAction.category)})`;
             const scopeLabel = [
               `Type YES to enable auto_act for watcher "${existing.watcher.title}" (${id})`,
               `category=${validatedAutoAction.category}`,

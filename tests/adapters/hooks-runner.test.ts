@@ -669,3 +669,56 @@ test("evaluateGuardHook never uses grants for perry_* tools, respects allowWatch
     await cleanup();
   }
 });
+
+test("security fix wave: compact payment tokens classify as payments and perry-prefixed variants never consume grants", async () => {
+  const { dir, trust, cleanup } = await setupTrust();
+  const grantsDir = path.join(dir, "grants");
+  const watcherId = randomUUID();
+  try {
+    await trust.setPolicyOutOfBand("comms_send", "ask");
+    const commsGrant = await issueWatcherGrant({
+      watcherId,
+      category: "comms_send",
+      grantsDir,
+    });
+    if (process.platform !== "win32") {
+      await chmod(grantsDir, 0o700);
+    }
+
+    for (const paymentTool of [
+      "send_email_and_withdraw",
+      "gmail_send_createpayment",
+      "slack_post_wiretransfer",
+    ]) {
+      assert.equal(classifyToolCategory(paymentTool), "payments", paymentTool);
+      const res = await evaluateGuardHook(
+        { tool_name: paymentTool },
+        trust,
+        { grantsDir }
+      );
+      assert.equal(res.decision, "deny", `expected deny for ${paymentTool}`);
+    }
+
+    for (const perryVariant of [
+      "mcp__perry__perry_trust",
+      "perry.approvals",
+      "mcp__my-perry__send_email",
+    ]) {
+      const res = await evaluateGuardHook(
+        { tool_name: perryVariant },
+        trust,
+        { grantsDir }
+      );
+      assert.equal(res.decision, "ask", `expected ask for ${perryVariant}`);
+      assert.doesNotMatch(res.reason ?? "", /^watcher_auto_act:/);
+    }
+
+    const remaining = await readdir(grantsDir);
+    assert.ok(
+      remaining.includes(`grant-${commsGrant.grant_id}.json`),
+      "comms_send grant must remain unconsumed"
+    );
+  } finally {
+    await cleanup();
+  }
+});

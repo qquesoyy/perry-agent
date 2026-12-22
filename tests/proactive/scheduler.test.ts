@@ -556,6 +556,56 @@ test("applyLocalSchedules emits perry-agent-watchers/sidecar.json only when enab
       await exists(path.join(configRoot, "active", ".gemini", "config", "user_config.json")),
       false
     );
+
+    // Re-running dryRun after pausing must NOT remove the existing sidecar
+    const allWatchers = await manager.list({ enabled_only: true });
+    for (const entry of allWatchers) {
+      await manager.pause(entry.id);
+    }
+    const dryRunAfterPause = await applyLocalSchedules(store, {
+      platform: "darwin",
+      dryRun: true,
+      configRoot: path.join(configRoot, "active"),
+      perryBin: "/usr/local/bin/perry",
+      workspaceDir,
+    });
+    assert.equal(dryRunAfterPause.applied.length, 8);
+    assert.equal(await exists(watchersPath), true);
+
+    // Re-running non-dry-run after pausing removes stale perry-agent-watchers/sidecar.json
+    const afterPause = await applyLocalSchedules(store, {
+      platform: "darwin",
+      dryRun: false,
+      configRoot: path.join(configRoot, "active"),
+      perryBin: "/usr/local/bin/perry",
+      workspaceDir,
+    });
+    assert.equal(afterPause.applied.length, 8);
+    assert.equal(await exists(watchersPath), false);
+    assert.equal(await exists(path.dirname(watchersPath)), false);
+
+    // Re-create via resuming, then delete and verify stale sidecar is removed
+    await manager.resume(allWatchers[0].id);
+    await applyLocalSchedules(store, {
+      platform: "darwin",
+      dryRun: false,
+      configRoot: path.join(configRoot, "active"),
+      perryBin: "/usr/local/bin/perry",
+      workspaceDir,
+    });
+    assert.equal(await exists(watchersPath), true);
+    for (const entry of allWatchers) {
+      await manager.delete(entry.id);
+    }
+    await applyLocalSchedules(store, {
+      platform: "darwin",
+      dryRun: false,
+      configRoot: path.join(configRoot, "active"),
+      perryBin: "/usr/local/bin/perry",
+      workspaceDir,
+    });
+    assert.equal(await exists(watchersPath), false);
+    assert.equal(await exists(path.dirname(watchersPath)), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

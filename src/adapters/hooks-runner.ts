@@ -1,4 +1,8 @@
 import type { TrustManager } from "../core/trust.js";
+import {
+  hasPaymentToolPattern,
+  isPerryToolName,
+} from "../proactive/allowlist.js";
 import { consumeMatchingWatcherGrant } from "../security/watcher-grants.js";
 import type { TrustCategory, TrustMode } from "../types.js";
 
@@ -30,21 +34,6 @@ export interface PostToolUseResult {
   approval_id?: string;
   status?: "executed" | "failed";
 }
-
-const PAYMENT_TOKENS = new Set([
-  "pay",
-  "payment",
-  "payments",
-  "purchase",
-  "charge",
-  "checkout",
-  "wire",
-  "invoice",
-  "stripe",
-  "paypal",
-  "transfer",
-  "refund",
-]);
 
 const BUILTIN_READ_ONLY_TOOLS = new Set([
   "Read",
@@ -262,7 +251,7 @@ export function classifyToolCategory(
   const snake = allTokensList.join("_");
 
   // Highest risk first so compound names fail closed.
-  if (allTokensList.some((tok) => PAYMENT_TOKENS.has(tok))) {
+  if (hasPaymentToolPattern(normalized)) {
     return "payments";
   }
 
@@ -350,7 +339,7 @@ export async function evaluateGuardHook(
 
   const policy = await trust.check(category);
   const decision = modeToDecision(policy.mode);
-  const isPerryTool = /^(?:mcp__perry[-_]agent__)?perry_/i.test(toolName);
+  const isPerryTool = isPerryToolName(toolName);
   if (
     decision === "ask" &&
     category !== "payments" &&

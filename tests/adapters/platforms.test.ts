@@ -2544,6 +2544,17 @@ test("CLI watchers rejects empty render-setup --id, checks payments before --int
             category: "calendar_write",
             instruction: "accept",
             target_scope: "primary",
+            allowed_tools: [],
+          },
+        },
+        /empty/i,
+      ],
+      [
+        {
+          auto_action: {
+            category: "calendar_write",
+            instruction: "accept",
+            target_scope: "primary",
             max_actions_per_hour: 99,
           },
         },
@@ -2635,6 +2646,32 @@ test("CLI watchers rejects empty render-setup --id, checks payments before --int
     assert.equal(setDowngrade.exitCode, 0, setDowngrade.stderr);
     assert.equal(promptCalls.length, 2);
     assert.equal(JSON.parse(setDowngrade.stdout).watcher.action_mode, "notify_only");
+
+    // 2f. Omitted allowed_tools shows ALL tools in category in confirmation prompt (not "(none)")
+    const setOmittedTools = await capture(
+      [
+        "watchers",
+        "set-mode",
+        watcherAId,
+        "auto_act",
+        "--data",
+        JSON.stringify({
+          auto_action: {
+            category: "calendar_write",
+            instruction: "accept all invites",
+            target_scope: "primary calendar",
+            max_actions_per_hour: 2,
+          },
+        }),
+        "--interactive",
+        "--json",
+      ],
+      { isTTY: true, promptSecret: spyPrompt }
+    );
+    assert.equal(setOmittedTools.exitCode, 0, setOmittedTools.stderr);
+    assert.equal(promptCalls.length, 3);
+    assert.match(promptCalls[2].label, /ALL tools in category "calendar_write"/);
+    assert.doesNotMatch(promptCalls[2].label, /\(none\)/);
 
     // 3. Invalid JSON payloads in upsert and record-check rejected cleanly (no raw TypeError)
     for (const payload of [

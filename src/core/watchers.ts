@@ -21,8 +21,15 @@ import {
 } from "../types.js";
 import type { VaultStore } from "../vault/store.js";
 import { isWithinQuietHours } from "../proactive/notifier.js";
-import { buildHeadlessAllowlist } from "../proactive/allowlist.js";
-import { issueWatcherGrant } from "../security/watcher-grants.js";
+import {
+  buildHeadlessAllowlist,
+  hasPaymentToolPattern,
+  isPerryToolName,
+} from "../proactive/allowlist.js";
+import {
+  countActiveWatcherGrants,
+  issueWatcherGrant,
+} from "../security/watcher-grants.js";
 import { DEFAULT_SCHEDULE_CONFIG, getLocalDateAndTime } from "./briefing.js";
 import type { TrustManager } from "./trust.js";
 
@@ -274,34 +281,15 @@ function isWithinActiveHours(
   return currentMin >= startMin || currentMin < endMin;
 }
 
-const PAYMENT_TOOL_TOKENS = new Set<string>([
-  "pay",
-  "payment",
-  "payments",
-  "invoice",
-  "checkout",
-  "wire",
-  "charge",
-  "purchase",
-  "refund",
-  "transfer",
-  "withdraw",
-]);
-
-function hasPaymentToken(name: string): boolean {
-  const tokens = name
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
-  return tokens.some((tok) => PAYMENT_TOOL_TOKENS.has(tok));
-}
-
 function parseExactToolList(raw: unknown): string[] | undefined {
   if (raw === undefined) return undefined;
   if (!Array.isArray(raw)) {
     throw new Error("Invalid allowed_tools: expected array of exact tool names");
+  }
+  if (raw.length === 0) {
+    throw new Error(
+      "allowed_tools cannot be empty; provide a narrow non-empty list of exact tool names or omit allowed_tools"
+    );
   }
   const seen = new Set<string>();
   const out: string[] = [];
@@ -321,12 +309,12 @@ function parseExactToolList(raw: unknown): string[] | undefined {
         `Invalid or wildcard tool name in allowed_tools: "${item}"`
       );
     }
-    if (trimmed.toLowerCase().startsWith("perry_")) {
+    if (isPerryToolName(trimmed)) {
       throw new Error(
         `Perry control tool is forbidden in auto_action.allowed_tools: "${trimmed}"`
       );
     }
-    if (hasPaymentToken(trimmed)) {
+    if (hasPaymentToolPattern(trimmed)) {
       throw new Error(
         `Payment tool is forbidden in auto_action.allowed_tools: "${trimmed}"`
       );
@@ -593,7 +581,7 @@ export function generateAntigravityWatchersSidecar(
 
   const grantSet = new Set<string>(
     buildHeadlessAllowlist(schedule.approved_background_connectors).filter(
-      (tool) => !tool.toLowerCase().startsWith("perry_")
+      (tool) => !isPerryToolName(tool)
     )
   );
   grantSet.add("perry_watchers");
@@ -608,8 +596,8 @@ export function generateAntigravityWatchersSidecar(
           tool.length > 0 &&
           !tool.includes("*") &&
           !tool.includes("?") &&
-          !tool.toLowerCase().startsWith("perry_") &&
-          !hasPaymentToken(tool) &&
+          !isPerryToolName(tool) &&
+          !hasPaymentToolPattern(tool) &&
           SAFE_TOOL_NAME_RE.test(tool)
         ) {
           grantSet.add(tool);
@@ -1258,8 +1246,9 @@ export class WatcherManager {
 
     const nowMs = now.getTime();
     const usedThisHour = countInLastHour(state.recent_action_timestamps_ms, nowMs);
-    const remaining = Math.max(0, max_actions_per_hour - usedThisHour);
-    if (remaining <= 0) {
+    const activeGrants = await countActiveWatcherGrants(id, nowMs, this.grantsDir);
+    const remaining = Math.max(0, max_actions_per_hour - usedThisHour - activeGrants);
+    if (usedThisHour + activeGrants >= max_actions_per_hour) {
       return {
         allowed: false,
         reason: "rate_limited",

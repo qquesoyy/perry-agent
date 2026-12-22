@@ -2149,7 +2149,7 @@ export async function runCli(
               validatedAutoAction.allowed_tools &&
               validatedAutoAction.allowed_tools.length > 0
                 ? validatedAutoAction.allowed_tools.join(", ")
-                : "(none)";
+                : `(ALL tools in category ${JSON.stringify(validatedAutoAction.category)})`;
             const scopeLabel = [
               `Type YES to enable auto_act for watcher "${existing.watcher.title}" (${id})`,
               `category=${validatedAutoAction.category}`,

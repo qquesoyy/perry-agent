@@ -178,6 +178,48 @@ const FORBIDDEN_TOOL_SUBSTRINGS: readonly string[] = [
   "unlink",
 ];
 
+const PAYMENT_TOOL_TOKENS = new Set<string>([
+  "pay",
+  "payment",
+  "payments",
+  "payout",
+  "debit",
+  "invoice",
+  "billing",
+  "checkout",
+  "wire",
+  "charge",
+  "purchase",
+  "buy",
+  "order",
+  "subscribe",
+  "withdraw",
+  "transfer",
+  "refund",
+  "stripe",
+  "paypal",
+]);
+
+const PAYMENT_TOOL_SUBSTRINGS: readonly string[] = [
+  "payment",
+  "checkout",
+  "withdraw",
+  "payout",
+  "stripe",
+  "paypal",
+  "wiretransfer",
+  "banktransfer",
+  "refund",
+  "billing",
+  "invoice",
+  "purchase",
+  "charge",
+  "debit",
+  "wallet",
+  "money",
+  "crypto",
+];
+
 function splitIdentifierTokens(name: string): string[] {
   return name
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
@@ -185,6 +227,19 @@ function splitIdentifierTokens(name: string): string[] {
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
+}
+
+export function isPerryToolName(name: string): boolean {
+  return name.toLowerCase().includes("perry");
+}
+
+export function hasPaymentToolPattern(name: string): boolean {
+  const tokens = splitIdentifierTokens(name);
+  if (tokens.some((tok) => PAYMENT_TOOL_TOKENS.has(tok))) {
+    return true;
+  }
+  const compact = name.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return PAYMENT_TOOL_SUBSTRINGS.some((sub) => compact.includes(sub));
 }
 
 export function isSafeApprovedTool(rawName: string): boolean {
@@ -198,7 +253,7 @@ export function isSafeApprovedTool(rawName: string): boolean {
   }
 
   // Any name mentioning "perry" must match SAFE_READ_ONLY_PERRY_TOOLS verbatim.
-  if (name.toLowerCase().includes("perry")) {
+  if (isPerryToolName(name)) {
     return SAFE_READ_ONLY_PERRY_SET.has(name);
   }
 

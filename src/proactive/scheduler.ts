@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { access, lstat, mkdir, open, readdir, rename, unlink, type FileHandle } from "node:fs/promises";
+import { access, lstat, mkdir, open, readdir, rename, rmdir, unlink, type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -477,6 +477,16 @@ export async function applyLocalSchedules(
     });
   }
 
+  const watchersSidecarPath = path.join(
+    root,
+    ".gemini",
+    "config",
+    "sidecars",
+    "perry-agent-watchers",
+    "sidecar.json"
+  );
+  assertInsideDir(root, watchersSidecarPath);
+
   const enabledWatchers = await new WatcherManager(
     store,
     new TrustManager(store)
@@ -489,14 +499,7 @@ export async function applyLocalSchedules(
       opts.workspaceDir
     );
     artifacts.push({
-      targetPath: path.join(
-        root,
-        ".gemini",
-        "config",
-        "sidecars",
-        "perry-agent-watchers",
-        "sidecar.json"
-      ),
+      targetPath: watchersSidecarPath,
       content: `${JSON.stringify(watchersSidecar, null, 2)}\n`,
     });
   }
@@ -512,6 +515,16 @@ export async function applyLocalSchedules(
 
   for (const artifact of artifacts) {
     await writeFileAtomic(artifact.targetPath, artifact.content);
+  }
+
+  if (enabledWatchers.length === 0) {
+    await unlink(watchersSidecarPath).catch((err) => {
+      if (!isEnoentErr(err)) throw err;
+    });
+    await rmdir(path.dirname(watchersSidecarPath)).catch((err) => {
+      const code = (err as { code?: unknown }).code;
+      if (code !== "ENOENT" && code !== "ENOTEMPTY") throw err;
+    });
   }
 
   // Only register with the live OS scheduler when writing to the real home dir.

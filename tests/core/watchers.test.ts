@@ -14,6 +14,7 @@ import {
 } from "../../src/security/watcher-grants.js";
 import {
   WatcherManager,
+  generateAntigravityWatchersSidecar,
   hashWatcherItemKey,
 } from "../../src/core/watchers.js";
 import type { WatcherStateData } from "../../src/types.js";
@@ -1387,5 +1388,276 @@ test("ackDeferred persists notificationTimestampsMs atomically in one write even
       refMs: nowMs + 1000,
     });
     assert.deepEqual(noop, { remaining: 0, written: false });
+  });
+});
+
+test("security fix wave: unified payment/perry guards, empty allowed_tools rejected, and active grants bound canAutoAct", async () => {
+  await withTempWatchers(async ({ trust, grantsDir, manager }) => {
+    const now = new Date("2026-12-22T15:00:00Z");
+    const forbiddenTools = [
+      "createpayment",
+      "checkoutcart",
+      "withdrawfunds",
+      "stripe_charge",
+      "paypal_send",
+      "mcp__perry__perry_trust",
+      "mcp__my-perry__perry_watchers",
+      "perry.vault_write",
+    ];
+
+    // 1. upsert rejects every forbidden payment/perry tool and explicit allowed_tools: []
+    for (const tool of forbiddenTools) {
+      await assert.rejects(
+        () =>
+          manager.upsert({
+            title: `Forbidden ${tool}`,
+            source_kind: "calendar",
+            condition: "x",
+            action_mode: "auto_act",
+            confirmed_auto_act: true,
+            auto_action: {
+              category: "calendar_write",
+              instruction: "Do x",
+              target_scope: "Scope",
+              allowed_tools: [tool],
+            },
+          }),
+        /forbidden/i,
+        `upsert should reject ${tool}`
+      );
+      await assert.rejects(
+        () =>
+          issueWatcherGrant({
+            watcherId: "11111111-1111-4111-8111-111111111111",
+            category: "calendar_write",
+            allowedTools: [tool],
+            nowMs: now.getTime(),
+            grantsDir,
+          }),
+        /forbidden/i,
+        `issueWatcherGrant should reject ${tool}`
+      );
+    }
+
+    await assert.rejects(
+      () =>
+        manager.upsert({
+          title: "Empty allowed_tools",
+          source_kind: "calendar",
+          condition: "x",
+          action_mode: "auto_act",
+          confirmed_auto_act: true,
+          auto_action: {
+            category: "calendar_write",
+            instruction: "Do x",
+            target_scope: "Scope",
+            allowed_tools: [],
+          },
+        }),
+      /empty/i
+    );
+    await assert.rejects(
+      () =>
+        issueWatcherGrant({
+          watcherId: "11111111-1111-4111-8111-111111111111",
+          category: "calendar_write",
+          allowedTools: [],
+          nowMs: now.getTime(),
+          grantsDir,
+        }),
+      /empty/i
+    );
+
+    // Harmless names remain allowed
+    for (const safeTool of [
+      "display_name",
+      "google_calendar_create_event",
+      "github_list_issues",
+      "gmail_send_message",
+      "slack_post_message",
+      "read_file",
+    ]) {
+      const ok = await manager.upsert({
+        title: `Safe ${safeTool}`,
+        source_kind: "calendar",
+        condition: "new event",
+        action_mode: "auto_act",
+        confirmed_auto_act: true,
+        auto_action: {
+          category: "calendar_write",
+          instruction: "Do x",
+          target_scope: "Scope",
+          allowed_tools: [safeTool],
+        },
+      });
+      assert.deepEqual(ok.watcher.auto_action?.allowed_tools, [safeTool]);
+    }
+
+    // 2. generateAntigravityWatchersSidecar strips all forbidden tools even if injected directly
+    const sidecar = generateAntigravityWatchersSidecar(
+      [
+        {
+          id: "22222222-2222-4222-8222-222222222222",
+          watcher: {
+            title: "Injected",
+            enabled: true,
+            source_kind: "calendar",
+            condition: "x",
+            trigger_mode: "auto",
+            interval_minutes: 15,
+            urgency: "normal",
+            action_mode: "auto_act",
+            auto_action: {
+              category: "calendar_write",
+              instruction: "Do x",
+              target_scope: "Scope",
+              allowed_tools: [...forbiddenTools, "google_calendar_create_event"],
+              max_actions_per_hour: 1,
+              notify_on_action: true,
+              approved_at: now.toISOString(),
+              approved_via: "interactive_chat",
+            },
+            created_at: now.toISOString(),
+            updated_at: now.toISOString(),
+          },
+          state: {
+            watcher_id: "22222222-2222-4222-8222-222222222222",
+            last_status: "ok_silent",
+            seen_hashes: [],
+            acked_deferred_hashes: [],
+            deferred_alerts: [],
+            recent_action_timestamps_ms: [],
+            recent_notification_timestamps_ms: [],
+          },
+        },
+      ],
+      {
+        timezone: "UTC",
+        morning_time: "08:30",
+        evening_time: "20:30",
+        weekly_day: 0,
+        weekly_time: "18:00",
+        quiet_hours_start: "22:00",
+        quiet_hours_end: "08:00",
+        max_notifications_per_hour: 3,
+        enabled_rituals: ["morning", "evening", "weekly", "reminders"],
+      },
+      "UTC"
+    );
+    const sidecarGrants =
+      (sidecar.agent_permissions as { access_grants?: string[] }).access_grants ?? [];
+    for (const tool of forbiddenTools) {
+      assert.equal(
+        sidecarGrants.includes(tool),
+        false,
+        `sidecar must exclude forbidden tool ${tool}`
+      );
+    }
+    assert.ok(sidecarGrants.includes("perry_watchers"));
+    assert.ok(sidecarGrants.includes("google_calendar_create_event"));
+
+    // 3. Defense-in-depth: forged category-wide grant and forged empty allowed_tools grant cannot match forbidden tools
+    const legit = await issueWatcherGrant({
+      watcherId: "11111111-1111-4111-8111-111111111111",
+      category: "calendar_write",
+      nowMs: now.getTime(),
+      grantsDir,
+    });
+    for (const tool of forbiddenTools) {
+      assert.equal(
+        await consumeMatchingWatcherGrant("calendar_write", tool, {
+          nowMs: now.getTime() + 1000,
+          grantsDir,
+        }),
+        null
+      );
+    }
+    const forgedEmptyId = "99999999-9999-4999-8999-999999999999";
+    await writeFile(
+      path.join(grantsDir, `grant-${forgedEmptyId}.json`),
+      JSON.stringify({
+        grant_id: forgedEmptyId,
+        watcher_id: "11111111-1111-4111-8111-111111111111",
+        category: "comms_send",
+        allowed_tools: [],
+        issued_at_ms: now.getTime(),
+        expires_at_ms: now.getTime() + 60_000,
+      }),
+      { mode: 0o600 }
+    );
+    assert.equal(
+      await consumeMatchingWatcherGrant("comms_send", "gmail_send_message", {
+        nowMs: now.getTime() + 1000,
+        grantsDir,
+      }),
+      null
+    );
+    // Clean up legit grant so later checks start clean
+    const consumedLegit = await consumeMatchingWatcherGrant(
+      "calendar_write",
+      "google_calendar_create_event",
+      { nowMs: now.getTime() + 1000, grantsDir }
+    );
+    assert.equal(consumedLegit?.grant_id, legit.grant_id);
+
+    // 4. canAutoAct bounds concurrent unrecorded grants against max_actions_per_hour
+    const single = await manager.upsert({
+      title: "Single per hour",
+      source_kind: "calendar",
+      condition: "booking",
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Copy",
+        target_scope: "Stability",
+        allowed_tools: ["google_calendar_create_event"],
+        max_actions_per_hour: 1,
+      },
+    });
+    const firstGrant = await manager.canAutoAct(single.id, now);
+    assert.equal(firstGrant.allowed, true);
+    assert.equal(firstGrant.remaining_this_hour, 1);
+
+    const secondUnrecorded = await manager.canAutoAct(single.id, new Date(now.getTime() + 1000));
+    assert.equal(secondUnrecorded.allowed, false);
+    assert.equal(secondUnrecorded.reason, "rate_limited");
+    assert.equal(secondUnrecorded.remaining_this_hour, 0);
+
+    // Once consumed, activeGrants drops to 0 and issuing works again until recorded
+    const used = await consumeMatchingWatcherGrant(
+      "calendar_write",
+      "google_calendar_create_event",
+      { nowMs: now.getTime() + 2000, grantsDir }
+    );
+    assert.equal(used?.watcher_id, single.id);
+    const afterConsume = await manager.canAutoAct(single.id, new Date(now.getTime() + 3000));
+    assert.equal(afterConsume.allowed, true);
+    assert.equal(afterConsume.remaining_this_hour, 1);
+
+    // Once expired, activeGrants drops to 0 as well
+    const afterExpiry = await manager.canAutoAct(
+      single.id,
+      new Date(now.getTime() + 3000 + WATCHER_GRANT_TTL_MS + 1000)
+    );
+    assert.equal(afterExpiry.allowed, true);
+    assert.equal(afterExpiry.remaining_this_hour, 1);
+
+    // After recording execution, usedThisHour hits max_actions_per_hour
+    await trust.setPolicyOutOfBand("calendar_write", "ask");
+    await manager.recordCheck({
+      id: single.id,
+      status: "auto_acted",
+      checked_at: new Date(now.getTime() + 3000 + WATCHER_GRANT_TTL_MS + 2000).toISOString(),
+      executed_actions: [
+        { status: "executed", target: "Stability", preview: "Mirror 1" },
+      ],
+    });
+    const afterRecord = await manager.canAutoAct(
+      single.id,
+      new Date(now.getTime() + 3000 + WATCHER_GRANT_TTL_MS + 3000)
+    );
+    assert.equal(afterRecord.allowed, false);
+    assert.equal(afterRecord.reason, "rate_limited");
   });
 });

@@ -533,7 +533,11 @@ export function isPerrySession(
 ): boolean {
   const workspace = asNonEmptyString(transcript.workspace);
   if (workspace) {
-    const segments = workspace.split(/[/\\]+/).filter((s) => s.length > 0);
+    const posixNormalized = path.posix.normalize(workspace.replaceAll("\\", "/"));
+    const resolvedNormalized = path.isAbsolute(workspace)
+      ? path.resolve(workspace).replaceAll("\\", "/")
+      : posixNormalized;
+    const segments = resolvedNormalized.split("/").filter((s) => s.length > 0);
     if (segments.includes("my-perry")) {
       return true;
     }

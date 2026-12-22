@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -217,6 +217,9 @@ test("isPerrySession enforces path boundaries and rejects unrelated work session
   assert.equal(isPerrySession({ ...base, workspace: "/Users/alice/my-perry" }, []), true);
   assert.equal(isPerrySession({ ...base, workspace: "/Users/alice/my-perry/notes" }, []), true);
   assert.equal(isPerrySession({ ...base, workspace: "/Users/alice/my-perry-fork" }, []), false);
+  assert.equal(isPerrySession({ ...base, workspace: "/tmp/my-perry/../work-client" }, []), false);
+  assert.equal(isPerrySession({ ...base, workspace: "my-perry/../work-client" }, []), false);
+  assert.equal(isPerrySession({ ...base, workspace: "C:\\tmp\\my-perry\\..\\work-client" }, []), false);
   assert.equal(isPerrySession({ ...base, workspace: "/tmp/my-dir" }, ["/tmp/my-dir"]), true);
   assert.equal(isPerrySession({ ...base, workspace: "/tmp/my-dir/sub" }, ["/tmp/my-dir"]), true);
   assert.equal(isPerrySession({ ...base, workspace: "/tmp/my-dir-other" }, ["/tmp/my-dir"]), false);
@@ -424,6 +427,59 @@ test("syncHostTranscripts supports scope: all and safe opaque session directory 
     const stored = await store.listTranscripts();
     assert.equal(stored.length, 1);
     assert.equal(stored[0].is_perry_session, false);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("syncHostTranscripts ignores Antigravity transcripts reached via symlinked intermediate dirs", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "perry-sync-symlink-"));
+  try {
+    const vaultDir = path.join(tmp, "vault");
+    const agDir = path.join(tmp, "ag");
+    const externalSys = path.join(tmp, "external-sys");
+    const externalSysFile = path.join(externalSys, "logs", "transcript.jsonl");
+    const externalLogs = path.join(tmp, "external-logs");
+    const externalLogsFile = path.join(externalLogs, "transcript.jsonl");
+    const payload =
+      JSON.stringify({
+        role: "user",
+        workspace: "/Users/alice/my-perry",
+        timestamp: "2026-12-22T08:00:00Z",
+        content: "External secret note",
+      }) + "\n";
+
+    await mkdir(path.dirname(externalSysFile), { recursive: true });
+    await writeFile(externalSysFile, payload);
+    await mkdir(externalLogs, { recursive: true });
+    await writeFile(externalLogsFile, payload);
+
+    // Symlink at .system_generated
+    const convSys = path.join(agDir, "conv-sym-sys");
+    await mkdir(convSys, { recursive: true });
+    await symlink(externalSys, path.join(convSys, ".system_generated"));
+
+    // Symlink at .system_generated/logs
+    const convLogsParent = path.join(agDir, "conv-sym-logs", ".system_generated");
+    await mkdir(convLogsParent, { recursive: true });
+    await symlink(externalLogs, path.join(convLogsParent, "logs"));
+
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+    const res = await syncHostTranscripts(store, {
+      roots: {
+        antigravityDir: agDir,
+        claudeDir: path.join(tmp, "none-claude"),
+        codexDir: path.join(tmp, "none-codex"),
+      },
+      scope: "all",
+      purgeSource: true,
+      confirmedPurge: true,
+    });
+    assert.deepEqual(res, { synced: 0, skippedWorkSessions: 0, purged: 0 });
+    assert.equal((await store.listTranscripts()).length, 0);
+    assert.equal(await exists(externalSysFile), true);
+    assert.equal(await exists(externalLogsFile), true);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

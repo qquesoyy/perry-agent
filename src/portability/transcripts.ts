@@ -68,6 +68,16 @@ function makeOpaqueSessionId(platform: TranscriptPlatform, relPath: string): str
     .slice(0, 32);
 }
 
+async function isRealDirectory(dirPath: string): Promise<boolean> {
+  try {
+    const st = await lstat(dirPath);
+    return st.isDirectory() && !st.isSymbolicLink();
+  } catch (err) {
+    if (isEnoent(err)) return false;
+    throw err;
+  }
+}
+
 async function discoverAntigravity(rootDir: string): Promise<DiscoveredTranscript[]> {
   let entries;
   try {
@@ -80,13 +90,11 @@ async function discoverAntigravity(rootDir: string): Promise<DiscoveredTranscrip
   const found: DiscoveredTranscript[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-    const filePath = path.join(
-      rootDir,
-      entry.name,
-      ".system_generated",
-      "logs",
-      "transcript.jsonl"
-    );
+    const sysDir = path.join(rootDir, entry.name, ".system_generated");
+    if (!isInsideRoot(rootDir, sysDir) || !(await isRealDirectory(sysDir))) continue;
+    const logsDir = path.join(sysDir, "logs");
+    if (!isInsideRoot(rootDir, logsDir) || !(await isRealDirectory(logsDir))) continue;
+    const filePath = path.join(logsDir, "transcript.jsonl");
     if (!isInsideRoot(rootDir, filePath)) continue;
     try {
       const st = await lstat(filePath);

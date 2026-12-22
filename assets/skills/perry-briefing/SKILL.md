@@ -1,0 +1,37 @@
+---
+name: perry-briefing
+description: Deliver compact mobile-first session briefings, missed-ritual catch-ups, ritual schedule management, and local OS notifications.
+---
+
+# Perry Briefing
+
+Use this skill when opening a session inside `my-perry` (or approved personal workspaces), when the user asks "what's on my plate?", or when adjusting morning/evening/weekly rituals.
+
+## Session Opening Flow
+1. Call `perry_session_briefing` once (zero arguments).
+2. Read what comes back: assistant identity, onboarding status, urgent tasks/follow-ups, `comms_snapshot` freshness, latest cross-AI `handoff`, missed rituals, and pending approvals.
+3. If `onboarding` is not `completed`, switch to `perry-onboarding` instead of lecturing.
+4. If the user started with a concrete urgent request, answer it first and add at most 1 reminder line for anything critical.
+
+## Mobile-First Briefing Format
+- Keep the entire briefing to **5–7 short bullets max** — no wide Markdown tables, no walls of text.
+- Group clearly with short 1–3 line items:
+  - Top focus today (up to 3 items, noting `comms_snapshot` age if stale).
+  - 1–2 stalled follow-ups or overdue deadlines.
+  - Missed ritual catch-up (e.g., laptop was off for morning plan — surface it cleanly here).
+  - 1 brief goal/habit nudge or pending approval count if relevant.
+  - 1–2 concrete next-step offers ("Draft a reply to Anna?").
+
+## Rituals & Schedule (No Telegram / No 24/7 Daemon)
+- Manage ritual settings via `perry_schedule`:
+  - `get` — inspect current timezone, `morning_time`, `evening_time`, `weekly_day`, `weekly_time`, `quiet_hours_start`, `quiet_hours_end`, `max_notifications_per_hour`, `enabled_rituals`, `approved_background_connectors`, `sidecar_enabled`.
+  - `update` — save changes requested by the user (`ritual_type` values: `morning`, `evening`, `weekly`, `deadline`, `reminders`).
+  - `list_runs` — verify whether a ritual already ran for `local_date`.
+  - `record_run` — record idempotent run state (`started`, `completed`, `skipped`, `failed`) when executing a ritual interactively.
+- On desktop, remind the user to run `perry schedule apply` (or `perry sync`) after schedule edits so local OS schedulers / Antigravity sidecar configs update.
+- Keep `sidecar_enabled` explicit; remind them honestly that scheduled pushes require an active host (PC/home machine) in v1.
+
+## Notifications & Handoff
+- Use `perry_notify` (`title`, `body`) only for crisp desktop alerts when warranted — it enforces quiet hours and hourly rate limits. Keep quiet when nothing is urgent.
+- When updating the cached day view from fresh email/calendar data, save it via `perry_comms_snapshot` (`save`).
+- Before closing a planning session, store next steps via `perry_handoff` (`save`).

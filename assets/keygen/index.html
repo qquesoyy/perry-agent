@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>perry-agent — Offline Vault Key Generator</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f4f5f7;
+      --card: #ffffff;
+      --text: #14181f;
+      --muted: #525d6d;
+      --border: #d8dee6;
+      --accent: #0f766e;
+      --accent-hover: #0d625c;
+      --accent-text: #ffffff;
+      --key-bg: #eef2f5;
+      --warn-bg: #fff4e5;
+      --warn-border: #e59a2d;
+      --warn-text: #6e3b00;
+      --ok-bg: #e7f6f4;
+      --ok-text: #0b5d56;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1318;
+        --card: #171d24;
+        --text: #edf1f5;
+        --muted: #9aa7b6;
+        --border: #2a3441;
+        --accent: #2dd4bf;
+        --accent-hover: #5eead4;
+        --accent-text: #062522;
+        --key-bg: #0b0e12;
+        --warn-bg: #2b2112;
+        --warn-border: #d98d24;
+        --warn-text: #ffd699;
+        --ok-bg: #102a27;
+        --ok-text: #7ef0e1;
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      padding: 20px 14px 36px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.5;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 560px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px 20px;
+      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.06);
+    }
+
+    .top-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .badge {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--ok-bg);
+      color: var(--ok-text);
+    }
+
+    .lang-toggle {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+      background: transparent;
+    }
+
+    .lang-toggle button {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 6px 12px;
+      cursor: pointer;
+    }
+
+    .lang-toggle button[aria-pressed="true"] {
+      background: var(--accent);
+      color: var(--accent-text);
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 22px;
+      line-height: 1.25;
+    }
+
+    .subtitle {
+      margin: 0 0 18px;
+      font-size: 14px;
+      color: var(--muted);
+    }
+
+    .key-label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    .key-box {
+      width: 100%;
+      padding: 14px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--key-bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      font-size: 15px;
+      line-height: 1.45;
+      word-break: break-all;
+      resize: none;
+      margin-bottom: 12px;
+    }
+
+    .actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+
+    @media (max-width: 420px) {
+      .actions {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .btn {
+      width: 100%;
+      padding: 12px 16px;
+      border-radius: 12px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: background 0.15s ease, transform 0.05s ease;
+    }
+
+    .btn:active {
+      transform: scale(0.99);
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: var(--accent-text);
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn-secondary {
+      background: transparent;
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .status {
+      min-height: 20px;
+      font-size: 13px;
+      color: var(--ok-text);
+      margin: 2px 0 16px;
+    }
+
+    .steps {
+      margin: 0 0 16px;
+      padding: 0 0 0 20px;
+      font-size: 14px;
+    }
+
+    .steps li {
+      margin-bottom: 8px;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.92em;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--key-bg);
+    }
+
+    .warning {
+      border: 1px solid var(--warn-border);
+      background: var(--warn-bg);
+      color: var(--warn-text);
+      border-radius: 12px;
+      padding: 12px 14px;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .warning strong {
+      display: block;
+      margin-bottom: 3px;
+    }
+
+    .footer {
+      margin-top: 14px;
+      font-size: 12px;
+      color: var(--muted);
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="top-bar">
+      <span class="badge" id="badgeText">100% offline · Web Crypto</span>
+      <div class="lang-toggle" role="group" aria-label="Language">
+        <button type="button" id="langEn" aria-pressed="true">EN</button>
+        <button type="button" id="langRu" aria-pressed="false">RU</button>
+      </div>
+    </div>
+
+    <h1 id="titleText">Generate your PERRY_VAULT_KEY</h1>
+    <p class="subtitle" id="subtitleText">Created locally inside your browser with 256 bits of cryptographic randomness. Zero servers, zero network requests.</p>
+
+    <label class="key-label" for="keyOutput">PERRY_VAULT_KEY</label>
+    <textarea id="keyOutput" class="key-box" rows="2" readonly spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+
+    <div class="actions">
+      <button type="button" class="btn btn-primary" id="copyBtn">Copy key</button>
+      <button type="button" class="btn btn-secondary" id="regenBtn">Generate new</button>
+    </div>
+    <div class="status" id="statusText" role="status" aria-live="polite"></div>
+
+    <ol class="steps" id="stepsList"></ol>
+
+    <div class="warning">
+      <strong id="warnTitle">Important: losing this key is irreversible</strong>
+      <span id="warnBody">If you lose this key from both your password manager and your environment secret, your encrypted vault is permanently unrecoverable. Never paste it into AI chat.</span>
+    </div>
+
+    <p class="footer" id="footerText">Tip: you can save this single HTML file and run it offline in airplane mode.</p>
+  </main>
+
+  <script>
+const COPY_TEXT = {
+  en: {
+    badge: "100% offline · Web Crypto",
+    title: "Generate your PERRY_VAULT_KEY",
+    subtitle: "Created locally inside your browser with 256 bits of cryptographic randomness. Zero servers, zero network requests.",
+    copy: "Copy key",
+    regen: "Generate new",
+    copied: "Copied to clipboard.",
+    copyFallback: "Key selected — press Copy on your device.",
+    regenerated: "Generated a fresh random key.",
+    cryptoError: "Web Crypto API is unavailable in this browser. Try a modern browser.",
+    steps: [
+      "Save this key immediately in your password manager (iCloud Keychain, 1Password, or Bitwarden).",
+      "Paste the same key into the PERRY_VAULT_KEY environment secret of your Antigravity, Claude, or Codex cloud project.",
+      "Do not commit it to Git and never paste it into any AI chat."
+    ],
+    warnTitle: "Important: losing this key is irreversible",
+    warnBody: "If you lose this key from both your password manager and your environment secret, your encrypted vault is permanently unrecoverable. Never paste it into AI chat.",
+    footer: "Tip: you can save this single HTML file and run it offline in airplane mode."
+  },
+  ru: {
+    badge: "100% оффлайн · Web Crypto",
+    title: "Создай свой PERRY_VAULT_KEY",
+    subtitle: "Ключ создаётся прямо в браузере из 256 бит криптостойкой случайности. Без серверов и без сети.",
+    copy: "Скопировать ключ",
+    regen: "Сгенерировать новый",
+    copied: "Скопировано в буфер обмена.",
+    copyFallback: "Ключ выделен — нажмите «Скопировать» на устройстве.",
+    regenerated: "Сгенерирован новый случайный ключ.",
+    cryptoError: "Web Crypto API недоступен в этом браузере. Откройте файл в современном браузере.",
+    steps: [
+      "Сразу сохраните ключ в свой менеджер паролей (iCloud Keychain, 1Password или Bitwarden).",
+      "Вставьте этот же ключ в секрет окружения PERRY_VAULT_KEY облачного проекта Antigravity, Claude или Codex.",
+      "Не добавляйте ключ в Git и никогда не вставляйте его в чат с ИИ."
+    ],
+    warnTitle: "Важно: потеря ключа необратима",
+    warnBody: "Если потерять ключ и из менеджера паролей, и из секретов окружения, зашифрованный сейф станет невосстановим. Никогда не отправляйте ключ в чат.",
+    footer: "Совет: этот HTML-файл можно сохранить на устройство и открыть оффлайн в авиарежиме."
+  }
+};
+
+function generatePerryKey() {
+  if (typeof crypto === "undefined" || typeof crypto.getRandomValues !== "function") {
+    throw new Error("Web Crypto API is unavailable in this browser.");
+  }
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const base64url = btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+  return "perry_v1_" + base64url;
+}
+
+(function init() {
+  const keyOutput = document.getElementById("keyOutput");
+  const copyBtn = document.getElementById("copyBtn");
+  const regenBtn = document.getElementById("regenBtn");
+  const statusText = document.getElementById("statusText");
+  const langEn = document.getElementById("langEn");
+  const langRu = document.getElementById("langRu");
+  const badgeText = document.getElementById("badgeText");
+  const titleText = document.getElementById("titleText");
+  const subtitleText = document.getElementById("subtitleText");
+  const stepsList = document.getElementById("stepsList");
+  const warnTitle = document.getElementById("warnTitle");
+  const warnBody = document.getElementById("warnBody");
+  const footerText = document.getElementById("footerText");
+
+  let currentLang = (navigator.language || "").toLowerCase().startsWith("ru") ? "ru" : "en";
+
+  function renderLanguage() {
+    const t = COPY_TEXT[currentLang];
+    document.documentElement.lang = currentLang;
+    langEn.setAttribute("aria-pressed", currentLang === "en" ? "true" : "false");
+    langRu.setAttribute("aria-pressed", currentLang === "ru" ? "true" : "false");
+    badgeText.textContent = t.badge;
+    titleText.textContent = t.title;
+    subtitleText.textContent = t.subtitle;
+    copyBtn.textContent = t.copy;
+    regenBtn.textContent = t.regen;
+    warnTitle.textContent = t.warnTitle;
+    warnBody.textContent = t.warnBody;
+    footerText.textContent = t.footer;
+
+    stepsList.replaceChildren();
+    for (let i = 0; i < t.steps.length; i += 1) {
+      const li = document.createElement("li");
+      li.textContent = t.steps[i];
+      stepsList.appendChild(li);
+    }
+  }
+
+  function refreshKey(showMessage) {
+    try {
+      keyOutput.value = generatePerryKey();
+      if (showMessage) {
+        statusText.textContent = COPY_TEXT[currentLang].regenerated;
+      }
+    } catch (_err) {
+      keyOutput.value = "";
+      statusText.textContent = COPY_TEXT[currentLang].cryptoError;
+    }
+  }
+
+  function fallbackCopy(value) {
+    const temp = document.createElement("textarea");
+    temp.value = value;
+    temp.setAttribute("readonly", "");
+    temp.style.position = "fixed";
+    temp.style.opacity = "0";
+    document.body.appendChild(temp);
+    temp.focus();
+    temp.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (_err) {
+      ok = false;
+    }
+    document.body.removeChild(temp);
+    return ok;
+  }
+
+  copyBtn.addEventListener("click", function () {
+    const value = keyOutput.value;
+    if (!value) return;
+    const t = COPY_TEXT[currentLang];
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(value).then(
+        function () {
+          statusText.textContent = t.copied;
+        },
+        function () {
+          if (fallbackCopy(value)) {
+            statusText.textContent = t.copied;
+          } else {
+            keyOutput.focus();
+            keyOutput.select();
+            statusText.textContent = t.copyFallback;
+          }
+        }
+      );
+      return;
+    }
+    if (fallbackCopy(value)) {
+      statusText.textContent = t.copied;
+    } else {
+      keyOutput.focus();
+      keyOutput.select();
+      statusText.textContent = t.copyFallback;
+    }
+  });
+
+  regenBtn.addEventListener("click", function () {
+    refreshKey(true);
+  });
+
+  langEn.addEventListener("click", function () {
+    currentLang = "en";
+    statusText.textContent = "";
+    renderLanguage();
+  });
+
+  langRu.addEventListener("click", function () {
+    currentLang = "ru";
+    statusText.textContent = "";
+    renderLanguage();
+  });
+
+  renderLanguage();
+  refreshKey(false);
+})();
+  </script>
+</body>
+</html>

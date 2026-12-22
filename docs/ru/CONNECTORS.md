@@ -42,7 +42,7 @@ perry-agent работает с почтой, календарём и облач
 Отслеживайте почту, календарь, веб, GitHub, задачи или свои источники через `perry_watchers` (16-й MCP-инструмент) и скилл `perry-watchers` (9-й скилл) — без Google Apps Script, Telegram-бота и 24/7-сервера.
 
 - **Режимы и согласие:** по умолчанию `notify_only`. Включение или расширение ограниченного `auto_act` требует 4-строчной карточки согласия и `confirmed_auto_act: true` в интерактивном MCP-чате или локально в CLI `perry watchers set-mode <id> auto_act --interactive --data '{"auto_action":{...}}'`.
-- **Жёсткие запреты:** категория `payments` навсегда запрещена в `auto_act`; `allowed_tools` должен быть узким непустым списком точных имён инструментов (без `*`/`?`, без `perry_*`, без платёжных инструментов).
+- **Жёсткие запреты:** категория `payments` навсегда запрещена в `auto_act`; всегда указывайте узкий непустой список `allowed_tools` с точными именами инструментов (без `*`/`?`, без `perry_*`, без платёжных инструментов — если не задан или пуст, грант разрешает любой инструмент в этой `category`, кроме `payments` и `perry_*`).
 - **Silence-on-Git:** повторные проверки `ok_silent` не пишут `.enc`-файлы, не создают коммиты/PR и не шлют уведомлений.
 - **Тихие часы и `deferred_alerts`:** обычные оповещения откладываются в `deferred_alerts` / `deferred_watcher_alerts` до утра. Одобренный `auto_act` выполняется сразу даже ночью и откладывает отчёт (при `notify_on_action: true`). `urgency: "urgent"` обходит тихие часы в `due().deferred_ready` и `flushDeferredWatcherAlerts` (лимиты частоты действуют).
 - **Изолированный `--watcher-mode`:** плановые проверки идут через `perry mcp --watcher-mode` (только read-only инструменты плюс `can_auto_act`, `record_check`, `ack_deferred`).

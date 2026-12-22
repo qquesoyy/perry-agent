@@ -156,7 +156,7 @@ async function runNodeCliWithStdin(
       clearTimeout(timer);
       reject(err);
     });
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
       clearTimeout(timer);
       resolve({ stdout, stderr, code });
     });
@@ -1516,10 +1516,18 @@ describe("full E2E lifecycle", () => {
           },
         ]) {
           const res = await watcherMcp.request("tools/call", blockedCall);
+          const result = res.result as {
+            isError?: boolean;
+            content?: Array<{ text: string }>;
+          };
           assert.equal(
-            (res.result as { isError?: boolean }).isError,
+            result.isError,
             true,
             `Expected watcher-mode to block ${blockedCall.name}(${String(blockedCall.arguments.action)})`
+          );
+          assert.equal(
+            result.content?.[0]?.text,
+            `Tool "${blockedCall.name}" action "${String(blockedCall.arguments.action)}" is not allowed in watcher-mode MCP mode`
           );
         }
       } finally {
@@ -1555,7 +1563,15 @@ describe("full E2E lifecycle", () => {
             },
           },
         });
-        assert.equal((paymentsRpc.result as { isError?: boolean }).isError, true);
+        const paymentsResult = paymentsRpc.result as {
+          isError?: boolean;
+          content?: Array<{ text: string }>;
+        };
+        assert.equal(paymentsResult.isError, true);
+        assert.equal(
+          paymentsResult.content?.[0]?.text,
+          'auto_act is permanently forbidden for category "payments"'
+        );
 
         const autoUpsertRpc = await mcp.request("tools/call", {
           name: "perry_watchers",
@@ -1667,6 +1683,11 @@ describe("full E2E lifecycle", () => {
               entry.preview === "Created dentist appointment"
           )
         );
+
+        for (const file of await collectEncFiles(path.join(myPerry, "vault"))) {
+          const raw = (await readFile(file)).toString("latin1");
+          assert.equal(raw.includes("CAL_ITEM_7777"), false, `Plaintext key leaked in ${file}`);
+        }
       } finally {
         assert.equal(await mcp.close(), 0);
       }

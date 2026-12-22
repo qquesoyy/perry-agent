@@ -42,7 +42,7 @@ Instead, Perry uses the **official connectors** built into Antigravity, Claude, 
 Watch email, calendar, web, GitHub, tasks, or custom sources via `perry_watchers` (16th MCP tool) and the `perry-watchers` skill (9th skill) — no Google Apps Script, no Telegram bot, and no 24/7 server daemon.
 
 - **Consent & modes:** defaults to `notify_only`. Enabling or widening scoped `auto_act` requires a 4-line consent card and `confirmed_auto_act: true` in interactive MCP chat, or local desktop CLI `perry watchers set-mode <id> auto_act --interactive --data '{"auto_action":{...}}'`.
-- **Hard bans:** `payments` is permanently banned in `auto_act`; `allowed_tools` must be a narrow non-empty list of exact tool names (no wildcards `*`/`?`, no `perry_*`, no payment tools).
+- **Hard bans:** `payments` is permanently banned in `auto_act`; always specify a narrow non-empty `allowed_tools` list of exact tool names (no wildcards `*`/`?`, no `perry_*`, no payment tools — if omitted or empty, a grant matches any non-`payments`, non-`perry_` tool in that `category`).
 - **Silence-on-Git:** repeated `ok_silent` checks write zero `.enc` files, zero commits/PRs, and zero notifications.
 - **Quiet hours & `deferred_alerts`:** normal alerts wait in `deferred_alerts` / `deferred_watcher_alerts` until morning. Approved `auto_act` executes immediately even during quiet hours and defers its report (when `notify_on_action` is `true`). `urgency: "urgent"` bypasses quiet hours in `due().deferred_ready` and `flushDeferredWatcherAlerts` (rate limits still apply).
 - **Isolated `--watcher-mode`:** scheduled sweeps run through `perry mcp --watcher-mode` (read-only tools plus `can_auto_act`, `record_check`, `ack_deferred`).

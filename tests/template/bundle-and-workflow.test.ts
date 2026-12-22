@@ -59,6 +59,12 @@ function extractWorkflowValidator(yaml: string): (input: {
   }>;
   baseExistingFiles?: string[] | Set<string>;
   changedFilesCount?: number;
+  headTreeEntries?: Array<{
+    path: string;
+    type: string;
+    mode: string;
+  }>;
+  headTreeTruncated?: boolean;
 }) => { ok: boolean; reason?: string } {
   const match = yaml.match(
     /\/\/ PERRY-AUTOMERGE-VALIDATOR:START\r?\n([\s\S]*?)\r?\n[ \t]*\/\/ PERRY-AUTOMERGE-VALIDATOR:END/
@@ -78,7 +84,7 @@ function extractWorkflowValidator(yaml: string): (input: {
     .map((line) => line.slice(Number.isFinite(minIndent) ? minIndent : 0))
     .join("\n");
 
-  const context = vm.createContext({ Set, RegExp, Array, String });
+  const context = vm.createContext({ Set, Map, Number, RegExp, Array, String });
   const script = new vm.Script(
     `${source}\nvalidateVaultOnlyPullRequest;`,
     { filename: "perry-automerge-validator.js" }
@@ -311,6 +317,12 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
       yaml,
       /pr\.head\.repo\?\.full_name\s*!==\s*pr\.base\.repo\?\.full_name/
     );
+    assert.match(yaml, /github\.rest\.git\.getCommit/);
+    assert.match(yaml, /github\.rest\.git\.getTree/);
+    assert.match(yaml, /recursive:\s*"1"/);
+    assert.match(yaml, /headTree\.truncated/);
+    assert.match(yaml, /Branch Protection \/ Ruleset/);
+    assert.match(yaml, /CODEOWNERS/);
     assert.ok(
       !/^\s*run:\s*.*github\.event\.pull_request\./m.test(yaml),
       "Workflow must not interpolate github.event.pull_request.* in run:"
@@ -325,6 +337,13 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
     const yaml = await readFile(WORKFLOW_PATH, "utf8");
     const validate = extractWorkflowValidator(yaml);
 
+    const toBlobEntries = (files: Array<{ filename: string }>) =>
+      files.map((file) => ({
+        path: file.filename,
+        type: "blob",
+        mode: "100644",
+      }));
+
     for (const kind of RECORD_KINDS) {
       const files = [
         {
@@ -333,7 +352,12 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
         },
       ];
       assert.deepEqual(
-        validate({ files, baseExistingFiles: [], changedFilesCount: 1 }),
+        validate({
+          files,
+          baseExistingFiles: [],
+          changedFilesCount: 1,
+          headTreeEntries: toBlobEntries(files),
+        }),
         { ok: true },
         `Should allow added event kind: ${kind}`
       );
@@ -347,7 +371,12 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
         },
       ];
       assert.deepEqual(
-        validate({ files, baseExistingFiles: [], changedFilesCount: 1 }),
+        validate({
+          files,
+          baseExistingFiles: [],
+          changedFilesCount: 1,
+          headTreeEntries: toBlobEntries(files),
+        }),
         { ok: true },
         `Should allow added transcript platform: ${platform}`
       );
@@ -370,6 +399,7 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
         files: bootstrapBatch,
         baseExistingFiles: [],
         changedFilesCount: bootstrapBatch.length,
+        headTreeEntries: toBlobEntries(bootstrapBatch),
       }),
       { ok: true }
     );
@@ -379,25 +409,108 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
     const yaml = await readFile(WORKFLOW_PATH, "utf8");
     const validate = extractWorkflowValidator(yaml);
 
+    const toBlobEntries = (files: Array<{ filename: string }>) =>
+      files.map((file) => ({
+        path: file.filename,
+        type: "blob",
+        mode: "100644",
+      }));
+
     assert.equal(
-      validate({ files: [], baseExistingFiles: [], changedFilesCount: 0 }).ok,
+      validate({
+        files: [],
+        baseExistingFiles: [],
+        changedFilesCount: 0,
+        headTreeEntries: [],
+      }).ok,
       false,
       "Empty file list must be rejected"
     );
 
+    const sampleEvent = [
+      {
+        filename: "vault/events/task/t1/1734825600000-deadbeef.enc",
+        status: "added",
+      },
+    ];
+
+    for (const badCount of [undefined, 1.5, 2, 3001]) {
+      assert.equal(
+        validate({
+          files: sampleEvent,
+          baseExistingFiles: [],
+          changedFilesCount: badCount,
+          headTreeEntries: toBlobEntries(sampleEvent),
+        }).ok,
+        false,
+        `Invalid changedFilesCount (${String(badCount)}) must be rejected`
+      );
+    }
+
+    for (const badEntry of [
+      { path: sampleEvent[0].filename, type: "blob", mode: "120000" },
+      { path: sampleEvent[0].filename, type: "commit", mode: "160000" },
+      { path: sampleEvent[0].filename, type: "blob", mode: "100755" },
+      { path: sampleEvent[0].filename, type: "tree", mode: "040000" },
+    ]) {
+      assert.equal(
+        validate({
+          files: sampleEvent,
+          baseExistingFiles: [],
+          changedFilesCount: 1,
+          headTreeEntries: [badEntry],
+        }).ok,
+        false,
+        `Disallowed git object (${badEntry.type} ${badEntry.mode}) must be rejected`
+      );
+    }
+
     assert.equal(
       validate({
-        files: [
-          {
-            filename: "vault/events/task/t1/1734825600000-deadbeef.enc",
-            status: "added",
-          },
-        ],
+        files: sampleEvent,
         baseExistingFiles: [],
-        changedFilesCount: 3001,
+        changedFilesCount: 1,
+        headTreeEntries: [],
       }).ok,
       false,
-      "Truncated listFiles result must be rejected"
+      "Missing entry in headTreeEntries must be rejected"
+    );
+
+    assert.equal(
+      validate({
+        files: sampleEvent,
+        baseExistingFiles: [],
+        changedFilesCount: 1,
+        headTreeEntries: undefined,
+      }).ok,
+      false,
+      "Missing headTreeEntries array must be rejected"
+    );
+
+    assert.equal(
+      validate({
+        files: sampleEvent,
+        baseExistingFiles: [],
+        changedFilesCount: 1,
+        headTreeEntries: toBlobEntries(sampleEvent),
+        headTreeTruncated: true,
+      }).ok,
+      false,
+      "Truncated head git tree must be rejected"
+    );
+
+    assert.equal(
+      validate({
+        files: sampleEvent,
+        baseExistingFiles: [],
+        changedFilesCount: 1,
+        headTreeEntries: [
+          ...toBlobEntries(sampleEvent),
+          { path: sampleEvent[0].filename, type: "blob", mode: "120000" },
+        ],
+      }).ok,
+      false,
+      "Duplicate head git tree entry must be rejected"
     );
 
     const forbiddenPaths = [
@@ -429,72 +542,82 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
     ];
 
     for (const filename of forbiddenPaths) {
+      const files = [{ filename, status: "added" }];
       assert.equal(
         validate({
-          files: [{ filename, status: "added" }],
+          files,
           baseExistingFiles: [],
           changedFilesCount: 1,
+          headTreeEntries: toBlobEntries(files),
         }).ok,
         false,
         `Should reject forbidden path: ${filename}`
       );
     }
 
+    const mixedFiles = [
+      {
+        filename: "vault/events/task/t1/1734825600000-deadbeef.enc",
+        status: "added",
+      },
+      { filename: "AGENTS.md", status: "modified" },
+    ];
     assert.equal(
       validate({
-        files: [
-          {
-            filename: "vault/events/task/t1/1734825600000-deadbeef.enc",
-            status: "added",
-          },
-          { filename: "AGENTS.md", status: "modified" },
-        ],
+        files: mixedFiles,
         baseExistingFiles: [],
         changedFilesCount: 2,
+        headTreeEntries: toBlobEntries(mixedFiles),
       }).ok,
       false,
       "Mixed PR containing a forbidden file must be rejected"
     );
 
     for (const status of ["modified", "removed", "renamed", "copied", "changed"]) {
+      const files = [
+        {
+          filename: "vault/events/task/t1/1734825600000-deadbeef.enc",
+          status,
+        },
+      ];
       assert.equal(
         validate({
-          files: [
-            {
-              filename: "vault/events/task/t1/1734825600000-deadbeef.enc",
-              status,
-            },
-          ],
+          files,
           baseExistingFiles: [],
           changedFilesCount: 1,
+          headTreeEntries: toBlobEntries(files),
         }).ok,
         false,
         `Should reject status="${status}" on vault file`
       );
     }
 
+    const renamedFiles = [
+      {
+        filename: "vault/events/task/t1/1734825600000-deadbeef.enc",
+        status: "added",
+        previous_filename: "vault/events/task/t0/1734825600000-deadbeef.enc",
+      },
+    ];
     assert.equal(
       validate({
-        files: [
-          {
-            filename: "vault/events/task/t1/1734825600000-deadbeef.enc",
-            status: "added",
-            previous_filename: "vault/events/task/t0/1734825600000-deadbeef.enc",
-          },
-        ],
+        files: renamedFiles,
         baseExistingFiles: [],
         changedFilesCount: 1,
+        headTreeEntries: toBlobEntries(renamedFiles),
       }).ok,
       false,
       "File with previous_filename must be rejected"
     );
 
     for (const bootstrapFile of ["vault/manifest.json", "vault/keycheck.enc"]) {
+      const files = [{ filename: bootstrapFile, status: "added" }];
       assert.equal(
         validate({
-          files: [{ filename: bootstrapFile, status: "added" }],
+          files,
           baseExistingFiles: [bootstrapFile],
           changedFilesCount: 1,
+          headTreeEntries: toBlobEntries(files),
         }).ok,
         false,
         `Duplicate ${bootstrapFile} already on base branch must be rejected`

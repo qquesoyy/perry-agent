@@ -1,3 +1,9 @@
+# Trust boundary: this workflow uses `pull_request` (never `pull_request_target`)
+# and protects against accidental or non-vault changes in automated sync PRs.
+# For a hard boundary against a same-repo PR modifying this workflow itself,
+# enable GitHub Branch Protection / Ruleset + CODEOWNERS requiring review for:
+#   .github/**, .perry/**, AGENTS.md, CLAUDE.md,
+#   .agents/**, .claude/**, .codex/**
 name: Perry Vault Auto-Merge
 
 on:
@@ -26,6 +32,8 @@ jobs:
               files,
               baseExistingFiles = [],
               changedFilesCount,
+              headTreeEntries,
+              headTreeTruncated = false,
             }) {
               const EVENT_RE =
                 /^vault\/events\/(profile|onboarding|memory|task|goal|habit|life_log|research|file_ref|comms_snapshot|trust_policy|approval|handoff|ritual_run|schedule)\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\/\d{13}-[0-9a-f]{8}\.enc$/;
@@ -37,13 +45,37 @@ jobs:
                 return { ok: false, reason: "PR has no changed files" };
               }
               if (
-                typeof changedFilesCount === "number" &&
+                !Number.isInteger(changedFilesCount) ||
                 files.length !== changedFilesCount
               ) {
                 return {
                   ok: false,
-                  reason: "Changed file count mismatch (possible pagination truncation)",
+                  reason: "Changed file count missing or mismatch (possible pagination truncation)",
                 };
+              }
+              if (headTreeTruncated === true) {
+                return {
+                  ok: false,
+                  reason: "Head git tree listing is truncated",
+                };
+              }
+              if (!Array.isArray(headTreeEntries)) {
+                return {
+                  ok: false,
+                  reason: "Missing head git tree entries",
+                };
+              }
+
+              const headTreeMap = new Map();
+              for (const entry of headTreeEntries) {
+                if (!entry || typeof entry.path !== "string") continue;
+                if (headTreeMap.has(entry.path)) {
+                  return {
+                    ok: false,
+                    reason: `Duplicate head git tree entry for ${entry.path}`,
+                  };
+                }
+                headTreeMap.set(entry.path, entry);
               }
 
               const existing = new Set(baseExistingFiles);
@@ -64,6 +96,19 @@ jobs:
                   return {
                     ok: false,
                     reason: `Renamed or copied file disallowed: ${file.filename}`,
+                  };
+                }
+                const treeEntry = headTreeMap.get(file.filename);
+                if (!treeEntry) {
+                  return {
+                    ok: false,
+                    reason: `Missing head git tree entry for ${file.filename}`,
+                  };
+                }
+                if (treeEntry.type !== "blob" || treeEntry.mode !== "100644") {
+                  return {
+                    ok: false,
+                    reason: `Disallowed git object (${String(treeEntry.type)} ${String(treeEntry.mode)}) for ${file.filename}`,
                   };
                 }
                 if (EVENT_RE.test(file.filename) || TRANSCRIPT_RE.test(file.filename)) {
@@ -140,10 +185,24 @@ jobs:
               }
             }
 
+            const { data: headCommit } = await github.rest.git.getCommit({
+              owner,
+              repo,
+              commit_sha: pr.head.sha,
+            });
+            const { data: headTree } = await github.rest.git.getTree({
+              owner,
+              repo,
+              tree_sha: headCommit.tree.sha,
+              recursive: "1",
+            });
+
             const verdict = validateVaultOnlyPullRequest({
               files,
               baseExistingFiles,
               changedFilesCount: pr.changed_files,
+              headTreeEntries: headTree.tree,
+              headTreeTruncated: Boolean(headTree.truncated),
             });
             if (!verdict.ok) {
               core.setFailed(`Auto-merge rejected: ${verdict.reason}`);

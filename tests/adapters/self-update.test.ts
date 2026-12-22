@@ -1,0 +1,669 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import { promisify } from "node:util";
+import {
+  DEFAULT_SELF_UPDATE_REF,
+  DEFAULT_SELF_UPDATE_SOURCE,
+  MANAGED_WORKFLOW_FILES,
+  MAX_BUNDLE_BYTES,
+  runSelfUpdate,
+  validateBundleText,
+  validateSelfUpdateRef,
+  validateSelfUpdateSource,
+} from "../../src/adapters/self-update.js";
+import { FENCE_END, FENCE_START } from "../../src/adapters/detect.js";
+
+const execFileAsync = promisify(execFile);
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+const VALID_BUNDLE_V1 = `#!/usr/bin/env node
+import fs from "node:fs";
+export const VERSION = "0.1.0";
+console.log(typeof fs.readFileSync);
+`;
+
+const VALID_BUNDLE_V2 = `#!/usr/bin/env node
+import path from "node:path";
+export const VERSION = "0.2.0";
+console.log(typeof path.join);
+`;
+
+const RULE_BODY_V1 = "# Perry Core Rule v1\n\nFollow v1 rules.\n";
+const RULE_BODY_V2 = "# Perry Core Rule v2\n\nFollow v2 rules and watchers.\n";
+
+function fenced(body: string): string {
+  return `${FENCE_START}\n${body.trimEnd()}\n${FENCE_END}\n`;
+}
+
+async function writeText(filePath: string, content: string, mode?: number): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  await writeFile(filePath, content, "utf8");
+  if (mode !== undefined && process.platform !== "win32") {
+    await chmod(filePath, mode);
+  }
+}
+
+async function exists(filePath: string): Promise<boolean> {
+  try {
+    await lstat(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function createUpstreamFixture(
+  overrides: {
+    bundle?: string;
+    versionJson?: string;
+    agentsMd?: string;
+    claudeMd?: string;
+    automergeYml?: string;
+    updateYml?: string | null;
+    skills?: Record<string, Record<string, string>>;
+  } = {}
+): Promise<string> {
+  const dir = await makeTempDir("perry-upstream-");
+  await writeText(
+    path.join(dir, ".perry", "bin", "perry.mjs"),
+    overrides.bundle ?? VALID_BUNDLE_V2,
+    0o755
+  );
+  await writeText(
+    path.join(dir, ".perry", "version.json"),
+    overrides.versionJson ??
+      JSON.stringify({ name: "perry-agent", version: "0.2.0", schema_ver: 1 }, null, 2) + "\n"
+  );
+  await writeText(path.join(dir, "AGENTS.md"), overrides.agentsMd ?? fenced(RULE_BODY_V2));
+  await writeText(path.join(dir, "CLAUDE.md"), overrides.claudeMd ?? fenced(RULE_BODY_V2));
+  await writeText(
+    path.join(dir, ".github", "workflows", "perry-automerge.yml"),
+    overrides.automergeYml ?? "name: Perry Vault Automerge v2\n"
+  );
+  if (overrides.updateYml !== null) {
+    await writeText(
+      path.join(dir, ".github", "workflows", "perry-update.yml"),
+      overrides.updateYml ?? "name: Update Perry v2\n"
+    );
+  }
+
+  const skills = overrides.skills ?? {
+    "perry-briefing": { "SKILL.md": "# perry-briefing v2\n" },
+    "perry-watchers": { "SKILL.md": "# perry-watchers v2\n" },
+  };
+  for (const root of [".agents/skills", ".claude/skills", ".codex/skills"]) {
+    await mkdir(path.join(dir, root), { recursive: true });
+    for (const [skillName, files] of Object.entries(skills)) {
+      for (const [relFile, content] of Object.entries(files)) {
+        await writeText(path.join(dir, root, skillName, relFile), content);
+      }
+    }
+  }
+  return dir;
+}
+
+async function createWorkspaceFixture(
+  overrides: {
+    agentsMd?: string;
+    claudeMd?: string;
+    bundleMode?: number;
+    automergeYml?: string;
+    updateYml?: string | null;
+  } = {}
+): Promise<{
+  dir: string;
+  vaultBytes: string;
+  mcpBytes: string;
+  gitignoreBytes: string;
+  readmeBytes: string;
+  customCiBytes: string;
+  customSkillBytes: string;
+}> {
+  const dir = await makeTempDir("perry-workspace-");
+  await writeText(
+    path.join(dir, ".perry", "bin", "perry.mjs"),
+    VALID_BUNDLE_V1,
+    overrides.bundleMode ?? 0o644
+  );
+  await writeText(
+    path.join(dir, ".perry", "version.json"),
+    JSON.stringify({ name: "perry-agent", version: "0.1.0", schema_ver: 1 }, null, 2) + "\n"
+  );
+  await writeText(
+    path.join(dir, "AGENTS.md"),
+    overrides.agentsMd ??
+      `# My Personal Notes Above\nKeep me byte-identical.\n\n${fenced(RULE_BODY_V1)}\n# My Personal Notes Below\nStill mine!\n`
+  );
+  await writeText(
+    path.join(dir, "CLAUDE.md"),
+    overrides.claudeMd ?? `User intro.\n\n${fenced(RULE_BODY_V1)}Footer note.\n`
+  );
+
+  for (const root of [".agents/skills", ".claude/skills", ".codex/skills"]) {
+    await writeText(path.join(dir, root, "perry-briefing", "SKILL.md"), "# perry-briefing v1\n");
+    await writeText(path.join(dir, root, "perry-briefing", "old-helper.md"), "remove me\n");
+    await writeText(path.join(dir, root, "perry-obsolete", "SKILL.md"), "# obsolete\n");
+    await writeText(path.join(dir, root, "my-custom-skill", "SKILL.md"), "# custom keep\n");
+  }
+
+  await writeText(
+    path.join(dir, ".github", "workflows", "perry-automerge.yml"),
+    overrides.automergeYml ?? "name: Perry Vault Automerge v1\n"
+  );
+  if (overrides.updateYml !== null && overrides.updateYml !== undefined) {
+    await writeText(path.join(dir, ".github", "workflows", "perry-update.yml"), overrides.updateYml);
+  }
+
+  const vaultBytes = "ENCRYPTED_BLOB_V1_DO_NOT_TOUCH\n";
+  const mcpBytes = '{\n  "mcpServers": { "custom": { "command": "echo" } }\n}\n';
+  const gitignoreBytes = ".env\n*.key\n# custom\n";
+  const readmeBytes = "# My Private Perry Repo\n";
+  const customCiBytes = "name: My Custom CI\n";
+  const customSkillBytes = "# custom keep\n";
+
+  await writeText(path.join(dir, "vault", "events", "task", "t1", "1-deadbeef.enc"), vaultBytes);
+  await writeText(path.join(dir, ".mcp.json"), mcpBytes);
+  await writeText(path.join(dir, ".gitignore"), gitignoreBytes);
+  await writeText(path.join(dir, "README.md"), readmeBytes);
+  await writeText(path.join(dir, ".github", "workflows", "my-ci.yml"), customCiBytes);
+
+  return {
+    dir,
+    vaultBytes,
+    mcpBytes,
+    gitignoreBytes,
+    readmeBytes,
+    customCiBytes,
+    customSkillBytes,
+  };
+}
+
+async function snapshotDir(rootDir: string): Promise<Map<string, string>> {
+  const { readdir } = await import("node:fs/promises");
+  const snap = new Map<string, string>();
+  async function walk(cur: string): Promise<void> {
+    const entries = await readdir(cur, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = path.join(cur, entry.name);
+      const rel = path.relative(rootDir, full).split(path.sep).join("/");
+      const st = await lstat(full);
+      if (st.isSymbolicLink()) {
+        snap.set(rel, `SYMLINK`);
+      } else if (st.isDirectory()) {
+        snap.set(rel, `DIR`);
+        await walk(full);
+      } else {
+        const content = await readFile(full, "utf8");
+        snap.set(rel, `FILE:${st.mode & 0o777}:${content}`);
+      }
+    }
+  }
+  await walk(rootDir);
+  return snap;
+}
+
+describe("self-update constants and validators", () => {
+  it("exports expected default constants", () => {
+    assert.equal(
+      DEFAULT_SELF_UPDATE_SOURCE,
+      "https://github.com/qquesoyy/perry-agent-workspace-template.git"
+    );
+    assert.equal(DEFAULT_SELF_UPDATE_REF, "main");
+    assert.deepEqual(MANAGED_WORKFLOW_FILES, ["perry-automerge.yml", "perry-update.yml"]);
+    assert.equal(MAX_BUNDLE_BYTES, 10 * 1024 * 1024);
+  });
+
+  it("validates refs and rejects option/path/shell injection", () => {
+    for (const valid of ["main", "v0.2.0", "release/1.0", "feat_test-1.2"]) {
+      assert.equal(validateSelfUpdateRef(valid), valid);
+    }
+    for (const invalid of [
+      "",
+      "-o",
+      "--upload-pack=evil",
+      "../main",
+      "main/../other",
+      "main;id",
+      "main@{0}",
+      "bad.lock",
+      "bad/",
+      "/leading",
+      "a//b",
+      "main branch",
+      "a".repeat(129),
+    ]) {
+      assert.throws(
+        () => validateSelfUpdateRef(invalid),
+        `Expected ref to be rejected: ${JSON.stringify(invalid)}`
+      );
+    }
+  });
+
+  it("validates sources and rejects plaintext http, leading dash, and missing dirs", async () => {
+    const dir = await makeTempDir("perry-src-valid-");
+    const filePath = path.join(dir, "not-a-dir.txt");
+    await writeFile(filePath, "hi", "utf8");
+
+    assert.deepEqual(await validateSelfUpdateSource(dir), {
+      kind: "local_dir",
+      value: path.resolve(dir),
+    });
+
+    for (const gitUrl of [
+      "https://github.com/qquesoyy/perry-agent-workspace-template.git",
+      "ssh://git@github.com/org/repo.git",
+      "git@github.com:org/repo.git",
+      "file:///tmp/repo.git",
+    ]) {
+      assert.deepEqual(await validateSelfUpdateSource(gitUrl), {
+        kind: "git_url",
+        value: gitUrl,
+      });
+    }
+
+    for (const bad of [
+      "",
+      "   ",
+      "-o",
+      "--upload-pack=evil",
+      "http://example.com/repo.git",
+      "https://example.com/repo with space.git",
+      "https://example.com/repo\n.git",
+      filePath,
+      path.join(dir, "does-not-exist"),
+    ]) {
+      await assert.rejects(
+        () => validateSelfUpdateSource(bad),
+        `Expected source to be rejected: ${JSON.stringify(bad)}`
+      );
+    }
+  });
+
+  it("validates bundle text statically", () => {
+    assert.doesNotThrow(() =>
+      validateBundleText(VALID_BUNDLE_V2, Buffer.byteLength(VALID_BUNDLE_V2, "utf8"))
+    );
+    assert.throws(() => validateBundleText("", 0));
+    assert.throws(() => validateBundleText(VALID_BUNDLE_V2, MAX_BUNDLE_BYTES + 1));
+    assert.throws(() => validateBundleText("console.log('no shebang')\n", 30));
+    assert.throws(() =>
+      validateBundleText('#!/usr/bin/env node\nimport evil from "left-pad";\n', 60)
+    );
+    assert.throws(() =>
+      validateBundleText('#!/usr/bin/env node\nexport { x } from "./local.js";\n', 60)
+    );
+    assert.throws(() =>
+      validateBundleText('#!/usr/bin/env node\nconst m = await import("undici");\n', 60)
+    );
+    assert.throws(() =>
+      validateBundleText('#!/usr/bin/env node\nconst fs = require("fs");\n', 60)
+    );
+  });
+});
+
+describe("runSelfUpdate", () => {
+  it("updates allowlisted files, merges fenced rules, syncs/prunes skills, preserves user data, and is idempotent", async () => {
+    const upstream = await createUpstreamFixture();
+    const ws = await createWorkspaceFixture({ bundleMode: 0o644 });
+
+    const res = await runSelfUpdate({
+      workspaceDir: ws.dir,
+      source: upstream,
+      ref: "main",
+    });
+
+    assert.equal(res.source, path.resolve(upstream));
+    assert.equal(res.ref, "main");
+    assert.equal(res.dryRun, false);
+    assert.equal(res.skipWorkflows, false);
+    assert.equal(res.fromVersion, "0.1.0");
+    assert.equal(res.toVersion, "0.2.0");
+    assert.equal(res.changed, true);
+    assert.deepEqual(res.skippedWorkflows, []);
+
+    assert.ok(res.updated.includes(".perry/bin/perry.mjs"));
+    assert.ok(res.updated.includes(".perry/version.json"));
+    assert.ok(res.updated.includes("AGENTS.md"));
+    assert.ok(res.updated.includes("CLAUDE.md"));
+    assert.ok(res.updated.includes(".github/workflows/perry-automerge.yml"));
+    assert.ok(res.updated.includes(".github/workflows/perry-update.yml"));
+    for (const root of [".agents/skills", ".claude/skills", ".codex/skills"]) {
+      assert.ok(res.updated.includes(`${root}/perry-briefing/SKILL.md`));
+      assert.ok(res.updated.includes(`${root}/perry-watchers/SKILL.md`));
+      assert.ok(res.removed.includes(`${root}/perry-obsolete`));
+      assert.equal(await exists(path.join(ws.dir, root, "perry-obsolete")), false);
+      assert.equal(
+        await exists(path.join(ws.dir, root, "perry-briefing", "old-helper.md")),
+        false
+      );
+      assert.equal(
+        await readFile(path.join(ws.dir, root, "perry-briefing", "SKILL.md"), "utf8"),
+        "# perry-briefing v2\n"
+      );
+      assert.equal(
+        await readFile(path.join(ws.dir, root, "perry-watchers", "SKILL.md"), "utf8"),
+        "# perry-watchers v2\n"
+      );
+      assert.equal(
+        await readFile(path.join(ws.dir, root, "my-custom-skill", "SKILL.md"), "utf8"),
+        ws.customSkillBytes
+      );
+    }
+
+    assert.equal(
+      await readFile(path.join(ws.dir, ".perry", "bin", "perry.mjs"), "utf8"),
+      VALID_BUNDLE_V2
+    );
+    if (process.platform !== "win32") {
+      const bundleStat = await stat(path.join(ws.dir, ".perry", "bin", "perry.mjs"));
+      assert.equal(bundleStat.mode & 0o777, 0o755);
+    }
+
+    assert.equal(
+      await readFile(path.join(ws.dir, "AGENTS.md"), "utf8"),
+      `# My Personal Notes Above\nKeep me byte-identical.\n\n${fenced(RULE_BODY_V2)}\n# My Personal Notes Below\nStill mine!\n`
+    );
+    assert.equal(
+      await readFile(path.join(ws.dir, "CLAUDE.md"), "utf8"),
+      `User intro.\n\n${fenced(RULE_BODY_V2)}Footer note.\n`
+    );
+
+    assert.equal(
+      await readFile(path.join(ws.dir, "vault", "events", "task", "t1", "1-deadbeef.enc"), "utf8"),
+      ws.vaultBytes
+    );
+    assert.equal(await readFile(path.join(ws.dir, ".mcp.json"), "utf8"), ws.mcpBytes);
+    assert.equal(await readFile(path.join(ws.dir, ".gitignore"), "utf8"), ws.gitignoreBytes);
+    assert.equal(await readFile(path.join(ws.dir, "README.md"), "utf8"), ws.readmeBytes);
+    assert.equal(
+      await readFile(path.join(ws.dir, ".github", "workflows", "my-ci.yml"), "utf8"),
+      ws.customCiBytes
+    );
+
+    const second = await runSelfUpdate({
+      workspaceDir: ws.dir,
+      source: upstream,
+      ref: "main",
+    });
+    assert.equal(second.changed, false);
+    assert.deepEqual(second.updated, []);
+    assert.deepEqual(second.removed, []);
+    assert.deepEqual(second.skippedWorkflows, []);
+    assert.equal(second.fromVersion, "0.2.0");
+    assert.equal(second.toVersion, "0.2.0");
+  });
+
+  it("supports dryRun without touching disk", async () => {
+    const upstream = await createUpstreamFixture();
+    const ws = await createWorkspaceFixture();
+    const before = await snapshotDir(ws.dir);
+
+    const res = await runSelfUpdate({
+      workspaceDir: ws.dir,
+      source: upstream,
+      dryRun: true,
+    });
+
+    assert.equal(res.dryRun, true);
+    assert.equal(res.changed, true);
+    assert.ok(res.updated.includes(".perry/bin/perry.mjs"));
+    assert.ok(res.removed.includes(".agents/skills/perry-obsolete"));
+
+    const after = await snapshotDir(ws.dir);
+    assert.deepEqual(after, before);
+  });
+
+  it("supports skipWorkflows and reports only differing or missing managed workflows", async () => {
+    const upstream = await createUpstreamFixture();
+    const ws = await createWorkspaceFixture({
+      automergeYml: "name: Perry Vault Automerge v2\n",
+      updateYml: null,
+    });
+
+    const res = await runSelfUpdate({
+      workspaceDir: ws.dir,
+      source: upstream,
+      skipWorkflows: true,
+    });
+
+    assert.equal(res.skipWorkflows, true);
+    assert.equal(res.changed, true);
+    assert.deepEqual(res.skippedWorkflows, ["perry-update.yml"]);
+    assert.equal(
+      res.updated.some((p) => p.startsWith(".github/workflows/")),
+      false
+    );
+    assert.equal(await exists(path.join(ws.dir, ".github", "workflows", "perry-update.yml")), false);
+  });
+
+  it("clones and updates cleanly from a local bare git repository via file:// URL", async () => {
+    const workSrc = await createUpstreamFixture();
+    const bareRepo = await makeTempDir("perry-bare-repo-");
+    await execFileAsync("git", ["init", "--bare", "--initial-branch=main", bareRepo]);
+    await execFileAsync("git", ["-C", workSrc, "init", "--initial-branch=main"]);
+    await execFileAsync("git", ["-C", workSrc, "config", "user.name", "Test User"]);
+    await execFileAsync("git", ["-C", workSrc, "config", "user.email", "test@example.com"]);
+    await execFileAsync("git", ["-C", workSrc, "add", "-A"]);
+    await execFileAsync("git", ["-C", workSrc, "commit", "-m", "fixture"]);
+    await execFileAsync("git", ["-C", workSrc, "remote", "add", "origin", bareRepo]);
+    await execFileAsync("git", ["-C", workSrc, "push", "origin", "main"]);
+
+    const ws = await createWorkspaceFixture();
+    const fileUrl = `file://${bareRepo}`;
+    const res = await runSelfUpdate({
+      workspaceDir: ws.dir,
+      source: fileUrl,
+      ref: "main",
+    });
+
+    assert.equal(res.source, fileUrl);
+    assert.equal(res.ref, "main");
+    assert.equal(res.changed, true);
+    assert.equal(
+      await readFile(path.join(ws.dir, ".perry", "bin", "perry.mjs"), "utf8"),
+      VALID_BUNDLE_V2
+    );
+  });
+
+  it("fails closed before writing any workspace file when upstream or destination validation fails", async () => {
+    const cases: Array<{
+      name: string;
+      setup: () => Promise<{ upstream: string; wsDir: string }>;
+    }> = [
+      {
+        name: "non-node static import",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            bundle: '#!/usr/bin/env node\nimport x from "evil-pkg";\n',
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "non-node dynamic import",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            bundle: '#!/usr/bin/env node\nawait import("evil-pkg");\n',
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "non-node require import",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            bundle: '#!/usr/bin/env node\nconst e = require("evil-pkg");\n',
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "missing shebang",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            bundle: 'import fs from "node:fs";\n',
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "oversized bundle (> 10 MiB)",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            bundle: `#!/usr/bin/env node\n// ${"a".repeat(MAX_BUNDLE_BYTES + 16)}\n`,
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "invalid version.json schema_ver",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            versionJson: JSON.stringify({ name: "perry-agent", version: "0.2.0", schema_ver: 2 }),
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "invalid version.json name",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            versionJson: JSON.stringify({ name: "other-agent", version: "0.2.0", schema_ver: 1 }),
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "upstream AGENTS.md >= 4000 bytes",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            agentsMd: fenced("x".repeat(4000)),
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "malformed upstream AGENTS.md fence",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            agentsMd: `${FENCE_START}\nMissing end marker\n`,
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "malformed existing workspace AGENTS.md fence",
+        setup: async () => ({
+          upstream: await createUpstreamFixture(),
+          wsDir: (
+            await createWorkspaceFixture({
+              agentsMd: `# Notes\n${FENCE_START}\nbroken fence without end\n`,
+            })
+          ).dir,
+        }),
+      },
+      {
+        name: "missing upstream perry-update.yml",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({ updateYml: null }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "symlinked upstream perry.mjs",
+        setup: async () => {
+          const upstream = await createUpstreamFixture();
+          const outside = await makeTempDir("perry-outside-");
+          const outsideBundle = path.join(outside, "perry.mjs");
+          await writeText(outsideBundle, VALID_BUNDLE_V2, 0o755);
+          await rm(path.join(upstream, ".perry", "bin", "perry.mjs"));
+          await symlink(outsideBundle, path.join(upstream, ".perry", "bin", "perry.mjs"));
+          return { upstream, wsDir: (await createWorkspaceFixture()).dir };
+        },
+      },
+      {
+        name: "symlinked upstream skill file",
+        setup: async () => {
+          const upstream = await createUpstreamFixture();
+          const outside = await makeTempDir("perry-outside-skill-");
+          const outsideSkill = path.join(outside, "SKILL.md");
+          await writeText(outsideSkill, "# secret\n");
+          const target = path.join(upstream, ".claude", "skills", "perry-briefing", "SKILL.md");
+          await rm(target);
+          await symlink(outsideSkill, target);
+          return { upstream, wsDir: (await createWorkspaceFixture()).dir };
+        },
+      },
+      {
+        name: "symlinked destination perry.mjs",
+        setup: async () => {
+          const upstream = await createUpstreamFixture();
+          const ws = await createWorkspaceFixture();
+          const outside = await makeTempDir("perry-outside-dest-");
+          const outsideTarget = path.join(outside, "target.mjs");
+          await writeText(outsideTarget, "do not touch\n");
+          await rm(path.join(ws.dir, ".perry", "bin", "perry.mjs"));
+          await symlink(outsideTarget, path.join(ws.dir, ".perry", "bin", "perry.mjs"));
+          return { upstream, wsDir: ws.dir };
+        },
+      },
+      {
+        name: "symlinked destination skill dir",
+        setup: async () => {
+          const upstream = await createUpstreamFixture();
+          const ws = await createWorkspaceFixture();
+          const outside = await makeTempDir("perry-outside-dest-skill-");
+          await writeText(path.join(outside, "SKILL.md"), "do not touch\n");
+          const target = path.join(ws.dir, ".codex", "skills", "perry-evil");
+          await symlink(outside, target);
+          return { upstream, wsDir: ws.dir };
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      const { upstream, wsDir } = await testCase.setup();
+      const before = await snapshotDir(wsDir);
+      await assert.rejects(
+        () => runSelfUpdate({ workspaceDir: wsDir, source: upstream }),
+        `Expected fail-closed error for case: ${testCase.name}`
+      );
+      const after = await snapshotDir(wsDir);
+      assert.deepEqual(
+        after,
+        before,
+        `Workspace must remain completely unchanged on failure: ${testCase.name}`
+      );
+    }
+  });
+});

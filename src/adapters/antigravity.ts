@@ -13,6 +13,7 @@ import {
   getPlatformPaths,
   isEnoent,
   loadCoreRule,
+  pathExists,
   readTextOrNull,
   resolveDefaultAssetsDir,
   resolvePerryMcpCommand,
@@ -30,6 +31,7 @@ export interface AntigravityAdapterOptions {
   perryBin?: string;
   schedule?: ScheduleConfig;
   timezone?: string;
+  preserveExistingSidecars?: boolean;
   dryRun?: boolean;
 }
 
@@ -150,6 +152,9 @@ export async function installAntigravity(
       "sidecar.json"
     );
     assertInsideDir(paths.antigravitySidecarsDir, sidecarPath);
+    if (opts?.preserveExistingSidecars && (await pathExists(sidecarPath))) {
+      continue;
+    }
     const sidecar = generateAntigravitySidecar(ritual, schedule, timezone);
     sidecarWrites.push({
       targetPath: sidecarPath,

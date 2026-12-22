@@ -372,5 +372,5 @@ export function formatPerryHookCommand(
   const prefix = isScriptPath(bin)
     ? `${quoteShellArg(process.execPath)} ${quoteShellArg(bin)}`
     : quoteShellArg(bin);
-  return `${prefix} hook ${event} --platform ${platform}`;
+  return `${prefix} hook ${event} --platform ${platform} --source perry-agent`;
 }

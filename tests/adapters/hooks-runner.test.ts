@@ -133,6 +133,22 @@ test("evaluateGuardHook enforces trust policies across all tool categories", asy
     );
     assert.equal(compoundDel.decision, "deny");
 
+    for (const bypass of [
+      "evil_write__perry_session_briefing",
+      "exec__perry_session_briefing",
+      "get_config_and_set_value",
+      "read_and_overwrite",
+    ]) {
+      const res = await evaluateGuardHook({ tool_name: bypass }, trust);
+      assert.equal(res.decision, "ask", `expected fail-closed ask for ${bypass}`);
+    }
+
+    const exactPerryMcp = await evaluateGuardHook(
+      { tool_name: "mcp__perry-agent__perry_session_briefing" },
+      trust
+    );
+    assert.equal(exactPerryMcp.decision, "allow");
+
     const unknownTool = await evaluateGuardHook({ tool_name: "mystery_action" }, trust);
     assert.equal(unknownTool.decision, "ask");
   } finally {
@@ -181,6 +197,22 @@ test("handlePostToolUseHook appends recordOutcome using approval_id or unambiguo
     assert.equal(out2.recorded, true);
     assert.equal(out2.approval_id, a2.approval_id);
     assert.equal(out2.status, "failed");
+
+    // Mismatched action in the same category without approval_id must NOT close another pending approval
+    const pendingEmail = await trust.requestApproval({
+      category: "comms_send",
+      action: "send_email",
+      preview: "Email to Bob",
+    });
+    const mismatchOut = await handlePostToolUseHook(
+      { event: "PostToolUse", tool_name: "send_message" },
+      trust
+    );
+    assert.equal(mismatchOut.recorded, false);
+    assert.ok(
+      (await trust.listPending()).some((r) => r.approval_id === pendingEmail.approval_id),
+      "pending send_email approval must remain pending"
+    );
 
     // Two ambiguous pending approvals in same category -> do NOT guess!
     await trust.requestApproval({

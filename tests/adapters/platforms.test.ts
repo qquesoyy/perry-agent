@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import {
   access,
   mkdir,
@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
+import { exportEncryptedArchive } from "../../src/portability/archive.js";
 import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
 import { VaultStore } from "../../src/vault/store.js";
 import {
@@ -658,6 +659,43 @@ test("CLI supports doctor --json, domain aliases, trust safety, secret rejection
     assert.notEqual(badPlatform.exitCode, 0);
     const badEngine = await captureCli(["run-ritual", "morning", "--engine", "bogus"]);
     assert.notEqual(badEngine.exitCode, 0);
+
+    // schedule update --sidecar-enabled false and schedule record-run --fallback-used false
+    const schedEnable = await captureCli([
+      "schedule",
+      "update",
+      "--sidecar-enabled",
+      "true",
+      "--json",
+    ]);
+    assert.equal(schedEnable.exitCode, 0, schedEnable.stderr);
+    assert.equal(JSON.parse(schedEnable.stdout).sidecar_enabled, true);
+
+    const schedDisable = await captureCli([
+      "schedule",
+      "update",
+      "--sidecar-enabled",
+      "false",
+      "--json",
+    ]);
+    assert.equal(schedDisable.exitCode, 0, schedDisable.stderr);
+    assert.equal(JSON.parse(schedDisable.stdout).sidecar_enabled, false);
+
+    const runFalse = await captureCli([
+      "schedule",
+      "record-run",
+      "--ritual-type",
+      "morning",
+      "--local-date",
+      "2026-12-22",
+      "--status",
+      "completed",
+      "--fallback-used",
+      "false",
+      "--json",
+    ]);
+    assert.equal(runFalse.exitCode, 0, runFalse.stderr);
+    assert.equal(JSON.parse(runFalse.stdout).data.fallback_used, false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -702,6 +740,322 @@ test("createWorkspaceEngine hard-forces purgeSource: false when calling transcri
     });
     assert.equal(res.purged, 0);
     assert.equal(await exists(sessionFile), true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI import --merge merges into a non-empty vault and rejects conflict with --mode restore", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-import-merge-"));
+  try {
+    const srcVault = path.join(root, "src-vault");
+    const dstWorkspace = path.join(root, "dst");
+    const dstVault = path.join(dstWorkspace, "vault");
+    const archivePath = path.join(root, "backup.perry");
+    const keyStr = generateMasterKey();
+    const key = parseMasterKey(keyStr);
+
+    const sStore = new VaultStore(srcVault, key);
+    await sStore.put("task", "11111111-1111-4111-8111-111111111111", {
+      title: "From archive",
+      status: "open",
+    });
+    await exportEncryptedArchive(srcVault, key, "pass-12345", archivePath);
+
+    const dStore = new VaultStore(dstVault, key);
+    await dStore.put("task", "22222222-2222-4222-8222-222222222222", {
+      title: "Existing",
+      status: "open",
+    });
+
+    const capture = async (args: string[]) => {
+      const stdoutBuf: string[] = [];
+      const stderrBuf: string[] = [];
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.on("data", (c) => stdoutBuf.push(String(c)));
+      stderr.on("data", (c) => stderrBuf.push(String(c)));
+      const stdin = new PassThrough();
+      stdin.end();
+      const exitCode = await runCli(args, {
+        env: { ...process.env, PERRY_VAULT_KEY: keyStr, PERRY_AGENT_HOME: dstWorkspace },
+        cwd: dstWorkspace,
+        stdin,
+        stdout,
+        stderr,
+        isTTY: false,
+      });
+      return { exitCode, stdout: stdoutBuf.join(""), stderr: stderrBuf.join("") };
+    };
+
+    const conflict = await capture(["import", archivePath, "--merge", "--mode", "restore"]);
+    assert.notEqual(conflict.exitCode, 0);
+    assert.match(conflict.stderr, /conflict/i);
+
+    // Run import --merge via real CLI subprocess so piped stderr captures the OOB prompt URL cleanly.
+    const cliEntry = path.resolve(process.cwd(), "src/cli/index.ts");
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", cliEntry, "import", archivePath, "--merge", "--json"],
+      {
+        env: { ...process.env, PERRY_VAULT_KEY: keyStr, PERRY_AGENT_HOME: dstWorkspace },
+        cwd: process.cwd(),
+        stdio: ["ignore", "pipe", "pipe"],
+      }
+    );
+
+    const stdoutChunks: string[] = [];
+    const stderrChunks: string[] = [];
+    child.stdout.on("data", (c) => stdoutChunks.push(String(c)));
+
+    const promptUrl = await new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error(`timed out waiting for OOB URL; stderr=${stderrChunks.join("")}`));
+      }, 5000);
+      child.stderr.on("data", (chunk) => {
+        const text = String(chunk);
+        stderrChunks.push(text);
+        const m = /(http:\/\/127\.0\.0\.1:\d+\/\?token=[a-f0-9]+)/.exec(text);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      });
+      child.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    const u = new URL(promptUrl);
+    const resp = await fetch(promptUrl, {
+      method: "POST",
+      headers: {
+        Origin: u.origin,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        token: u.searchParams.get("token"),
+        secret: "pass-12345",
+      }),
+    });
+    assert.equal(resp.status, 200);
+
+    const exitCode = await new Promise<number | null>((resolve) => {
+      child.once("close", resolve);
+    });
+    assert.equal(exitCode, 0, stderrChunks.join(""));
+    const importRes = JSON.parse(stdoutChunks.join(""));
+    assert.equal(importRes.importedRecords, 1);
+
+    const mergedTasks = await dStore.list<{ title: string }>("task");
+    assert.equal(mergedTasks.length, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI init --init-vault handles dry-run, invalid env key, and non-TTY safely", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-init-safe-"));
+  try {
+    const assetsDir = await seedAssetsDir(root);
+    const workspaceDir = path.join(root, "ws");
+    const homeDir = path.join(root, "home");
+    await mkdir(path.join(homeDir, ".claude"), { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    const noKeychain = {
+      isAvailable: async () => false,
+      get: async () => null,
+      set: async () => {},
+      delete: async () => {},
+    };
+
+    const run = async (
+      args: string[],
+      extraEnv: Record<string, string | undefined>,
+      opts?: { isTTY?: boolean }
+    ) => {
+      const stdoutBuf: string[] = [];
+      const stderrBuf: string[] = [];
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.on("data", (c) => stdoutBuf.push(String(c)));
+      stderr.on("data", (c) => stderrBuf.push(String(c)));
+      const stdin = new PassThrough();
+      stdin.end();
+      const exitCode = await runCli(args, {
+        env: { PERRY_AGENT_HOME: workspaceDir, ...extraEnv },
+        cwd: workspaceDir,
+        homeDir,
+        stdin,
+        stdout,
+        stderr,
+        isTTY: opts?.isTTY ?? false,
+        keychain: noKeychain,
+      });
+      return { exitCode, stdout: stdoutBuf.join(""), stderr: stderrBuf.join("") };
+    };
+
+    // --dry-run must NOT generate a key or print generated message
+    const dryRes = await run(
+      ["init", "--init-vault", "--dry-run", "--assets-dir", assetsDir, "--json"],
+      {}
+    );
+    assert.equal(dryRes.exitCode, 0, dryRes.stderr);
+    assert.doesNotMatch(dryRes.stderr, /Generated a new master key/i);
+    assert.equal(await exists(path.join(workspaceDir, "vault", "manifest.json")), false);
+
+    // Invalid PERRY_VAULT_KEY must fail loudly, NOT silently generate a random key
+    const badKeyRes = await run(
+      ["init", "--init-vault", "--assets-dir", assetsDir],
+      { PERRY_VAULT_KEY: "not-a-valid-key" },
+      { isTTY: true }
+    );
+    assert.notEqual(badKeyRes.exitCode, 0);
+    assert.match(badKeyRes.stderr, /Invalid master key/i);
+    assert.equal(await exists(path.join(workspaceDir, "vault", "manifest.json")), false);
+
+    // Non-TTY without keychain must refuse instead of creating vault with a dropped key
+    const nonTtyRes = await run(
+      ["init", "--init-vault", "--assets-dir", assetsDir],
+      {},
+      { isTTY: false }
+    );
+    assert.notEqual(nonTtyRes.exitCode, 0);
+    assert.match(nonTtyRes.stderr, /keychain|non-TTY/i);
+    assert.equal(await exists(path.join(workspaceDir, "vault", "manifest.json")), false);
+
+    // --json even on TTY without keychain must refuse rather than dropping/echoing key
+    const jsonRes = await run(
+      ["init", "--init-vault", "--assets-dir", assetsDir, "--json"],
+      {},
+      { isTTY: true }
+    );
+    assert.notEqual(jsonRes.exitCode, 0);
+    assert.doesNotMatch(jsonRes.stdout, /perry_v1_/);
+    assert.equal(await exists(path.join(workspaceDir, "vault", "manifest.json")), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("installClaude and uninstallClaude are idempotent for perry.exe and custom script paths", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-claude-bins-"));
+  try {
+    const assetsDir = await seedAssetsDir(root);
+    const homeDir = path.join(root, "home");
+    await mkdir(path.join(homeDir, ".claude"), { recursive: true });
+    await writeFile(
+      path.join(homeDir, ".claude", "settings.json"),
+      JSON.stringify(
+        {
+          hooks: {
+            PreToolUse: [
+              { matcher: "Bash", hooks: [{ type: "command", command: "echo user-hook" }] },
+            ],
+          },
+        },
+        null,
+        2
+      ) + "\n",
+      "utf8"
+    );
+
+    for (const perryBin of ["C:\\Tools\\perry.exe", "/opt/custom/my-helper.mjs"]) {
+      await installClaude({ homeDir, assetsDir, perryBin });
+      await installClaude({ homeDir, assetsDir, perryBin });
+      const installed = JSON.parse(
+        await readFile(path.join(homeDir, ".claude", "settings.json"), "utf8")
+      );
+      assert.equal(installed.hooks.PreToolUse.length, 2, `duplicate hook for ${perryBin}`);
+      assert.equal(installed.hooks.PostToolUse.length, 1, `duplicate post hook for ${perryBin}`);
+
+      await uninstallClaude({ homeDir });
+      const removed = JSON.parse(
+        await readFile(path.join(homeDir, ".claude", "settings.json"), "utf8")
+      );
+      assert.equal(removed.hooks.PreToolUse.length, 1, `leftover hook for ${perryBin}`);
+      assert.equal(removed.hooks.PreToolUse[0].matcher, "Bash");
+      assert.equal(removed.hooks.PostToolUse, undefined);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runUpgrade preserves custom sidecar.json schedule and timezone with or without vault key", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-upgrade-sidecar-"));
+  try {
+    const assetsDir = await seedAssetsDir(root);
+    const workspaceDir = path.join(root, "ws");
+    const homeDir = path.join(root, "home");
+    await mkdir(path.join(homeDir, ".gemini", "config"), { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    const keyStr = generateMasterKey();
+    const keyBuf = parseMasterKey(keyStr);
+    const store = new VaultStore(path.join(workspaceDir, "vault"), keyBuf);
+    await store.put("profile", "default", { timezone: "Asia/Tokyo" }, { mergeFields: true });
+    await store.put(
+      "schedule",
+      "default",
+      {
+        timezone: "UTC",
+        morning_time: "06:15",
+        evening_time: "21:45",
+        weekly_day: 3,
+        weekly_time: "17:00",
+        quiet_hours_start: "23:00",
+        quiet_hours_end: "06:00",
+        max_notifications_per_hour: 2,
+        enabled_rituals: ["morning"],
+        approved_background_connectors: [],
+        sidecar_enabled: false,
+      },
+      { mergeFields: false }
+    );
+
+    const noKeychain = {
+      isAvailable: async () => false,
+      get: async () => null,
+      set: async () => {},
+      delete: async () => {},
+    };
+
+    // Upgrade WITH key reads vault schedule + profile timezone.
+    await runUpgrade({
+      homeDir,
+      workspaceDir,
+      assetsDir,
+      perryBin: "/usr/local/bin/perry",
+      env: { PERRY_VAULT_KEY: keyStr },
+      keychain: noKeychain,
+    });
+
+    const morningSidecarPath = path.join(
+      homeDir,
+      ".gemini",
+      "config",
+      "sidecars",
+      "perry-agent-morning",
+      "sidecar.json"
+    );
+    const afterWithKey = JSON.parse(await readFile(morningSidecarPath, "utf8"));
+    assert.equal(afterWithKey.args[0], "CRON_TZ=Asia/Tokyo 15 6 * * *");
+
+    // Upgrade WITHOUT key must NOT overwrite existing custom sidecar.json with UTC defaults.
+    await runUpgrade({
+      homeDir,
+      workspaceDir,
+      assetsDir,
+      perryBin: "/usr/local/bin/perry",
+      env: {},
+      keychain: noKeychain,
+    });
+    const afterWithoutKey = JSON.parse(await readFile(morningSidecarPath, "utf8"));
+    assert.equal(afterWithoutKey.args[0], "CRON_TZ=Asia/Tokyo 15 6 * * *");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

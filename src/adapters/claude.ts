@@ -16,6 +16,9 @@ import {
 
 const PERRY_CLAUDE_HOOK_REGEX =
   /\bhook\s+(?:pre|post)-tool-use\s+--platform\s+claude(?:\s|$)/;
+const PERRY_SOURCE_TAG_REGEX = /--source\s+perry-agent(?:\s|$)/;
+const PERRY_BIN_NAME_REGEX =
+  /perry(?:-agent)?(?:\.(?:exe|cmd|bat|m?js|cjs|js|ts))?["']?\s+hook\s+/i;
 
 export interface ClaudeAdapterOptions {
   homeDir?: string;
@@ -57,9 +60,9 @@ function isPerryClaudeHook(hook: unknown): boolean {
   if (!isPlainObject(hook)) return false;
   const command = hook.command;
   if (typeof command !== "string") return false;
+  if (!PERRY_CLAUDE_HOOK_REGEX.test(command)) return false;
   return (
-    PERRY_CLAUDE_HOOK_REGEX.test(command) &&
-    /perry(?:-agent)?(?:\.(?:m?js|cjs|js|ts))?["']?\s+hook\s+/i.test(command)
+    PERRY_SOURCE_TAG_REGEX.test(command) || PERRY_BIN_NAME_REGEX.test(command)
   );
 }
 

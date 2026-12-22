@@ -108,6 +108,29 @@ const MUTATING_TOKENS = new Set([
   "run",
   "push",
   "drop",
+  "set",
+  "edit",
+  "modify",
+  "save",
+  "add",
+  "append",
+  "overwrite",
+  "merge",
+  "publish",
+  "share",
+  "invite",
+  "grant",
+  "approve",
+  "deploy",
+  "install",
+  "reset",
+  "wipe",
+  "clear",
+  "transfer",
+  "archive",
+  "and",
+  "or",
+  "then",
 ]);
 
 function splitIdentifierTokens(name: string): string[] {
@@ -200,7 +223,10 @@ export function classifyToolCategory(toolName: string): TrustCategory | null {
     return "file_organize";
   }
 
-  if (actionSeg === "perry_session_briefing") {
+  const isExactPerryBriefing =
+    normalized === "perry_session_briefing" ||
+    /^mcp__perry[-_]agent__perry_session_briefing$/i.test(normalized);
+  if (isExactPerryBriefing) {
     return "read_only";
   }
 
@@ -311,18 +337,14 @@ export async function handlePostToolUseHook(
     return { recorded: false };
   }
 
-  // Only match implicitly when unambiguous; never resolve the wrong pending approval.
+  // Only match implicitly when the exact action matches a single pending approval;
+  // never close a different action in the same category.
   const actionSeg = getActionSegment(toolName);
   const exactActionMatches = pending.filter(
     (rec) => rec.action.toLowerCase() === actionSeg || rec.action.toLowerCase() === toolName.toLowerCase()
   );
 
-  const target =
-    exactActionMatches.length === 1
-      ? exactActionMatches[0]
-      : pending.length === 1
-        ? pending[0]
-        : null;
+  const target = exactActionMatches.length === 1 ? exactActionMatches[0] : null;
 
   if (!target) {
     return { recorded: false };

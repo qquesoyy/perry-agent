@@ -2,6 +2,8 @@ import { copyFile, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readProfileTimezone, readScheduleConfig } from "../proactive/runner.js";
+import type { ScheduleConfig } from "../types.js";
 import { verifyKeyCheck } from "../vault/crypto.js";
 import {
   resolveMasterKey,
@@ -31,6 +33,9 @@ export interface InitOptions {
   dryRun?: boolean;
   initVault?: boolean;
   key?: Buffer;
+  schedule?: ScheduleConfig;
+  timezone?: string;
+  preserveExistingSidecars?: boolean;
 }
 
 export interface InitResult {
@@ -80,6 +85,9 @@ export interface UpgradeOptions {
   assetsDir?: string;
   bundleSourcePath?: string;
   perryBin?: string;
+  env?: NodeJS.ProcessEnv;
+  socketPath?: string;
+  keychain?: KeychainBackend;
   dryRun?: boolean;
 }
 
@@ -170,7 +178,12 @@ export async function runInit(opts?: InitOptions): Promise<InitResult> {
 
   for (const platform of targetPlatforms) {
     if (platform === "antigravity") {
-      const res = await installAntigravity(adapterOpts);
+      const res = await installAntigravity({
+        ...adapterOpts,
+        schedule: opts?.schedule,
+        timezone: opts?.timezone,
+        preserveExistingSidecars: opts?.preserveExistingSidecars,
+      });
       files.push(...res.files);
       installed.push("antigravity");
     } else if (platform === "claude") {
@@ -337,11 +350,48 @@ export async function runUpgrade(opts?: UpgradeOptions): Promise<UpgradeResult> 
     bundlePath = targetBundle;
   }
 
+  let schedule: ScheduleConfig | undefined;
+  let timezone: string | undefined;
+  let preserveExistingSidecars = false;
+
+  const vaultDir = path.join(workspaceDir, "vault");
+  const hasVault =
+    (await pathExists(path.join(vaultDir, "manifest.json"))) &&
+    (await pathExists(path.join(vaultDir, "keycheck.enc")));
+
+  if (hasVault) {
+    let resolvedKey: Buffer | null = null;
+    try {
+      const resolved = await resolveMasterKey({
+        env: opts?.env,
+        socketPath: opts?.socketPath,
+        keychain: opts?.keychain,
+      });
+      resolvedKey = resolved.key;
+      const store = new VaultStore(vaultDir, resolvedKey);
+      const [vaultSchedule, profileTz] = await Promise.all([
+        readScheduleConfig(store),
+        readProfileTimezone(store),
+      ]);
+      schedule = vaultSchedule;
+      timezone = profileTz?.trim() || vaultSchedule.timezone;
+    } catch {
+      preserveExistingSidecars = true;
+    } finally {
+      resolvedKey?.fill(0);
+    }
+  } else {
+    preserveExistingSidecars = true;
+  }
+
   const initRes = await runInit({
     homeDir,
     workspaceDir,
     assetsDir: opts?.assetsDir,
     perryBin: opts?.perryBin ?? bundlePath,
+    schedule,
+    timezone,
+    preserveExistingSidecars,
     dryRun: opts?.dryRun,
   });
 

@@ -50,6 +50,7 @@ import {
 import { generateMasterKey, parseMasterKey, verifyKeyCheck } from "../vault/crypto.js";
 import { syncWorkspaceRepo } from "../vault/git-sync.js";
 import {
+  createPlatformKeychain,
   resolveMasterKey,
   type KeySource,
   type KeychainBackend,
@@ -80,6 +81,10 @@ const BOOLEAN_FLAGS = new Set([
   "init-vault",
   "no-push",
   "no-pull",
+  "merge",
+]);
+
+const OPTIONAL_BOOLEAN_FLAGS = new Set([
   "sidecar-enabled",
   "fallback-used",
 ]);
@@ -161,6 +166,16 @@ function parseArgs(argv: string[]): ParsedArgs {
       setFlag(key, true);
       continue;
     }
+    if (OPTIONAL_BOOLEAN_FLAGS.has(key)) {
+      const next = argv[i + 1];
+      if (next === "true" || next === "false") {
+        setFlag(key, next);
+        i += 1;
+      } else {
+        setFlag(key, true);
+      }
+      continue;
+    }
     const next = argv[i + 1];
     if (next !== undefined && !next.startsWith("--")) {
       setFlag(key, next);
@@ -202,6 +217,16 @@ function getBoolFlag(parsed: ParsedArgs, name: string): boolean {
   const val = parsed.flags.get(name);
   if (val === true || val === "true" || val === "1") return true;
   return false;
+}
+
+function getOptionalBoolFlag(parsed: ParsedArgs, name: string): boolean | undefined {
+  if (!parsed.flags.has(name)) return undefined;
+  const val = parsed.flags.get(name);
+  if (val === true || val === "true" || val === "1") return true;
+  if (val === false || val === "false" || val === "0") return false;
+  throw new Error(
+    `Invalid boolean value for --${name}: "${String(val)}". Expected true or false.`
+  );
 }
 
 function getNumberFlag(parsed: ParsedArgs, name: string): number | undefined {
@@ -461,9 +486,11 @@ export async function runCli(
       }
       const platforms = platformsRaw as PlatformName[] | undefined;
       const shouldInitVault = getBoolFlag(parsed, "init-vault");
+      const dryRun = getBoolFlag(parsed, "dry-run");
       let keyBuf: Buffer | undefined;
       let generatedKey: string | undefined;
-      if (shouldInitVault) {
+      let storedInKeychain = false;
+      if (shouldInitVault && !dryRun) {
         try {
           const existing = await resolveMasterKey({
             env,
@@ -471,9 +498,29 @@ export async function runCli(
             keychain: runtime?.keychain,
           });
           keyBuf = existing.key;
-        } catch {
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (!message.startsWith("No perry-agent master key found.")) {
+            throw err;
+          }
           generatedKey = generateMasterKey();
           keyBuf = parseMasterKey(generatedKey);
+          const keychain = runtime?.keychain ?? createPlatformKeychain();
+          if (await keychain.isAvailable()) {
+            try {
+              await keychain.set(generatedKey);
+              storedInKeychain = true;
+            } catch {
+              storedInKeychain = false;
+            }
+          }
+          if (!storedInKeychain && (!isTTY || wantJson)) {
+            keyBuf.fill(0);
+            keyBuf = undefined;
+            throw new Error(
+              "Refusing to initialize vault with a newly generated key because OS keychain is unavailable and the key cannot be safely displayed in non-TTY or --json mode. Configure PERRY_VAULT_KEY or OS keychain and retry."
+            );
+          }
         }
       }
       try {
@@ -483,17 +530,18 @@ export async function runCli(
           assetsDir: getStringFlag(parsed, "assets-dir"),
           perryBin: getStringFlag(parsed, "perry-bin"),
           platforms,
-          dryRun: getBoolFlag(parsed, "dry-run"),
+          dryRun,
           initVault: shouldInitVault,
           key: keyBuf,
         });
-        if (generatedKey) {
+        if (generatedKey && storedInKeychain) {
           stderr.write(
-            "Generated a new master key. Save it securely in your password manager/keychain (not echoed here in JSON mode).\n"
+            "Generated a new master key and stored it in OS keychain.\n"
           );
-          if (!wantJson && isTTY) {
-            stderr.write(`Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}\n`);
-          }
+        } else if (generatedKey && !wantJson && isTTY) {
+          stderr.write(
+            `Generated a new master key. Save it securely in your password manager/keychain.\nStore this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}\n`
+          );
         }
         emit("init", res);
         return 0;
@@ -509,6 +557,9 @@ export async function runCli(
         assetsDir: getStringFlag(parsed, "assets-dir"),
         bundleSourcePath: getStringFlag(parsed, "bundle"),
         perryBin: getStringFlag(parsed, "perry-bin"),
+        env,
+        socketPath: runtime?.socketPath,
+        keychain: runtime?.keychain,
         dryRun: getBoolFlag(parsed, "dry-run"),
       });
       emit("upgrade", res);
@@ -689,8 +740,13 @@ export async function runCli(
 
     if (canonicalCmd === "import") {
       const inPath = parsed.positionals[1] ?? getStringFlag(parsed, "in");
-      if (!inPath) throw new Error("Usage: perry import <in.perry> [--mode restore|merge]");
-      const modeRaw = getStringFlag(parsed, "mode") ?? "restore";
+      if (!inPath) throw new Error("Usage: perry import <in.perry> [--merge|--mode restore|merge]");
+      const mergeFlag = getBoolFlag(parsed, "merge");
+      const modeFlag = getStringFlag(parsed, "mode");
+      if (mergeFlag && modeFlag === "restore") {
+        throw new Error("Conflicting flags: cannot combine --merge with --mode restore.");
+      }
+      const modeRaw = mergeFlag ? "merge" : (modeFlag ?? "restore");
       if (modeRaw !== "restore" && modeRaw !== "merge") {
         throw new Error(`Invalid import mode "${modeRaw}". Expected restore or merge.`);
       }
@@ -1400,14 +1456,16 @@ export async function runCli(
         if (maxPerHour !== undefined) patch.max_notifications_per_hour = maxPerHour;
         if (enabledRaw !== undefined) patch.enabled_rituals = enabledRaw;
         if (connectorsRaw !== undefined) patch.approved_background_connectors = connectorsRaw;
-        if (parsed.flags.has("sidecar-enabled")) {
-          patch.sidecar_enabled = getBoolFlag(parsed, "sidecar-enabled");
+        const sidecarEnabled = getOptionalBoolFlag(parsed, "sidecar-enabled");
+        if (sidecarEnabled !== undefined) {
+          patch.sidecar_enabled = sidecarEnabled;
         }
         emit("schedule", await engine.schedule.update(patch));
         return 0;
       }
       if (sub === "record_run") {
         const d = parseJsonFlag(parsed);
+        const fallbackUsed = getOptionalBoolFlag(parsed, "fallback-used");
         emit(
           "schedule",
           await engine.schedule.record_run({
@@ -1419,9 +1477,10 @@ export async function runCli(
             delivered_via:
               getStringFlag(parsed, "delivered-via") ??
               (d.delivered_via as string | undefined),
-            fallback_used: parsed.flags.has("fallback-used")
-              ? getBoolFlag(parsed, "fallback-used")
-              : (d.fallback_used as boolean | undefined),
+            fallback_used:
+              fallbackUsed !== undefined
+                ? fallbackUsed
+                : (d.fallback_used as boolean | undefined),
             ran_at: getStringFlag(parsed, "ran-at") ?? (d.ran_at as string | undefined),
           })
         );

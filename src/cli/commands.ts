@@ -15,6 +15,12 @@ import {
   runUpgrade,
   type PlatformName,
 } from "../adapters/installer.js";
+import {
+  DEFAULT_SELF_UPDATE_REF,
+  DEFAULT_SELF_UPDATE_SOURCE,
+  runSelfUpdate,
+  type SelfUpdateResult,
+} from "../adapters/self-update.js";
 import { PerryEngine } from "../core/engine.js";
 import {
   DEFAULT_TRUST_POLICIES,
@@ -110,6 +116,7 @@ const BOOLEAN_FLAGS = new Set([
   "enabled-only",
   "event-only",
   "include-event-covered",
+  "skip-workflows",
 ]);
 
 const VAULT_COMMANDS = new Set([
@@ -792,6 +799,7 @@ Runtime & admin commands:
   run-ritual <ritual>              Execute a proactive ritual with dedup
   hook <pre-tool-use|post-tool-use> [--platform claude|antigravity]
   upgrade                          Refresh vendored bundle, rules, and skills
+  self-update [--source <url|dir>] [--ref <ref>] [--dry-run] [--skip-workflows] [--json]  (alias: update)
   uninstall                        Remove platform adapters (keeps vault/)
 `;
 
@@ -825,6 +833,20 @@ function formatHuman(command: string, result: unknown): string {
       `Schedules: configured=${d.schedules.configured} (${d.schedules.artifacts.length} OS artifacts, ${d.schedules.sidecars.length} sidecars)`,
       "",
     ].join("\n");
+  }
+  if (command === "self_update" && result && typeof result === "object") {
+    const r = result as SelfUpdateResult;
+    const prefix = r.dryRun ? "[dry-run] " : "";
+    const versionRange = `${r.fromVersion ?? "unknown"} -> ${r.toVersion}`;
+    const lines = [
+      r.changed
+        ? `${prefix}${r.dryRun ? "Would update" : "Updated"} workspace (${versionRange}): ${r.updated.length} updated, ${r.removed.length} removed`
+        : `${prefix}Already up to date (${versionRange})`,
+    ];
+    if (r.skippedWorkflows.length > 0) {
+      lines.push(`Skipped workflows: ${r.skippedWorkflows.join(", ")}`);
+    }
+    return `${redactSecrets(lines.join("\n"))}\n`;
   }
   return `${JSON.stringify(result, null, 2)}\n`;
 }
@@ -1033,6 +1055,28 @@ export async function runCli(
         dryRun: getBoolFlag(parsed, "dry-run"),
       });
       emit("upgrade", res);
+      return 0;
+    }
+
+    if (canonicalCmd === "self_update" || canonicalCmd === "update") {
+      const readOptionalNonEmptyFlag = (name: "source" | "ref"): string | undefined => {
+        if (!parsed.flags.has(name)) return undefined;
+        const raw = parsed.flags.get(name);
+        if (typeof raw !== "string" || raw.trim().length === 0) {
+          throw new Error(`Invalid --${name} value: expected a non-empty string.`);
+        }
+        return raw;
+      };
+      const source = readOptionalNonEmptyFlag("source") ?? DEFAULT_SELF_UPDATE_SOURCE;
+      const ref = readOptionalNonEmptyFlag("ref") ?? DEFAULT_SELF_UPDATE_REF;
+      const res = await runSelfUpdate({
+        workspaceDir,
+        source,
+        ref,
+        dryRun: getBoolFlag(parsed, "dry-run"),
+        skipWorkflows: getBoolFlag(parsed, "skip-workflows"),
+      });
+      emit("self_update", res);
       return 0;
     }
 

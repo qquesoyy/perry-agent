@@ -2792,3 +2792,345 @@ test("CLI watchers rejects empty render-setup --id, checks payments before --int
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("CLI self-update (alias update) works without vault key, validates flags, redacts secrets, and adds no MCP tool", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-cli-self-update-"));
+  try {
+    const fixtureDir = path.join(root, "upstream");
+    const wsDir = path.join(root, "workspace");
+
+    const writeFixtureFile = async (base: string, rel: string, content: string) => {
+      const full = path.join(base, rel);
+      await mkdir(path.dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    };
+
+    const fenced = (body: string) => `${FENCE_START}\n${body}\n${FENCE_END}\n`;
+    const bundleV2 = `#!/usr/bin/env node\nimport path from "node:path";\nexport const V = path.sep;\n`;
+    const bundleV1 = `#!/usr/bin/env node\nexport const V = "old";\n`;
+
+    // Seed upstream template fixture
+    await writeFixtureFile(fixtureDir, ".perry/bin/perry.mjs", bundleV2);
+    await writeFixtureFile(
+      fixtureDir,
+      ".perry/version.json",
+      JSON.stringify({ name: "perry-agent", version: "0.2.0", schema_ver: 1 }) + "\n"
+    );
+    await writeFixtureFile(fixtureDir, "AGENTS.md", fenced("# Perry v2 rules"));
+    await writeFixtureFile(fixtureDir, "CLAUDE.md", fenced("# Perry v2 rules"));
+    for (const skillRoot of [".agents/skills", ".claude/skills", ".codex/skills"]) {
+      await writeFixtureFile(
+        fixtureDir,
+        `${skillRoot}/perry-briefing/SKILL.md`,
+        "---\nname: perry-briefing\n---\nv2\n"
+      );
+    }
+    await writeFixtureFile(
+      fixtureDir,
+      ".github/workflows/perry-automerge.yml",
+      "name: automerge v2\n"
+    );
+    await writeFixtureFile(
+      fixtureDir,
+      ".github/workflows/perry-update.yml",
+      "name: update v2\n"
+    );
+
+    // Seed workspace fixture simulating an older my-perry checkout
+    await writeFixtureFile(wsDir, ".perry/bin/perry.mjs", bundleV1);
+    await writeFixtureFile(
+      wsDir,
+      ".perry/version.json",
+      JSON.stringify({ name: "perry-agent", version: "0.1.0", schema_ver: 1 }) + "\n"
+    );
+    await writeFixtureFile(
+      wsDir,
+      "AGENTS.md",
+      `User top\n${FENCE_START}\n# Perry v1 rules\n${FENCE_END}\nUser bottom\n`
+    );
+    await writeFixtureFile(wsDir, "CLAUDE.md", fenced("# Perry v1 rules"));
+    for (const skillRoot of [".agents/skills", ".claude/skills", ".codex/skills"]) {
+      await writeFixtureFile(
+        wsDir,
+        `${skillRoot}/perry-old/SKILL.md`,
+        "---\nname: perry-old\n---\nold\n"
+      );
+    }
+    const oldAutomerge = "name: automerge v1\n";
+    await writeFixtureFile(wsDir, ".github/workflows/perry-automerge.yml", oldAutomerge);
+
+    let keychainQueried = false;
+    const capture = async (
+      args: string[],
+      opts?: { env?: NodeJS.ProcessEnv; stdin?: string }
+    ) => {
+      const stdoutBuf: string[] = [];
+      const stderrBuf: string[] = [];
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.on("data", (c) => stdoutBuf.push(String(c)));
+      stderr.on("data", (c) => stderrBuf.push(String(c)));
+      const stdin = new PassThrough();
+      if (opts?.stdin !== undefined) stdin.end(opts.stdin);
+      else stdin.end();
+      const exitCode = await runCli(args, {
+        env: opts?.env ?? {},
+        cwd: wsDir,
+        stdin,
+        stdout,
+        stderr,
+        isTTY: false,
+        keychain: {
+          isAvailable: async () => {
+            keychainQueried = true;
+            return false;
+          },
+          get: async () => {
+            keychainQueried = true;
+            return null;
+          },
+          set: async () => {},
+          delete: async () => {},
+        },
+      });
+      return { exitCode, stdout: stdoutBuf.join(""), stderr: stderrBuf.join("") };
+    };
+
+    // Help mentions self-update and alias update
+    const helpRes = await capture(["--help"]);
+    assert.equal(helpRes.exitCode, 0, helpRes.stderr);
+    assert.match(
+      helpRes.stdout,
+      /self-update \[--source <url\|dir>\] \[--ref <ref>\] \[--dry-run\] \[--skip-workflows\] \[--json\]\s+\(alias: update\)/
+    );
+
+    // 1. Alias `update` with --dry-run --skip-workflows --json works with no PERRY_VAULT_KEY
+    const dryRunRes = await capture([
+      "update",
+      "--source",
+      fixtureDir,
+      "--workspace",
+      wsDir,
+      "--dry-run",
+      "--skip-workflows",
+      "--json",
+    ]);
+    assert.equal(dryRunRes.exitCode, 0, dryRunRes.stderr);
+    assert.equal(keychainQueried, false);
+    const dryJson = JSON.parse(dryRunRes.stdout);
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.skipWorkflows, true);
+    assert.equal(dryJson.fromVersion, "0.1.0");
+    assert.equal(dryJson.toVersion, "0.2.0");
+    assert.equal(dryJson.changed, true);
+    assert.deepEqual(dryJson.skippedWorkflows, [
+      "perry-automerge.yml",
+      "perry-update.yml",
+    ]);
+    assert.ok(dryJson.updated.includes(".perry/bin/perry.mjs"));
+    assert.ok(dryJson.removed.includes(".agents/skills/perry-old"));
+    // Disk untouched by dry-run and workflows untouched by --skip-workflows
+    assert.equal(
+      await readFile(path.join(wsDir, ".perry/bin/perry.mjs"), "utf8"),
+      bundleV1
+    );
+    assert.equal(
+      await readFile(path.join(wsDir, ".github/workflows/perry-automerge.yml"), "utf8"),
+      oldAutomerge
+    );
+    assert.equal(
+      await exists(path.join(wsDir, ".github/workflows/perry-update.yml")),
+      false
+    );
+
+    // 2. Human-readable output (dry-run + skip-workflows)
+    const humanDryRes = await capture([
+      "self-update",
+      "--source",
+      fixtureDir,
+      "--workspace",
+      wsDir,
+      "--dry-run",
+      "--skip-workflows",
+    ]);
+    assert.equal(humanDryRes.exitCode, 0, humanDryRes.stderr);
+    assert.match(humanDryRes.stdout, /dry-run/i);
+    assert.match(humanDryRes.stdout, /0\.1\.0 -> 0\.2\.0/);
+    assert.match(humanDryRes.stdout, /updated/i);
+    assert.match(humanDryRes.stdout, /removed/i);
+    assert.match(humanDryRes.stdout, /perry-automerge\.yml/);
+    assert.match(humanDryRes.stdout, /perry-update\.yml/);
+
+    // 3. Real `self-update --json` works without PERRY_VAULT_KEY and updates files cleanly
+    const applyRes = await capture([
+      "self-update",
+      "--source",
+      fixtureDir,
+      "--workspace",
+      wsDir,
+      "--json",
+    ]);
+    assert.equal(applyRes.exitCode, 0, applyRes.stderr);
+    assert.equal(keychainQueried, false);
+    const applyJson = JSON.parse(applyRes.stdout);
+    assert.equal(applyJson.dryRun, false);
+    assert.equal(applyJson.skipWorkflows, false);
+    assert.equal(applyJson.fromVersion, "0.1.0");
+    assert.equal(applyJson.toVersion, "0.2.0");
+    assert.equal(applyJson.changed, true);
+    assert.deepEqual(applyJson.skippedWorkflows, []);
+    assert.equal(
+      await readFile(path.join(wsDir, ".perry/bin/perry.mjs"), "utf8"),
+      bundleV2
+    );
+    assert.equal(
+      await readFile(path.join(wsDir, "AGENTS.md"), "utf8"),
+      `User top\n${FENCE_START}\n# Perry v2 rules\n${FENCE_END}\nUser bottom\n`
+    );
+    assert.equal(
+      await exists(path.join(wsDir, ".github/workflows/perry-update.yml")),
+      true
+    );
+    assert.equal(await exists(path.join(wsDir, ".agents/skills/perry-old")), false);
+
+    // 4. Human-readable no-op on already-up-to-date workspace
+    const humanNoopRes = await capture([
+      "self-update",
+      "--source",
+      fixtureDir,
+      "--workspace",
+      wsDir,
+    ]);
+    assert.equal(humanNoopRes.exitCode, 0, humanNoopRes.stderr);
+    assert.match(humanNoopRes.stdout, /up to date/i);
+    assert.match(humanNoopRes.stdout, /0\.2\.0 -> 0\.2\.0/);
+
+    // 5. Rejects accidental perry_v1_* substrings in human-readable output
+    const leakFixtureDir = path.join(root, "upstream-leak");
+    await writeFixtureFile(leakFixtureDir, ".perry/bin/perry.mjs", bundleV2);
+    await writeFixtureFile(
+      leakFixtureDir,
+      ".perry/version.json",
+      JSON.stringify({
+        name: "perry-agent",
+        version: "0.3.0-perry_v1_fakeToken123",
+        schema_ver: 1,
+      }) + "\n"
+    );
+    await writeFixtureFile(leakFixtureDir, "AGENTS.md", fenced("# Perry v2 rules"));
+    await writeFixtureFile(leakFixtureDir, "CLAUDE.md", fenced("# Perry v2 rules"));
+    for (const skillRoot of [".agents/skills", ".claude/skills", ".codex/skills"]) {
+      await writeFixtureFile(
+        leakFixtureDir,
+        `${skillRoot}/perry-briefing/SKILL.md`,
+        "---\nname: perry-briefing\n---\nv2\n"
+      );
+    }
+    await writeFixtureFile(
+      leakFixtureDir,
+      ".github/workflows/perry-automerge.yml",
+      "name: automerge v2\n"
+    );
+    await writeFixtureFile(
+      leakFixtureDir,
+      ".github/workflows/perry-update.yml",
+      "name: update v2\n"
+    );
+    const humanLeakRes = await capture([
+      "self-update",
+      "--source",
+      leakFixtureDir,
+      "--workspace",
+      wsDir,
+      "--dry-run",
+    ]);
+    assert.equal(humanLeakRes.exitCode, 0, humanLeakRes.stderr);
+    assert.doesNotMatch(humanLeakRes.stdout, /fakeToken123/);
+    assert.match(humanLeakRes.stdout, /perry_v1_\[REDACTED\]/);
+
+    // 6. Rejects valueless, empty, whitespace, and malformed --source / --ref flags
+    for (const badArgs of [
+      ["self-update", "--source"],
+      ["self-update", "--source", "--json"],
+      ["self-update", "--source", ""],
+      ["self-update", "--source", "   "],
+      ["self-update", "--source="],
+      ["self-update", "--source", "--upload-pack=evil"],
+      ["self-update", "--source", fixtureDir, "--source", fixtureDir],
+      ["self-update", "--ref"],
+      ["self-update", "--ref", "--json"],
+      ["self-update", "--ref", ""],
+      ["self-update", "--ref", "   "],
+      ["self-update", "--ref="],
+      ["self-update", "--ref", "main", "--ref", "dev"],
+    ]) {
+      const res = await capture([...badArgs, "--workspace", wsDir]);
+      assert.notEqual(res.exitCode, 0, `expected failure for ${badArgs.join(" ")}`);
+      assert.equal(res.stdout, "");
+      assert.match(res.stderr, /--(source|ref)/i);
+    }
+
+    // 7. Rejects secret flags via FORBIDDEN_SECRET_FLAGS
+    for (const secretFlag of ["--key=perry_v1_secret", "--passphrase=hunter2"]) {
+      const res = await capture([
+        "self-update",
+        "--source",
+        fixtureDir,
+        "--workspace",
+        wsDir,
+        secretFlag,
+      ]);
+      assert.notEqual(res.exitCode, 0, `expected failure for ${secretFlag}`);
+      assert.match(res.stderr, /CLI arguments|secret/i);
+    }
+
+    // 8. Rejects invalid --ref / --source with redacted stderr
+    const badRefRes = await capture([
+      "self-update",
+      "--source",
+      fixtureDir,
+      "--ref",
+      "perry_v1_topsecret@{0}",
+      "--workspace",
+      wsDir,
+    ]);
+    assert.notEqual(badRefRes.exitCode, 0);
+    assert.doesNotMatch(badRefRes.stderr, /topsecret/);
+    assert.match(badRefRes.stderr, /perry_v1_\[REDACTED\]/);
+
+    const badSourceRes = await capture([
+      "self-update",
+      "--source",
+      path.join(root, "missing-perry_v1_hidden999"),
+      "--workspace",
+      wsDir,
+    ]);
+    assert.notEqual(badSourceRes.exitCode, 0);
+    assert.doesNotMatch(badSourceRes.stderr, /hidden999/);
+    assert.match(badSourceRes.stderr, /perry_v1_\[REDACTED\]/);
+
+    // 9. perry mcp tools/list still exposes exactly 16 tools (no self-update tool)
+    const keyStr = generateMasterKey();
+    const mcpRes = await capture(["mcp"], {
+      env: { PERRY_VAULT_KEY: keyStr },
+      stdin:
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/list",
+          params: {},
+        }) + "\n",
+    });
+    assert.equal(mcpRes.exitCode, 0, mcpRes.stderr);
+    const rpcLine = mcpRes.stdout.trim().split("\n").filter(Boolean)[0];
+    assert.ok(rpcLine);
+    const tools: Array<{ name: string }> = JSON.parse(rpcLine).result.tools;
+    assert.equal(tools.length, 16);
+    assert.equal(
+      tools.some((t) => /self[-_]?update/i.test(t.name)),
+      false
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

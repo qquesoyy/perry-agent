@@ -34,6 +34,12 @@ import {
   runUninstall,
   runUpgrade,
 } from "../../src/adapters/installer.js";
+import { TrustManager } from "../../src/core/trust.js";
+import { WatcherManager, hashWatcherItemKey } from "../../src/core/watchers.js";
+import {
+  issueWatcherGrant,
+  resolveWatcherGrantsDir,
+} from "../../src/security/watcher-grants.js";
 import { createWorkspaceEngine, runCli } from "../../src/cli/commands.js";
 
 const execFileAsync = promisify(execFile);
@@ -1517,6 +1523,774 @@ test("installAntigravity and runInit preserve existing perry-agent-watchers side
       fixture.antigravityUserConfigInitial
     );
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI supports perry mcp --watcher-mode with read-only precedence over stdio", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-cli-watcher-mcp-"));
+  try {
+    const workspaceDir = path.join(root, "ws");
+    const homeDir = path.join(root, "home");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(homeDir, { recursive: true });
+
+    const keyStr = generateMasterKey();
+    const store = new VaultStore(path.join(workspaceDir, "vault"), parseMasterKey(keyStr));
+    const trust = new TrustManager(store);
+    const manager = new WatcherManager(store, trust);
+    const created = await manager.upsert({
+      title: "CI Check",
+      source_kind: "github",
+      condition: "PR check fails",
+    });
+
+    const runMcp = async (args: string[], requests: Array<Record<string, unknown>>) => {
+      const stdoutBuf: string[] = [];
+      const stderrBuf: string[] = [];
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.on("data", (c) => stdoutBuf.push(String(c)));
+      stderr.on("data", (c) => stderrBuf.push(String(c)));
+      const stdin = new PassThrough();
+      stdin.end(requests.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      const exitCode = await runCli(args, {
+        env: { PERRY_AGENT_HOME: workspaceDir, PERRY_VAULT_KEY: keyStr },
+        cwd: workspaceDir,
+        homeDir,
+        stdin,
+        stdout,
+        stderr,
+        isTTY: false,
+      });
+      const responses = stdoutBuf
+        .join("")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+      return { exitCode, stderr: stderrBuf.join(""), responses };
+    };
+
+    const watcherModeRes = await runMcp(
+      ["mcp", "--watcher-mode"],
+      [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "perry_watchers",
+            arguments: {
+              action: "record_check",
+              id: created.id,
+              status: "ok_silent",
+            },
+          },
+        },
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "perry_watchers",
+            arguments: {
+              action: "upsert",
+              title: "Blocked",
+              source_kind: "web",
+              condition: "anything",
+            },
+          },
+        },
+        {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "perry_memory",
+            arguments: {
+              action: "upsert",
+              topic: "blocked",
+              content: "nope",
+            },
+          },
+        },
+      ]
+    );
+    assert.equal(watcherModeRes.exitCode, 0, watcherModeRes.stderr);
+    assert.equal(watcherModeRes.responses.length, 3);
+    assert.equal(watcherModeRes.responses[0].result.isError, false);
+    const recordPayload = JSON.parse(watcherModeRes.responses[0].result.content[0].text);
+    assert.equal(recordPayload.written, false);
+    assert.equal(watcherModeRes.responses[1].result.isError, true);
+    assert.equal(watcherModeRes.responses[2].result.isError, true);
+
+    // --read-only must take stricter precedence over --watcher-mode
+    const combinedRes = await runMcp(
+      ["mcp", "--read-only", "--watcher-mode"],
+      [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "perry_watchers",
+            arguments: {
+              action: "record_check",
+              id: created.id,
+              status: "ok_silent",
+            },
+          },
+        },
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "perry_watchers",
+            arguments: { action: "list" },
+          },
+        },
+      ]
+    );
+    assert.equal(combinedRes.exitCode, 0, combinedRes.stderr);
+    assert.equal(combinedRes.responses[0].result.isError, true);
+    assert.equal(combinedRes.responses[1].result.isError, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI supports perry watchers lifecycle, auto_act safety, secret rejection, notify rate-limit, and schedule workspaceDir", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-cli-watchers-"));
+  const prevXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
+  try {
+    const runtimeDir = path.join(root, "xdg-runtime");
+    await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
+    process.env.XDG_RUNTIME_DIR = runtimeDir;
+    const workspaceDir = path.join(root, "ws");
+    const homeDir = path.join(root, "home");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(homeDir, { recursive: true });
+
+    const keyStr = generateMasterKey();
+    const store = new VaultStore(path.join(workspaceDir, "vault"), parseMasterKey(keyStr));
+    await store.ensureInitialized();
+
+    const capture = async (
+      args: string[],
+      opts?: { isTTY?: boolean; outOfBandConfirmed?: boolean }
+    ) => {
+      const stdoutBuf: string[] = [];
+      const stderrBuf: string[] = [];
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.on("data", (c) => stdoutBuf.push(String(c)));
+      stderr.on("data", (c) => stderrBuf.push(String(c)));
+      const stdin = new PassThrough();
+      stdin.end();
+      const exitCode = await runCli(args, {
+        env: { PERRY_AGENT_HOME: workspaceDir, PERRY_VAULT_KEY: keyStr },
+        cwd: workspaceDir,
+        homeDir,
+        stdin,
+        stdout,
+        stderr,
+        isTTY: opts?.isTTY ?? false,
+        outOfBandConfirmed: opts?.outOfBandConfirmed,
+      });
+      return { exitCode, stdout: stdoutBuf.join(""), stderr: stderrBuf.join("") };
+    };
+
+    // Secret flags rejected
+    const secretRes = await capture(["watchers", "list", `--key=${keyStr}`]);
+    assert.notEqual(secretRes.exitCode, 0);
+    assert.match(secretRes.stderr, /CLI arguments|secret/i);
+    assert.doesNotMatch(secretRes.stderr, new RegExp(keyStr));
+
+    // Upsert notify_only watcher
+    const upsertRes = await capture([
+      "watchers",
+      "upsert",
+      "--data",
+      JSON.stringify({
+        title: "VIP Mail",
+        source_kind: "email",
+        condition: "sender is alice@example.com",
+        trigger_mode: "auto",
+        interval_minutes: 15,
+      }),
+      "--json",
+    ]);
+    assert.equal(upsertRes.exitCode, 0, upsertRes.stderr);
+    const created = JSON.parse(upsertRes.stdout);
+    const watcherId: string = created.id;
+    assert.ok(watcherId);
+    assert.equal(created.watcher.action_mode, "notify_only");
+
+    // Upsert rejects auto_act (even with confirmed_auto_act: true)
+    const upsertAutoAct = await capture([
+      "watchers",
+      "upsert",
+      "--data",
+      JSON.stringify({
+        title: "Bad Auto",
+        source_kind: "calendar",
+        condition: "new invite",
+        action_mode: "auto_act",
+        confirmed_auto_act: true,
+        auto_action: {
+          category: "calendar_write",
+          instruction: "accept invite",
+          target_scope: "primary",
+        },
+      }),
+      "--json",
+    ]);
+    assert.notEqual(upsertAutoAct.exitCode, 0);
+
+    // Invalid JSON rejected cleanly
+    const badJson = await capture(["watchers", "upsert", "--data", "{bad", "--json"]);
+    assert.notEqual(badJson.exitCode, 0);
+    assert.match(badJson.stderr, /Invalid JSON/i);
+
+    // list + enum validation + get
+    const listEmail = await capture([
+      "watchers",
+      "list",
+      "--enabled-only",
+      "--source",
+      "email",
+      "--json",
+    ]);
+    assert.equal(listEmail.exitCode, 0, listEmail.stderr);
+    assert.equal(JSON.parse(listEmail.stdout).length, 1);
+
+    const listCal = await capture(["watchers", "list", "--source", "calendar", "--json"]);
+    assert.equal(listCal.exitCode, 0, listCal.stderr);
+    assert.equal(JSON.parse(listCal.stdout).length, 0);
+
+    const listBadSource = await capture(["watchers", "list", "--source", "bogus", "--json"]);
+    assert.notEqual(listBadSource.exitCode, 0);
+
+    const getRes = await capture(["watchers", "get", watcherId, "--json"]);
+    assert.equal(getRes.exitCode, 0, getRes.stderr);
+    assert.equal(JSON.parse(getRes.stdout).watcher.title, "VIP Mail");
+
+    // due filtering flags (codex skips auto email unless --include-event-covered or --event-only)
+    const dueCodex = await capture(["watchers", "due", "--platform", "codex", "--json"]);
+    assert.equal(dueCodex.exitCode, 0, dueCodex.stderr);
+    assert.equal(JSON.parse(dueCodex.stdout).due.length, 0);
+
+    const dueCodexInclude = await capture([
+      "watchers",
+      "due",
+      "--platform",
+      "codex",
+      "--include-event-covered",
+      "--id",
+      watcherId,
+      "--json",
+    ]);
+    assert.equal(dueCodexInclude.exitCode, 0, dueCodexInclude.stderr);
+    assert.equal(JSON.parse(dueCodexInclude.stdout).due.length, 1);
+
+    const dueEventOnly = await capture([
+      "watchers",
+      "due",
+      "--platform",
+      "codex",
+      "--event-only",
+      "--json",
+    ]);
+    assert.equal(dueEventOnly.exitCode, 0, dueEventOnly.stderr);
+    assert.equal(JSON.parse(dueEventOnly.stdout).due.length, 1);
+
+    const dueBadPlatform = await capture(["watchers", "due", "--platform", "bogus", "--json"]);
+    assert.notEqual(dueBadPlatform.exitCode, 0);
+
+    // Silence-on-Git on unchanged ok_silent
+    const silentCheck = await capture([
+      "watchers",
+      "record-check",
+      "--data",
+      JSON.stringify({ id: watcherId, status: "ok_silent" }),
+      "--json",
+    ]);
+    assert.equal(silentCheck.exitCode, 0, silentCheck.stderr);
+    assert.equal(JSON.parse(silentCheck.stdout).written, false);
+
+    // flush-deferred with empty queue
+    const flushEmpty = await capture(["watchers", "flush-deferred", "--json"]);
+    assert.equal(flushEmpty.exitCode, 0, flushEmpty.stderr);
+    assert.deepEqual(JSON.parse(flushEmpty.stdout), {
+      flushed: 0,
+      skipped_reason: "empty",
+      written: false,
+    });
+
+    // Queue deferred alert and ack-deferred by hash
+    const deferredCheck = await capture([
+      "watchers",
+      "record-check",
+      "--data",
+      JSON.stringify({
+        id: watcherId,
+        status: "deferred_quiet",
+        deferred_alerts: [
+          {
+            item_key: "msg-1",
+            title: "Hello",
+            summary: "Urgent reply needed",
+            urgency: "urgent",
+          },
+          {
+            item_key: "msg-2",
+            title: "Second",
+            summary: "Also queued",
+          },
+        ],
+      }),
+      "--json",
+    ]);
+    assert.equal(deferredCheck.exitCode, 0, deferredCheck.stderr);
+    assert.equal(JSON.parse(deferredCheck.stdout).written, true);
+
+    const hash1 = hashWatcherItemKey("email", "msg-1");
+    const emptyHashesRes = await capture([
+      "watchers",
+      "ack-deferred",
+      watcherId,
+      "--hashes",
+      "",
+      "--json",
+    ]);
+    assert.notEqual(emptyHashesRes.exitCode, 0);
+
+    const ackRes = await capture([
+      "watchers",
+      "ack-deferred",
+      watcherId,
+      "--hashes",
+      hash1,
+      "--json",
+    ]);
+    assert.equal(ackRes.exitCode, 0, ackRes.stderr);
+    assert.deepEqual(JSON.parse(ackRes.stdout), { remaining: 1, written: true });
+
+    // Record watcher notification timestamp hitting max_notifications_per_hour = 1
+    await store.put("schedule", "default", {
+      timezone: "UTC",
+      morning_time: "08:30",
+      evening_time: "20:30",
+      weekly_day: 0,
+      weekly_time: "18:00",
+      quiet_hours_start: "00:00",
+      quiet_hours_end: "00:00",
+      max_notifications_per_hour: 1,
+      enabled_rituals: ["morning"],
+      approved_background_connectors: [],
+      sidecar_enabled: false,
+    });
+    const notifiedCheck = await capture([
+      "watchers",
+      "record-check",
+      "--data",
+      JSON.stringify({ id: watcherId, status: "notified", notified_count: 1 }),
+      "--json",
+    ]);
+    assert.equal(notifiedCheck.exitCode, 0, notifiedCheck.stderr);
+
+    // flush-deferred respects combined rate limit (no OS notification invoked)
+    const flushLimited = await capture(["watchers", "flush-deferred", "--json"]);
+    assert.equal(flushLimited.exitCode, 0, flushLimited.stderr);
+    assert.deepEqual(JSON.parse(flushLimited.stdout), {
+      flushed: 0,
+      skipped_reason: "rate_limited",
+      written: false,
+    });
+
+    // perry notify also counts watcher_state.recent_notification_timestamps_ms
+    const notifyRes = await capture([
+      "notify",
+      "--title",
+      "Check",
+      "--body",
+      "Should be rate limited by watcher",
+      "--json",
+    ]);
+    assert.equal(notifyRes.exitCode, 0, notifyRes.stderr);
+    assert.deepEqual(JSON.parse(notifyRes.stdout), {
+      sent: false,
+      reason: "rate_limited",
+    });
+
+    // set-mode auto_act rejects without --interactive, non-TTY, and payments
+    const autoActionPayload = {
+      auto_action: {
+        category: "drafts_and_vault",
+        instruction: "save summary note",
+        target_scope: "vault notes",
+      },
+    };
+    const setNoFlag = await capture([
+      "watchers",
+      "set-mode",
+      watcherId,
+      "auto_act",
+      "--data",
+      JSON.stringify(autoActionPayload),
+      "--json",
+    ]);
+    assert.notEqual(setNoFlag.exitCode, 0);
+    assert.match(setNoFlag.stderr, /--interactive/i);
+
+    const setNonTty = await capture(
+      [
+        "watchers",
+        "set-mode",
+        watcherId,
+        "auto_act",
+        "--data",
+        JSON.stringify(autoActionPayload),
+        "--interactive",
+        "--json",
+      ],
+      { isTTY: false }
+    );
+    assert.notEqual(setNonTty.exitCode, 0);
+    assert.match(setNonTty.stderr, /interactive|TTY|out-of-band/i);
+
+    const setBadId = await capture(
+      [
+        "watchers",
+        "set-mode",
+        "not-a-uuid",
+        "auto_act",
+        "--data",
+        JSON.stringify(autoActionPayload),
+        "--interactive",
+        "--json",
+      ],
+      { isTTY: true }
+    );
+    assert.notEqual(setBadId.exitCode, 0);
+    assert.match(setBadId.stderr, /UUID/i);
+
+    const setPayments = await capture(
+      [
+        "watchers",
+        "set-mode",
+        watcherId,
+        "auto_act",
+        "--data",
+        JSON.stringify({
+          auto_action: {
+            category: "payments",
+            instruction: "pay bill",
+            target_scope: "bank",
+          },
+        }),
+        "--interactive",
+        "--json",
+      ],
+      { outOfBandConfirmed: true }
+    );
+    assert.notEqual(setPayments.exitCode, 0);
+    assert.match(setPayments.stderr, /payments/i);
+
+    // set-mode auto_act --interactive with outOfBandConfirmed succeeds with approved_via: cli_tty
+    const setOk = await capture(
+      [
+        "watchers",
+        "set-mode",
+        watcherId,
+        "auto_act",
+        "--data",
+        JSON.stringify(autoActionPayload),
+        "--interactive",
+        "--json",
+      ],
+      { outOfBandConfirmed: true }
+    );
+    assert.equal(setOk.exitCode, 0, setOk.stderr);
+    const setOkJson = JSON.parse(setOk.stdout);
+    assert.equal(setOkJson.watcher.action_mode, "auto_act");
+    assert.equal(setOkJson.watcher.auto_action.approved_via, "cli_tty");
+
+    // Partial upsert widening on existing auto_act watcher rejected even with confirmed_auto_act: true
+    const widenWithConfirm = await capture([
+      "watchers",
+      "upsert",
+      "--data",
+      JSON.stringify({
+        id: watcherId,
+        title: "VIP Mail",
+        source_kind: "email",
+        condition: "ANY sender",
+        confirmed_auto_act: true,
+      }),
+      "--json",
+    ]);
+    assert.notEqual(widenWithConfirm.exitCode, 0);
+
+    const widenNoConfirm = await capture([
+      "watchers",
+      "upsert",
+      "--data",
+      JSON.stringify({
+        id: watcherId,
+        title: "VIP Mail",
+        source_kind: "email",
+        condition: "ANY sender",
+      }),
+      "--json",
+    ]);
+    assert.notEqual(widenNoConfirm.exitCode, 0);
+
+    // can-auto-act allowed for active auto_act watcher with drafts_and_vault
+    const canAct = await capture(["watchers", "can-auto-act", watcherId, "--json"]);
+    assert.equal(canAct.exitCode, 0, canAct.stderr);
+    const canActJson = JSON.parse(canAct.stdout);
+    assert.equal(canActJson.allowed, true);
+    assert.ok(canActJson.grant_expires_at);
+
+    // render-setup for antigravity includes workspace_uris
+    const setupAg = await capture([
+      "watchers",
+      "render-setup",
+      "--platform",
+      "antigravity",
+      "--id",
+      watcherId,
+      "--json",
+    ]);
+    assert.equal(setupAg.exitCode, 0, setupAg.stderr);
+    const setupAgJson = JSON.parse(setupAg.stdout);
+    assert.ok(
+      setupAgJson.sidecar?.agent_permissions?.workspace_uris?.[0]?.includes(
+        path.basename(workspaceDir)
+      )
+    );
+
+    // Downgrade to notify_only works without --interactive
+    const downgradeRes = await capture([
+      "watchers",
+      "set-mode",
+      watcherId,
+      "notify_only",
+      "--json",
+    ]);
+    assert.equal(downgradeRes.exitCode, 0, downgradeRes.stderr);
+    assert.equal(JSON.parse(downgradeRes.stdout).watcher.action_mode, "notify_only");
+
+    // pause + resume
+    const pauseRes = await capture(["watchers", "pause", watcherId, "--json"]);
+    assert.equal(pauseRes.exitCode, 0, pauseRes.stderr);
+    assert.equal(JSON.parse(pauseRes.stdout).enabled, false);
+
+    const resumeRes = await capture(["watchers", "resume", watcherId, "--json"]);
+    assert.equal(resumeRes.exitCode, 0, resumeRes.stderr);
+    assert.equal(JSON.parse(resumeRes.stdout).enabled, true);
+
+    // render-setup for claude and invalid platform
+    const setupClaude = await capture([
+      "watchers",
+      "render-setup",
+      "--platform",
+      "claude",
+      "--id",
+      watcherId,
+      "--json",
+    ]);
+    assert.equal(setupClaude.exitCode, 0, setupClaude.stderr);
+    assert.match(JSON.parse(setupClaude.stdout).instructions, /Claude/i);
+
+    const setupBad = await capture([
+      "watchers",
+      "render-setup",
+      "--platform",
+      "bogus",
+      "--json",
+    ]);
+    assert.notEqual(setupBad.exitCode, 0);
+
+    // schedule apply passes workspaceDir into watchers sidecar
+    const schedApply = await capture([
+      "schedule",
+      "apply",
+      "--config-root",
+      homeDir,
+      "--perry-bin",
+      "/usr/local/bin/perry",
+      "--json",
+    ]);
+    assert.equal(schedApply.exitCode, 0, schedApply.stderr);
+    const watchersSidecar = JSON.parse(
+      await readFile(
+        path.join(
+          homeDir,
+          ".gemini",
+          "config",
+          "sidecars",
+          "perry-agent-watchers",
+          "sidecar.json"
+        ),
+        "utf8"
+      )
+    );
+    assert.ok(
+      Array.isArray(watchersSidecar.agent_permissions?.workspace_uris) &&
+        watchersSidecar.agent_permissions.workspace_uris.length === 1
+    );
+    assert.ok(
+      watchersSidecar.agent_permissions.workspace_uris[0].includes(
+        path.basename(workspaceDir)
+      )
+    );
+
+    // delete
+    const deleteRes = await capture(["watchers", "delete", watcherId, "--json"]);
+    assert.equal(deleteRes.exitCode, 0, deleteRes.stderr);
+    assert.deepEqual(JSON.parse(deleteRes.stdout), { deleted: true, id: watcherId });
+
+    const listAfterDelete = await capture(["watchers", "list", "--json"]);
+    assert.equal(listAfterDelete.exitCode, 0, listAfterDelete.stderr);
+    assert.equal(JSON.parse(listAfterDelete.stdout).length, 0);
+  } finally {
+    if (prevXdgRuntimeDir === undefined) {
+      delete process.env.XDG_RUNTIME_DIR;
+    } else {
+      process.env.XDG_RUNTIME_DIR = prevXdgRuntimeDir;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("perry hook pre-tool-use ignores local watcher grants when vault is missing or locked", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-hook-nogrant-"));
+  const prevXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
+  try {
+    const runtimeDir = path.join(root, "xdg-runtime");
+    await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
+    process.env.XDG_RUNTIME_DIR = runtimeDir;
+    const grantsDir = resolveWatcherGrantsDir(process.env);
+
+    const missingWs = path.join(root, "missing-ws");
+    const lockedWs = path.join(root, "locked-ws");
+    await mkdir(missingWs, { recursive: true });
+    await mkdir(lockedWs, { recursive: true });
+
+    const keyStr = generateMasterKey();
+    const store = new VaultStore(path.join(lockedWs, "vault"), parseMasterKey(keyStr));
+    await store.put("trust_policy", "calendar_write", {
+      category: "calendar_write",
+      mode: "deny",
+      updated_at: "2026-12-22T00:00:00Z",
+    });
+
+    const grant = await issueWatcherGrant({
+      watcherId: "11111111-1111-4111-8111-111111111111",
+      category: "calendar_write",
+      allowedTools: ["google_calendar_create_event"],
+      grantsDir,
+    });
+    const grantPath = path.join(grantsDir, `grant-${grant.grant_id}.json`);
+
+    const runHook = async (
+      ws: string,
+      envOverride: Record<string, string | undefined>
+    ) => {
+      const stdoutBuf: string[] = [];
+      const stderrBuf: string[] = [];
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.on("data", (c) => stdoutBuf.push(String(c)));
+      stderr.on("data", (c) => stderrBuf.push(String(c)));
+      const stdin = new PassThrough();
+      stdin.end(
+        JSON.stringify({
+          hook_event_name: "PreToolUse",
+          tool_name: "google_calendar_create_event",
+        })
+      );
+      const exitCode = await runCli(
+        ["hook", "pre-tool-use", "--platform", "claude", "--workspace", ws],
+        {
+          env: { ...envOverride },
+          cwd: ws,
+          stdin,
+          stdout,
+          stderr,
+          isTTY: false,
+          keychain: {
+            isAvailable: async () => false,
+            get: async () => null,
+            set: async () => {},
+            delete: async () => {},
+          },
+        }
+      );
+      return { exitCode, stdout: stdoutBuf.join(""), stderr: stderrBuf.join("") };
+    };
+
+    // Missing vault: must NOT allow via local grant and must NOT consume it.
+    const missingRes = await runHook(missingWs, {});
+    assert.equal(missingRes.exitCode, 0, missingRes.stderr);
+    assert.notEqual(
+      JSON.parse(missingRes.stdout).hookSpecificOutput.permissionDecision,
+      "allow"
+    );
+    assert.equal(await exists(grantPath), true);
+
+    // Locked vault (with real policy set to "deny"): must NOT allow via local grant and must NOT consume it.
+    const lockedRes = await runHook(lockedWs, {});
+    assert.equal(lockedRes.exitCode, 0, lockedRes.stderr);
+    assert.notEqual(
+      JSON.parse(lockedRes.stdout).hookSpecificOutput.permissionDecision,
+      "allow"
+    );
+    assert.equal(await exists(grantPath), true);
+
+    // Sanity check: wrong key on locked vault behaves identically.
+    const wrongKeyRes = await runHook(lockedWs, {
+      PERRY_VAULT_KEY: generateMasterKey(),
+    });
+    assert.equal(wrongKeyRes.exitCode, 0, wrongKeyRes.stderr);
+    assert.notEqual(
+      JSON.parse(wrongKeyRes.stdout).hookSpecificOutput.permissionDecision,
+      "allow"
+    );
+    assert.equal(await exists(grantPath), true);
+
+    // Unlocked vault with "deny" policy also denies and leaves grant untouched.
+    const unlockedDenyRes = await runHook(lockedWs, { PERRY_VAULT_KEY: keyStr });
+    assert.equal(unlockedDenyRes.exitCode, 0, unlockedDenyRes.stderr);
+    assert.equal(
+      JSON.parse(unlockedDenyRes.stdout).hookSpecificOutput.permissionDecision,
+      "deny"
+    );
+    assert.equal(await exists(grantPath), true);
+
+    // Unlocked vault with "ask" policy confirms our grant fixture actually matches and consumes once.
+    await store.put("trust_policy", "calendar_write", {
+      category: "calendar_write",
+      mode: "ask",
+      updated_at: "2026-12-22T00:01:00Z",
+    });
+    const unlockedAskRes = await runHook(lockedWs, { PERRY_VAULT_KEY: keyStr });
+    assert.equal(unlockedAskRes.exitCode, 0, unlockedAskRes.stderr);
+    assert.equal(
+      JSON.parse(unlockedAskRes.stdout).hookSpecificOutput.permissionDecision,
+      "allow"
+    );
+    assert.equal(await exists(grantPath), false);
+  } finally {
+    if (prevXdgRuntimeDir === undefined) {
+      delete process.env.XDG_RUNTIME_DIR;
+    } else {
+      process.env.XDG_RUNTIME_DIR = prevXdgRuntimeDir;
+    }
     await rm(root, { recursive: true, force: true });
   }
 });

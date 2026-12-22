@@ -34,8 +34,15 @@ import {
 import { sendOsNotification } from "../proactive/notifier.js";
 import {
   extractRecentSentTimestampsMs,
+  extractRecentWatcherNotificationTimestampsMs,
+  flushDeferredWatcherAlerts,
   runRitual,
 } from "../proactive/runner.js";
+import type {
+  WatcherAutoActionInput,
+  WatcherRecordCheckInput,
+  WatcherUpsertInput,
+} from "../core/watchers.js";
 import { applyLocalSchedules } from "../proactive/scheduler.js";
 import { promptSecretOutOfBand } from "../security/out-of-band.js";
 import {
@@ -50,6 +57,9 @@ import {
   type TranscriptPlatform,
   type TrustCategory,
   type TrustMode,
+  type WatcherActionMode,
+  type WatcherSourceKind,
+  type WatcherStateData,
 } from "../types.js";
 import { generateMasterKey, parseMasterKey, verifyKeyCheck } from "../vault/crypto.js";
 import { syncWorkspaceRepo } from "../vault/git-sync.js";
@@ -87,6 +97,10 @@ const BOOLEAN_FLAGS = new Set([
   "no-pull",
   "merge",
   "read-only",
+  "watcher-mode",
+  "enabled-only",
+  "event-only",
+  "include-event-covered",
 ]);
 
 const VAULT_COMMANDS = new Set([
@@ -109,7 +123,21 @@ const VAULT_COMMANDS = new Set([
   "transcripts",
   "notify",
   "schedule",
+  "watchers",
 ]);
+
+const WATCHER_SOURCE_KINDS = [
+  "calendar",
+  "email",
+  "web",
+  "github",
+  "tasks",
+  "custom",
+] as const;
+
+const WATCHER_PLATFORMS = ["antigravity", "claude", "codex"] as const;
+
+const WATCHER_ACTION_MODES = ["notify_only", "auto_act"] as const;
 
 const OPTIONAL_BOOLEAN_FLAGS = new Set([
   "sidecar-enabled",
@@ -299,6 +327,33 @@ function assertTrustMode(raw: string): TrustMode {
   return raw as TrustMode;
 }
 
+function assertWatcherSourceKind(raw: string): WatcherSourceKind {
+  if (!(WATCHER_SOURCE_KINDS as readonly string[]).includes(raw)) {
+    throw new Error(
+      `Invalid watcher source kind "${raw}". Expected one of: ${WATCHER_SOURCE_KINDS.join(", ")}`
+    );
+  }
+  return raw as WatcherSourceKind;
+}
+
+function assertWatcherPlatform(raw: string): TranscriptPlatform {
+  if (!(WATCHER_PLATFORMS as readonly string[]).includes(raw)) {
+    throw new Error(
+      `Invalid platform "${raw}". Expected one of: ${WATCHER_PLATFORMS.join(", ")}`
+    );
+  }
+  return raw as TranscriptPlatform;
+}
+
+function assertWatcherActionMode(raw: string): WatcherActionMode {
+  if (!(WATCHER_ACTION_MODES as readonly string[]).includes(raw)) {
+    throw new Error(
+      `Invalid watcher action mode "${raw}". Expected one of: ${WATCHER_ACTION_MODES.join(", ")}`
+    );
+  }
+  return raw as WatcherActionMode;
+}
+
 function normalizeAction(raw?: string): string {
   return (raw ?? "").trim().toLowerCase().replaceAll("-", "_");
 }
@@ -369,11 +424,15 @@ export async function createWorkspaceEngine(opts?: {
       }),
     sendNotification: async (input) => {
       const now = input.now ?? new Date();
-      const runs = await store.list<RitualRunData>("ritual_run");
-      const recentSentTimestampsMs = extractRecentSentTimestampsMs(
-        runs,
-        now.getTime()
-      );
+      const nowMs = now.getTime();
+      const [runs, watcherStates] = await Promise.all([
+        store.list<RitualRunData>("ritual_run"),
+        store.list<WatcherStateData>("watcher_state"),
+      ]);
+      const recentSentTimestampsMs = [
+        ...extractRecentSentTimestampsMs(runs, nowMs),
+        ...extractRecentWatcherNotificationTimestampsMs(watcherStates, nowMs),
+      ];
       return sendOsNotification(input.title, input.body, {
         schedule: input.schedule,
         now,
@@ -403,9 +462,10 @@ Domain commands (--json supported):
   transcripts [sync|search|get-digest|archive]
   notify --title <t> --body <b>
   schedule [get|update|record-run|list-runs|apply]
+  watchers [list|get|upsert|set-mode|pause|resume|delete|due|can-auto-act|record-check|ack-deferred|flush-deferred|render-setup]
 
 Runtime & admin commands:
-  mcp [--read-only]                Start stdio JSON-RPC 2.0 MCP server
+  mcp [--read-only|--watcher-mode] Start stdio JSON-RPC 2.0 MCP server
   init                             Initialize workspace and platform adapters
   sync                             Commit & sync encrypted vault/ with git
   vault compact                    Compact vault event histories
@@ -737,7 +797,9 @@ export async function runCli(
               allowed: DEFAULT_TRUST_POLICIES[cat] === "auto",
             }),
           };
-          decision = await evaluateGuardHook(payload, defaultChecker);
+          decision = await evaluateGuardHook(payload, defaultChecker, {
+            allowWatcherGrants: false,
+          });
         } else {
           try {
             const ctx = await createWorkspaceEngine({
@@ -756,7 +818,9 @@ export async function runCli(
                 return { mode, allowed: false };
               },
             };
-            decision = await evaluateGuardHook(payload, lockedChecker);
+            decision = await evaluateGuardHook(payload, lockedChecker, {
+              allowWatcherGrants: false,
+            });
           }
         }
         emitPreToolUseDecision(stdout, platform, decision);
@@ -946,7 +1010,10 @@ export async function runCli(
           output: stdout,
           error: stderr,
         },
-        { readOnly: getBoolFlag(parsed, "read-only") }
+        {
+          readOnly: getBoolFlag(parsed, "read-only"),
+          watcherMode: getBoolFlag(parsed, "watcher-mode"),
+        }
       );
       server.start();
       await server.waitForClose();
@@ -1684,11 +1751,209 @@ export async function runCli(
           dryRun: getBoolFlag(parsed, "dry-run"),
           configRoot: getStringFlag(parsed, "config-root"),
           perryBin: getStringFlag(parsed, "perry-bin"),
+          workspaceDir,
         });
         emit("schedule", res);
         return 0;
       }
       throw new Error(`Unknown schedule action "${parsed.positionals[1]}"`);
+    }
+
+    // 16. watchers
+    if (canonicalCmd === "watchers") {
+      const sub = normalizeAction(parsed.positionals[1] || "list");
+      if (sub === "list") {
+        const sourceKind = parsed.flags.has("source")
+          ? assertWatcherSourceKind(getStringFlag(parsed, "source") ?? "")
+          : undefined;
+        emit(
+          "watchers",
+          await engine.watchers.list({
+            enabled_only: getBoolFlag(parsed, "enabled-only"),
+            ...(sourceKind !== undefined ? { source_kind: sourceKind } : {}),
+          })
+        );
+        return 0;
+      }
+      if (sub === "get") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        emit("watchers", await engine.watchers.get(id));
+        return 0;
+      }
+      if (sub === "upsert") {
+        const d = parseJsonFlag(parsed);
+        if (d.confirmed_auto_act === true) {
+          throw new Error(
+            "confirmed_auto_act is not accepted by `perry watchers upsert`; use interactive MCP chat or `perry watchers set-mode <id> auto_act --interactive`."
+          );
+        }
+        const input: WatcherUpsertInput = {
+          ...(d as unknown as WatcherUpsertInput),
+          confirmed_auto_act: false,
+        };
+        emit(
+          "watchers",
+          await engine.watchers.upsert(input, { allowAutoAct: false })
+        );
+        return 0;
+      }
+      if (sub === "set_mode") {
+        const d = parseJsonFlag(parsed);
+        const id =
+          getStringFlag(parsed, "id") ??
+          parsed.positionals[2] ??
+          (typeof d.id === "string" ? d.id : "");
+        const mode = assertWatcherActionMode(
+          parsed.positionals[3] ??
+            (typeof d.action_mode === "string" ? d.action_mode : "")
+        );
+        let autoAction: WatcherAutoActionInput | undefined;
+        if (d.auto_action !== undefined) {
+          if (
+            typeof d.auto_action !== "object" ||
+            d.auto_action === null ||
+            Array.isArray(d.auto_action)
+          ) {
+            throw new Error("Invalid auto_action: expected object");
+          }
+          autoAction = d.auto_action as WatcherAutoActionInput;
+        }
+        if (mode === "auto_act") {
+          if (!getBoolFlag(parsed, "interactive")) {
+            throw new Error(
+              "Refusing `watchers set-mode <id> auto_act` without --interactive. Enabling auto_act via non-interactive CLI is forbidden."
+            );
+          }
+          if (!isTTY && !runtime?.outOfBandConfirmed) {
+            throw new Error(
+              "Refusing `watchers set-mode <id> auto_act --interactive` in non-interactive mode (requires TTY or out-of-band confirmation)."
+            );
+          }
+          if (
+            autoAction &&
+            (autoAction.category as string | undefined) === "payments"
+          ) {
+            throw new Error(
+              'auto_act is permanently forbidden for category "payments"'
+            );
+          }
+          await engine.watchers.get(id);
+          if (!runtime?.outOfBandConfirmed) {
+            const confirmed = await promptSecretOutOfBand({
+              title: "Confirm watcher auto_act activation",
+              label: `Type YES to enable auto_act for watcher ${id}`,
+            });
+            if (confirmed.trim().toUpperCase() !== "YES") {
+              throw new Error(
+                "Watcher auto_act change aborted: confirmation was not YES."
+              );
+            }
+          }
+        }
+        emit(
+          "watchers",
+          await engine.watchers.set_mode(
+            {
+              id,
+              action_mode: mode,
+              ...(autoAction !== undefined ? { auto_action: autoAction } : {}),
+              confirmed_auto_act: mode === "auto_act",
+            },
+            {
+              allowAutoAct: mode === "auto_act",
+              approvedVia: "cli_tty",
+            }
+          )
+        );
+        return 0;
+      }
+      if (sub === "pause") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        emit("watchers", await engine.watchers.pause(id));
+        return 0;
+      }
+      if (sub === "resume") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        emit("watchers", await engine.watchers.resume(id));
+        return 0;
+      }
+      if (sub === "delete") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        emit("watchers", await engine.watchers.delete(id));
+        return 0;
+      }
+      if (sub === "due") {
+        const platform = parsed.flags.has("platform")
+          ? assertWatcherPlatform(getStringFlag(parsed, "platform") ?? "")
+          : undefined;
+        const sourceKind = parsed.flags.has("source")
+          ? assertWatcherSourceKind(getStringFlag(parsed, "source") ?? "")
+          : undefined;
+        const watcherId = parsed.flags.has("id")
+          ? (getStringFlag(parsed, "id") ?? "")
+          : undefined;
+        emit(
+          "watchers",
+          await engine.watchers.due({
+            ...(platform !== undefined ? { platform } : {}),
+            ...(sourceKind !== undefined ? { source_kind: sourceKind } : {}),
+            ...(getBoolFlag(parsed, "event-only") ? { event_only: true } : {}),
+            ...(getBoolFlag(parsed, "include-event-covered")
+              ? { include_event_covered: true }
+              : {}),
+            ...(watcherId !== undefined ? { watcher_id: watcherId } : {}),
+          })
+        );
+        return 0;
+      }
+      if (sub === "can_auto_act") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        emit("watchers", await engine.watchers.can_auto_act(id));
+        return 0;
+      }
+      if (sub === "record_check") {
+        const d = parseJsonFlag(parsed);
+        emit(
+          "watchers",
+          await engine.watchers.record_check(
+            d as unknown as WatcherRecordCheckInput
+          )
+        );
+        return 0;
+      }
+      if (sub === "ack_deferred") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        const hashes = parsed.flags.has("hashes")
+          ? getStringArrayFlag(parsed, "hashes")
+          : undefined;
+        if (parsed.flags.has("hashes") && (!hashes || hashes.length === 0)) {
+          throw new Error(
+            "Invalid --hashes value: expected one or more comma-separated SHA-256 hashes."
+          );
+        }
+        emit("watchers", await engine.watchers.ack_deferred(id, hashes));
+        return 0;
+      }
+      if (sub === "flush_deferred") {
+        emit("watchers", await flushDeferredWatcherAlerts(store, trust));
+        return 0;
+      }
+      if (sub === "render_setup") {
+        const platform = assertWatcherPlatform(
+          getStringFlag(parsed, "platform") ?? ""
+        );
+        const watcherId = parsed.flags.has("id")
+          ? (getStringFlag(parsed, "id") ?? "")
+          : parsed.positionals[2];
+        emit(
+          "watchers",
+          await engine.watchers.render_setup(platform, watcherId, {
+            workspaceDir,
+          })
+        );
+        return 0;
+      }
+      throw new Error(`Unknown watchers action "${parsed.positionals[1]}"`);
     }
 
     throw new Error(`Unknown command "${cmd}". Run \`perry --help\` for usage.`);

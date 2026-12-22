@@ -22,7 +22,6 @@ import {
   importEncryptedArchive,
 } from "../../src/portability/archive.js";
 import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
-import { commitVaultChanges } from "../../src/vault/git-sync.js";
 import { VaultKeyMismatchError, VaultStore } from "../../src/vault/store.js";
 
 const execFileAsync = promisify(execFile);
@@ -227,6 +226,21 @@ class StdioMcpClient {
     this.child.stdin.end();
     return exitPromise;
   }
+}
+
+async function collectEncFiles(dir: string): Promise<string[]> {
+  const results: string[] = [];
+  if (!(await pathExists(dir))) return results;
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...(await collectEncFiles(full)));
+    } else if (entry.isFile() && entry.name.endsWith(".enc")) {
+      results.push(full);
+    }
+  }
+  return results;
 }
 
 function extractRelativeMarkdownLinks(markdown: string): string[] {
@@ -458,20 +472,67 @@ describe("full E2E lifecycle", () => {
         assert.deepEqual(onboardPayload.open_branches, ["projects", "leaks"]);
         assert.equal(onboardPayload.turns.length, 1);
         assert.equal(onboardPayload.turns[0].answer, "I build audio tools and live in Zurich");
+
+        // Mutate onboarding from Antigravity MCP side and confirm via CLI afterward (bidirectional).
+        const mcpRecordRpc = await mcp.request("tools/call", {
+          name: "perry_onboarding",
+          arguments: {
+            action: "record_turn",
+            module: "work_projects_and_leaks",
+            question: "What are your main active projects?",
+            answer: "Shipping audio DSP plugin v2 and weekly launch sync",
+            open_branches: ["leaks"],
+          },
+        });
+        assert.equal(
+          (mcpRecordRpc.result as { isError?: boolean }).isError,
+          false
+        );
       } finally {
         const mcpExit = await mcp.close();
         assert.equal(mcpExit, 0);
       }
 
+      const cliAfterMcp = JSON.parse(
+        (
+          await runNodeCli(
+            CLI_ENTRY,
+            ["onboarding", "status", "--workspace", myPerry, "--json"],
+            { cwd: myPerry, env: envKey1 }
+          )
+        ).stdout
+      ) as {
+        state: string;
+        current_module: string;
+        covered_modules: string[];
+        open_branches: string[];
+        turns: Array<{ module: string; answer: string }>;
+      };
+      assert.equal(cliAfterMcp.state, "in_progress");
+      assert.equal(cliAfterMcp.current_module, "work_projects_and_leaks");
+      assert.ok(cliAfterMcp.covered_modules.includes("identity_and_rhythm"));
+      assert.ok(cliAfterMcp.covered_modules.includes("work_projects_and_leaks"));
+      assert.deepEqual(cliAfterMcp.open_branches, ["leaks"]);
+      assert.equal(cliAfterMcp.turns.length, 2);
+      assert.equal(
+        cliAfterMcp.turns[1].answer,
+        "Shipping audio DSP plugin v2 and weekly launch sync"
+      );
+
       // 3. Concurrent phone & laptop branch edits on same profile & task UUID -> real git merge
       await runGit(myPerry, ["add", ".gitignore", ".perry"], envKey1);
       await runGit(myPerry, ["commit", "-m", "chore: bootstrap workspace"], envKey1);
-      const initialVaultCommit = await commitVaultChanges(
-        myPerry,
-        new Date("2026-12-22T09:00:00Z")
-      );
-      assert.equal(initialVaultCommit.committed, true);
-      assert.match(initialVaultCommit.message ?? "", COMMIT_MSG_RE);
+      const initialSync = JSON.parse(
+        (
+          await runNodeCli(
+            CLI_ENTRY,
+            ["sync", "--no-pull", "--no-push", "--workspace", myPerry, "--json"],
+            { cwd: myPerry, env: envKey1 }
+          )
+        ).stdout
+      ) as { pulled: boolean; committed: boolean; pushed: boolean };
+      assert.equal(initialSync.committed, true);
+      assert.match(await runGit(myPerry, ["log", "-1", "--format=%s"], envKey1), COMMIT_MSG_RE);
       await runGit(myPerry, ["push", "-u", "origin", "main"], envKey1);
 
       await runGit(tmpRoot, ["clone", bareOrigin, phoneClone], envKey1);
@@ -485,58 +546,105 @@ describe("full E2E lifecycle", () => {
       const key1Buf = parseMasterKey(key1);
       const taskUuid = "11111111-2222-4333-8444-555555555555";
       try {
-        const phoneStore = new VaultStore(path.join(phoneClone, "vault"), key1Buf);
-        await phoneStore.put(
-          "profile",
-          "default",
-          { user_name: "Alex", language: "en" },
-          { mergeFields: true }
+        // Phone edits via compiled CLI.
+        await runNodeCli(
+          CLI_ENTRY,
+          [
+            "profile",
+            "patch",
+            "--workspace",
+            phoneClone,
+            "--user-name",
+            "Alex",
+            "--language",
+            "en",
+            "--json",
+          ],
+          { cwd: phoneClone, env: envKey1 }
         );
-        await phoneStore.put(
-          "task",
-          taskUuid,
-          {
-            title: "Review launch notes",
-            status: "open",
-            priority: "high",
-          },
-          { mergeFields: false }
+        await runNodeCli(
+          CLI_ENTRY,
+          [
+            "tasks",
+            "upsert",
+            "--workspace",
+            phoneClone,
+            "--id",
+            taskUuid,
+            "--title",
+            "Review launch notes",
+            "--status",
+            "open",
+            "--priority",
+            "high",
+            "--json",
+          ],
+          { cwd: phoneClone, env: envKey1 }
         );
-        const phoneCommit = await commitVaultChanges(
-          phoneClone,
-          new Date("2026-12-22T09:10:00Z")
-        );
-        assert.equal(phoneCommit.committed, true);
-        assert.match(phoneCommit.message ?? "", COMMIT_MSG_RE);
+        const phoneSync = JSON.parse(
+          (
+            await runNodeCli(
+              CLI_ENTRY,
+              ["sync", "--no-pull", "--no-push", "--workspace", phoneClone, "--json"],
+              { cwd: phoneClone, env: envKey1 }
+            )
+          ).stdout
+        ) as { pulled: boolean; committed: boolean; pushed: boolean };
+        assert.equal(phoneSync.committed, true);
+        assert.match(await runGit(phoneClone, ["log", "-1", "--format=%s"], envKey1), COMMIT_MSG_RE);
         await runGit(phoneClone, ["push", "-u", "origin", "branch-phone"], envKey1);
 
         // Ensure laptop revision timestamp sorts deterministically after phone's task edit.
         await new Promise((resolve) => setTimeout(resolve, 20));
 
-        const laptopStore = new VaultStore(path.join(laptopClone, "vault"), key1Buf);
-        await laptopStore.put(
-          "profile",
-          "default",
-          { assistant_name: "Nova", timezone: "Europe/Zurich" },
-          { mergeFields: true }
+        // Laptop edits via vendored offline bundle.
+        await runNodeCli(
+          vendoredBundle,
+          [
+            "profile",
+            "patch",
+            "--workspace",
+            laptopClone,
+            "--assistant-name",
+            "Nova",
+            "--timezone",
+            "Europe/Zurich",
+            "--json",
+          ],
+          { cwd: laptopClone, env: envKey1 }
         );
-        await laptopStore.put(
-          "task",
-          taskUuid,
-          {
-            title: "Review launch notes",
-            status: "waiting",
-            waiting_on: "Elena",
-            priority: "urgent",
-          },
-          { mergeFields: false }
+        await runNodeCli(
+          vendoredBundle,
+          [
+            "tasks",
+            "upsert",
+            "--workspace",
+            laptopClone,
+            "--id",
+            taskUuid,
+            "--title",
+            "Review launch notes",
+            "--status",
+            "waiting",
+            "--waiting-on",
+            "Elena",
+            "--priority",
+            "urgent",
+            "--json",
+          ],
+          { cwd: laptopClone, env: envKey1 }
         );
-        const laptopCommit = await commitVaultChanges(
-          laptopClone,
-          new Date("2026-12-22T09:11:00Z")
-        );
-        assert.equal(laptopCommit.committed, true);
-        assert.match(laptopCommit.message ?? "", COMMIT_MSG_RE);
+        const laptopSync = JSON.parse(
+          (
+            await runNodeCli(
+              vendoredBundle,
+              ["sync", "--no-pull", "--no-push", "--workspace", laptopClone, "--json"],
+              { cwd: laptopClone, env: envKey1 }
+            )
+          ).stdout
+        ) as { pulled: boolean; committed: boolean; pushed: boolean };
+        assert.equal(laptopSync.committed, true);
+        assert.match(await runGit(laptopClone, ["log", "-1", "--format=%s"], envKey1), COMMIT_MSG_RE);
         await runGit(laptopClone, ["push", "-u", "origin", "branch-laptop"], envKey1);
 
         // Real git merges into main — must have ZERO conflicts.
@@ -544,15 +652,33 @@ describe("full E2E lifecycle", () => {
         await runGit(myPerry, ["merge", "--no-edit", "origin/branch-phone"], envKey1);
         await runGit(myPerry, ["merge", "--no-edit", "origin/branch-laptop"], envKey1);
 
-        const mergedStore = new VaultStore(path.join(myPerry, "vault"), key1Buf);
-        const mergedProfile = await mergedStore.get<Record<string, unknown>>("profile", "default");
-        assert.ok(mergedProfile);
-        assert.equal(mergedProfile.data.user_name, "Alex");
-        assert.equal(mergedProfile.data.language, "en");
-        assert.equal(mergedProfile.data.assistant_name, "Nova");
-        assert.equal(mergedProfile.data.timezone, "Europe/Zurich");
+        const mergedProfile = JSON.parse(
+          (
+            await runNodeCli(
+              CLI_ENTRY,
+              ["profile", "get", "--workspace", myPerry, "--json"],
+              { cwd: myPerry, env: envKey1 }
+            )
+          ).stdout
+        ) as Record<string, unknown>;
+        assert.equal(mergedProfile.user_name, "Alex");
+        assert.equal(mergedProfile.language, "en");
+        assert.equal(mergedProfile.assistant_name, "Nova");
+        assert.equal(mergedProfile.timezone, "Europe/Zurich");
 
-        const mergedTask = await mergedStore.get<Record<string, unknown>>("task", taskUuid);
+        const mergedTasks = JSON.parse(
+          (
+            await runNodeCli(
+              CLI_ENTRY,
+              ["tasks", "list", "--workspace", myPerry, "--json"],
+              { cwd: myPerry, env: envKey1 }
+            )
+          ).stdout
+        ) as Array<{
+          id: string;
+          data: { title: string; status: string; waiting_on?: string; priority?: string };
+        }>;
+        const mergedTask = mergedTasks.find((t) => t.id === taskUuid);
         assert.ok(mergedTask);
         assert.equal(mergedTask.data.title, "Review launch notes");
         assert.equal(mergedTask.data.status, "waiting");
@@ -561,9 +687,32 @@ describe("full E2E lifecycle", () => {
 
         const trackedVaultFiles = await runGit(myPerry, ["ls-files", "vault/"], envKey1);
         const commitSubjects = await runGit(myPerry, ["log", "--format=%s"], envKey1);
-        for (const secretText of ["Alex", "Nova", "Zurich", "launch notes", "Elena"]) {
+        const encFiles = await collectEncFiles(path.join(myPerry, "vault"));
+        assert.ok(encFiles.length > 0);
+        const encContents = await Promise.all(
+          encFiles.map(async (f) => ({
+            file: f,
+            raw: (await readFile(f)).toString("latin1"),
+          }))
+        );
+        for (const secretText of [
+          "Alex",
+          "Nova",
+          "Zurich",
+          "launch notes",
+          "Elena",
+          "audio tools",
+          "weekly launch sync",
+        ]) {
           assert.equal(trackedVaultFiles.includes(secretText), false);
           assert.equal(commitSubjects.includes(secretText), false);
+          for (const { file, raw } of encContents) {
+            assert.equal(
+              raw.includes(secretText),
+              false,
+              `Encrypted vault file ${file} unexpectedly contained plaintext "${secretText}"`
+            );
+          }
         }
 
         // 4. Transcript sync (perry-only protects work repos) + PERRY1 encrypted archive migration
@@ -807,7 +956,7 @@ describe("full E2E lifecycle", () => {
               )
             ).stdout
           ) as { onboarding_state: string };
-          assert.equal(restoredBrief.onboarding_state, "paused");
+          assert.equal(restoredBrief.onboarding_state, "in_progress");
 
           const restoredOnboarding = JSON.parse(
             (
@@ -823,12 +972,18 @@ describe("full E2E lifecycle", () => {
             covered_modules: string[];
             turns: Array<{ answer: string }>;
           };
-          assert.equal(restoredOnboarding.state, "paused");
+          assert.equal(restoredOnboarding.state, "in_progress");
           assert.equal(restoredOnboarding.current_module, "work_projects_and_leaks");
           assert.ok(restoredOnboarding.covered_modules.includes("identity_and_rhythm"));
+          assert.ok(restoredOnboarding.covered_modules.includes("work_projects_and_leaks"));
+          assert.equal(restoredOnboarding.turns.length, 2);
           assert.equal(
             restoredOnboarding.turns[0].answer,
             "I build audio tools and live in Zurich"
+          );
+          assert.equal(
+            restoredOnboarding.turns[1].answer,
+            "Shipping audio DSP plugin v2 and weekly launch sync"
           );
 
           const restoredTasks = JSON.parse(

@@ -14,13 +14,13 @@ perry-agent проектируется по принципу **ноль откр
   - Иммутабельный путь транскрипта: `vault/transcripts/<platform>/<opaque-session-id>/<timestamp_ms>-<rand8>.enc`.
   - AAD транскрипта: `${platform}/${sessionId}|transcript|${filename}|${SCHEMA_VER}`.
 - **Проверка ключа:** `vault/keycheck.enc` шифрует константу с AAD `perry-vault|keycheck|1`. При неверном ключе открытие сейфа сразу падает с ошибкой несовпадения, а не теряет данные молча.
-- **Опциональное локальное оборачивание (`vault/key.enc`):** заворачивает 256-битный DEK отдельной парольной фразой через **`scrypt`** (`N=131072, r=8, p=1`, 32-байтная случайная соль) + **AES-256-GCM**.
+- **Хелпер локального оборачивания (`vault/key.enc`):** функции `wrapKeyWithPassphrase` / `unwrapKeyWithPassphrase` в `src/vault/crypto.ts` заворачивают 256-битный DEK отдельной парольной фразой через **`scrypt`** (`N=131072, r=8, p=1`, 32-байтная случайная соль) + **AES-256-GCM**. Сейчас эта обёртка реализована на уровне крипто-модуля и пока не подключена к CLI и автопоиску ключа (`resolveMasterKey()`).
 - **Обезличенная история Git:** каждый коммит сейфа имеет строгий формат `perry: sync YYYY-MM-DDTHH:MM:SSZ` — ни заголовки задач, ни имена, ни личные тексты никогда не попадают в коммиты или имена файлов. Защита от утечек блокирует коммит `.env`, `.env.*`, `*.key` и любых строк, совпадающих с `perry_v1_*`.
 - **Переносимый архив (`*.perry`):** начинается с ASCII-заголовка `PERRY1` (6 байт) + байт версии (`1`) + длина JSON-заголовка (`uint32BE`, 4 байта) + KDF-заголовок (`scrypt`, `N=131072, r=8, p=1`, 32-байтная соль) + конверт **AES-256-GCM** поверх сжатого gzip дампа сейфа, с AAD `PERRY1|1|<headerJson>`. При импорте всё перешифровывается ключом целевого сейфа.
 
 ## 2. Управление ключами и запрет секретов в чате
 
-- **Порядок поиска ключа на ПК:** переменная `PERRY_VAULT_KEY` → локальный RAM-агент на Unix-сокете (`0600`, `perry unlock --ttl-hours <n>`) → системный Keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service через `secret-tool`) → `PERRY_AGENT_KEY_CMD`.
+- **Порядок поиска ключа на ПК:** переменная `PERRY_VAULT_KEY` → локальный RAM-агент на Unix-сокете (`0600`, `perry unlock --ttl-hours <n>`) → системный Keychain (macOS Keychain, Windows DPAPI-файл `%LOCALAPPDATA%\perry-agent\key.dpapi` через `ProtectedData::Protect` в области `DataProtectionScope::CurrentUser`, Linux Secret Service через `secret-tool`) → `PERRY_AGENT_KEY_CMD`.
 - **Ноль секретов в контексте LLM:** ни MCP-инструменты, ни CLI-команды не принимают `PERRY_VAULT_KEY`, recovery-фразы или пароли архива `.perry` в аргументах. Редкие операции с паролем (`perry export`, `perry import`, `perry trust set --interactive`) проходят вне чата через маскированный ввод в терминале (TTY) либо одноразовый локальный экран `http://127.0.0.1:<port>/` (проверка `Host`/`Origin`, одноразовый токен, автозакрытие через 5 минут).
 - **Оффлайн-генератор ключа:** [`assets/keygen/index.html`](../../assets/keygen/index.html) генерирует `perry_v1_...` полностью в браузере через Web Crypto без единого сетевого запроса.
 

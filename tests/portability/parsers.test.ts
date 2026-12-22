@@ -218,6 +218,9 @@ test("isPerrySession enforces path boundaries and rejects unrelated work session
   assert.equal(isPerrySession({ ...base, workspace: "/Users/alice/my-perry/notes" }, []), true);
   assert.equal(isPerrySession({ ...base, workspace: "/Users/alice/my-perry-fork" }, []), false);
   assert.equal(isPerrySession({ ...base, workspace: "/tmp/my-perry/../work-client" }, []), false);
+  assert.equal(isPerrySession({ ...base, workspace: "/tmp/my-perry\\..\\work-client" }, []), false);
+  assert.equal(isPerrySession({ ...base, workspace: "/tmp/my-perry/..\\work-client" }, []), false);
+  assert.equal(isPerrySession({ ...base, workspace: "/tmp/my-dir\\..\\work-client" }, ["/tmp/my-dir"]), false);
   assert.equal(isPerrySession({ ...base, workspace: "my-perry/../work-client" }, []), false);
   assert.equal(isPerrySession({ ...base, workspace: "C:\\tmp\\my-perry\\..\\work-client" }, []), false);
   assert.equal(isPerrySession({ ...base, workspace: "/tmp/my-dir" }, ["/tmp/my-dir"]), true);

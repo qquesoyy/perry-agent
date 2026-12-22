@@ -534,19 +534,21 @@ export function isPerrySession(
   const workspace = asNonEmptyString(transcript.workspace);
   if (workspace) {
     const posixNormalized = path.posix.normalize(workspace.replaceAll("\\", "/"));
-    const resolvedNormalized = path.isAbsolute(workspace)
-      ? path.resolve(workspace).replaceAll("\\", "/")
+    const resolvedNormalized = path.isAbsolute(posixNormalized)
+      ? path.resolve(posixNormalized).replaceAll("\\", "/")
       : posixNormalized;
     const segments = resolvedNormalized.split("/").filter((s) => s.length > 0);
     if (segments.includes("my-perry")) {
       return true;
     }
-    if (path.isAbsolute(workspace)) {
-      const resolvedWs = path.resolve(workspace);
+    if (path.isAbsolute(posixNormalized)) {
+      const resolvedWs = path.resolve(posixNormalized);
       for (const rawDir of approvedPersonalDirs) {
         const dir = asNonEmptyString(rawDir);
-        if (!dir || !path.isAbsolute(dir)) continue;
-        const resolvedDir = path.resolve(dir);
+        if (!dir) continue;
+        const normalizedDir = path.posix.normalize(dir.replaceAll("\\", "/"));
+        if (!path.isAbsolute(normalizedDir)) continue;
+        const resolvedDir = path.resolve(normalizedDir);
         const prefix = resolvedDir.endsWith(path.sep)
           ? resolvedDir
           : resolvedDir + path.sep;

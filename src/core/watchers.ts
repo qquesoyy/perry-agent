@@ -21,8 +21,7 @@ import {
 } from "../types.js";
 import type { VaultStore } from "../vault/store.js";
 import { isWithinQuietHours } from "../proactive/notifier.js";
-// runner.ts does not import watchers.ts; keep buildHeadlessAllowlist reused without duplication.
-import { buildHeadlessAllowlist } from "../proactive/runner.js";
+import { buildHeadlessAllowlist } from "../proactive/allowlist.js";
 import { issueWatcherGrant } from "../security/watcher-grants.js";
 import { DEFAULT_SCHEDULE_CONFIG, getLocalDateAndTime } from "./briefing.js";
 import type { TrustManager } from "./trust.js";
@@ -274,6 +273,30 @@ function isWithinActiveHours(
   return currentMin >= startMin || currentMin < endMin;
 }
 
+const PAYMENT_TOOL_TOKENS = new Set<string>([
+  "pay",
+  "payment",
+  "payments",
+  "invoice",
+  "checkout",
+  "wire",
+  "charge",
+  "purchase",
+  "refund",
+  "transfer",
+  "withdraw",
+]);
+
+function hasPaymentToken(name: string): boolean {
+  const tokens = name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return tokens.some((tok) => PAYMENT_TOOL_TOKENS.has(tok));
+}
+
 function parseExactToolList(raw: unknown): string[] | undefined {
   if (raw === undefined) return undefined;
   if (!Array.isArray(raw)) {
@@ -295,6 +318,16 @@ function parseExactToolList(raw: unknown): string[] | undefined {
     ) {
       throw new Error(
         `Invalid or wildcard tool name in allowed_tools: "${item}"`
+      );
+    }
+    if (trimmed.toLowerCase().startsWith("perry_")) {
+      throw new Error(
+        `Perry control tool is forbidden in auto_action.allowed_tools: "${trimmed}"`
+      );
+    }
+    if (hasPaymentToken(trimmed)) {
+      throw new Error(
+        `Payment tool is forbidden in auto_action.allowed_tools: "${trimmed}"`
       );
     }
     if (!seen.has(trimmed)) {
@@ -332,11 +365,12 @@ function assertBoundedInt(
   return value;
 }
 
-function sanitizeLastError(raw: string): string {
-  return raw
+function sanitizeLastError(raw: string): string | undefined {
+  const cleaned = raw
     .replace(SECRET_TOKEN_RE, "[REDACTED]")
     .trim()
     .slice(0, WATCHER_MAX_ERROR_LENGTH);
+  return cleaned.length > 0 ? cleaned : undefined;
 }
 
 export function hashWatcherItemKey(
@@ -1176,7 +1210,6 @@ export class WatcherManager {
         alertMap.set(existingAlert.item_hash, existingAlert);
       }
     }
-    let deferredChanged = false;
     if (input.deferred_alerts !== undefined) {
       if (!Array.isArray(input.deferred_alerts)) {
         throw new Error("Invalid deferred_alerts: expected array");
@@ -1222,7 +1255,6 @@ export class WatcherManager {
           existingAlert.urgency !== nextAlert.urgency
         ) {
           alertMap.set(itemHash, nextAlert);
-          deferredChanged = true;
         }
       }
     }
@@ -1234,6 +1266,21 @@ export class WatcherManager {
         return compareLex(a.item_hash, b.item_hash);
       })
       .slice(-WATCHER_DEFERRED_ALERT_LIMIT);
+
+    const deferredChanged =
+      nextDeferredAlerts.length !== state.deferred_alerts.length ||
+      nextDeferredAlerts.some((alert, idx) => {
+        const prev = state.deferred_alerts[idx];
+        return (
+          !prev ||
+          alert.item_hash !== prev.item_hash ||
+          alert.title !== prev.title ||
+          alert.summary !== prev.summary ||
+          alert.detected_at !== prev.detected_at ||
+          alert.suggested_action !== prev.suggested_action ||
+          alert.urgency !== prev.urgency
+        );
+      });
 
     const notifiedCount = input.notified_count ?? 0;
     if (
@@ -1286,7 +1333,23 @@ export class WatcherManager {
       const auditCategory: TrustCategory =
         watcher.auto_action?.category ?? "drafts_and_vault";
 
+      // Validate and stage every executed_action BEFORE writing any audit record.
+      const stagedActionTs = [...nextActionTs];
+      const preparedActions: Array<{
+        status: "executed" | "failed";
+        target: string;
+        preview: string;
+        executed_at: string;
+        note?: string;
+      }> = [];
       for (const actionEntry of executedActions) {
+        if (
+          typeof actionEntry !== "object" ||
+          actionEntry === null ||
+          Array.isArray(actionEntry)
+        ) {
+          throw new Error("Invalid executed_action: expected object");
+        }
         if (actionEntry.status !== "executed" && actionEntry.status !== "failed") {
           throw new Error(
             `Invalid executed_action.status: "${String(actionEntry.status)}"`
@@ -1310,17 +1373,17 @@ export class WatcherManager {
 
         if (
           watcher.auto_action &&
-          countInLastHour(nextActionTs, executedAtMs) >= maxActions
+          countInLastHour(stagedActionTs, executedAtMs) >= maxActions
         ) {
           addWarning("rate_limit_exceeded");
         }
-        pushUniqueTimestamp(nextActionTs, executedAtMs);
+        pushUniqueTimestamp(stagedActionTs, executedAtMs);
 
         const noteParts: string[] = [];
         if (actionEntry.note && actionEntry.note.trim().length > 0) {
           noteParts.push(actionEntry.note.trim());
         }
-        if (actionEntry.item_key && actionEntry.item_key.trim().length > 0) {
+        if (actionEntry.item_key !== undefined) {
           noteParts.push(
             `hash:${hashWatcherItemKey(watcher.source_kind, actionEntry.item_key)}`
           );
@@ -1328,15 +1391,27 @@ export class WatcherManager {
         if (auditWarnings.length > 0) {
           noteParts.push(`warnings:${auditWarnings.join(",")}`);
         }
-
-        await this.trust.recordDirectOutcome({
-          category: auditCategory,
-          action: `watcher_auto_act:${input.id}`,
+        preparedActions.push({
           status: actionEntry.status,
           target,
           preview,
           executed_at: executedAtIso,
           ...(noteParts.length > 0 ? { note: noteParts.join(" | ") } : {}),
+        });
+      }
+
+      nextActionTs.length = 0;
+      nextActionTs.push(...stagedActionTs);
+
+      for (const prepared of preparedActions) {
+        await this.trust.recordDirectOutcome({
+          category: auditCategory,
+          action: `watcher_auto_act:${input.id}`,
+          status: prepared.status,
+          target: prepared.target,
+          preview: prepared.preview,
+          executed_at: prepared.executed_at,
+          ...(prepared.note !== undefined ? { note: prepared.note } : {}),
         });
       }
     }
@@ -1499,8 +1574,11 @@ export class WatcherManager {
     if (platform === "antigravity") {
       const cronExpr = buildCronForInterval(recommendedInterval);
       const grantSet = new Set<string>(
-        buildHeadlessAllowlist(schedule.approved_background_connectors)
+        buildHeadlessAllowlist(schedule.approved_background_connectors).filter(
+          (tool) => !tool.toLowerCase().startsWith("perry_")
+        )
       );
+      grantSet.add("perry_watchers");
       for (const item of targetWatchers) {
         if (
           item.watcher.enabled &&
@@ -1513,6 +1591,8 @@ export class WatcherManager {
               tool.length > 0 &&
               !tool.includes("*") &&
               !tool.includes("?") &&
+              !tool.toLowerCase().startsWith("perry_") &&
+              !hasPaymentToken(tool) &&
               SAFE_TOOL_NAME_RE.test(tool)
             ) {
               grantSet.add(tool);

@@ -1158,3 +1158,181 @@ test("fix round 1 regressions: ackDeferred hash check, allowlist filter, seed va
     assert.equal(consumed?.grant_id, legit.grant_id);
   });
 });
+
+test("fix round 2 regressions: perry_ isolation, atomic executed_actions, future grant, 51st older alert, whitespace error", async () => {
+  await withTempWatchers(async ({ store, trust, grantsDir, manager }) => {
+    // 1. renderSetup("antigravity") includes perry_watchers, excludes other SAFE_READ_ONLY_PERRY_TOOLS,
+    //    keeps vetted external read-only connectors, and rejects perry_* / payment tools in allowed_tools
+    await store.put("schedule", "default", {
+      timezone: "UTC",
+      morning_time: "08:30",
+      evening_time: "20:30",
+      weekly_day: 0,
+      weekly_time: "18:00",
+      quiet_hours_start: "22:00",
+      quiet_hours_end: "08:00",
+      max_notifications_per_hour: 3,
+      enabled_rituals: ["morning", "evening", "weekly", "reminders"],
+      approved_background_connectors: ["gcal.list_events"],
+    });
+    for (const forbiddenTool of [
+      "perry_trust",
+      "perry_memory",
+      "perry_schedule",
+      "perry_watchers",
+      "stripe.create_payment",
+      "bank_pay_bill",
+    ]) {
+      await assert.rejects(() =>
+        manager.upsert({
+          title: `Bad tool ${forbiddenTool}`,
+          source_kind: "calendar",
+          condition: "x",
+          action_mode: "auto_act",
+          confirmed_auto_act: true,
+          auto_action: {
+            category: "calendar_write",
+            instruction: "Do x",
+            target_scope: "Scope",
+            allowed_tools: [forbiddenTool],
+          },
+        })
+      );
+    }
+
+    const autoW = await manager.upsert({
+      title: "External auto",
+      source_kind: "calendar",
+      condition: "8Floor",
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Copy",
+        target_scope: "Stability",
+        allowed_tools: ["mcp__gcal__create_event"],
+      },
+    });
+    const anti = await manager.renderSetup("antigravity", autoW.id);
+    const grants =
+      (
+        anti.sidecar as {
+          agent_permissions?: { access_grants?: string[] };
+        }
+      ).agent_permissions?.access_grants ?? [];
+    assert.ok(grants.includes("perry_watchers"));
+    assert.ok(grants.includes("gcal.list_events"));
+    assert.ok(grants.includes("mcp__gcal__create_event"));
+    for (const otherPerryTool of [
+      "perry_session_briefing",
+      "perry_tasks",
+      "perry_life_tracker",
+      "perry_research",
+      "perry_memory",
+      "perry_comms_snapshot",
+      "perry_approvals",
+      "perry_handoff",
+      "perry_schedule",
+    ]) {
+      assert.equal(grants.includes(otherPerryTool), false);
+    }
+
+    // 2. recordCheck validates all executed_actions before writing ANY audit entry
+    await assert.rejects(() =>
+      manager.recordCheck({
+        id: autoW.id,
+        status: "auto_acted",
+        executed_actions: [
+          { status: "executed", target: "Stability", preview: "Event 1" },
+          { status: "executed", target: "   ", preview: "Invalid target" },
+        ],
+      })
+    );
+    assert.equal((await trust.auditLog()).length, 0);
+
+    // 3. consumeMatchingWatcherGrant ignores future-dated grant (issued_at_ms > nowMs)
+    const nowMs = 1_766_400_000_000;
+    const futurePath = path.join(
+      grantsDir,
+      "grant-88888888-8888-4888-8888-888888888888.json"
+    );
+    const legit = await issueWatcherGrant({
+      watcherId: autoW.id,
+      category: "calendar_write",
+      nowMs,
+      grantsDir,
+    });
+    await writeFile(
+      futurePath,
+      JSON.stringify({
+        grant_id: "88888888-8888-4888-8888-888888888888",
+        watcher_id: autoW.id,
+        category: "calendar_write",
+        issued_at_ms: nowMs + 60_000,
+        expires_at_ms: nowMs + 60_000 + WATCHER_GRANT_TTL_MS,
+      }),
+      "utf8"
+    );
+    const futureConsumed = await consumeMatchingWatcherGrant(
+      "calendar_write",
+      "any_tool",
+      { nowMs: nowMs + 1000, grantsDir }
+    );
+    assert.equal(futureConsumed?.grant_id, legit.grant_id);
+    const secondTry = await consumeMatchingWatcherGrant(
+      "calendar_write",
+      "any_tool",
+      { nowMs: nowMs + 1000, grantsDir }
+    );
+    assert.equal(secondTry, null);
+
+    // 4. 51st alert older than all 50 existing deferred_alerts on ok_silent returns written: false
+    const vol = await manager.upsert({
+      title: "Deferred cap",
+      source_kind: "web",
+      condition: "price",
+    });
+    const baseMs = Date.parse("2026-12-22T10:00:00Z");
+    const fifty = Array.from({ length: 50 }, (_, i) => ({
+      item_key: `new-${i}`,
+      title: `New ${i}`,
+      summary: `Summary ${i}`,
+      detected_at: new Date(baseMs + (i + 1) * 60_000).toISOString(),
+    }));
+    await manager.recordCheck({
+      id: vol.id,
+      status: "ok_silent",
+      deferred_alerts: fifty,
+      checked_at: new Date(baseMs + 60 * 60_000).toISOString(),
+    });
+    const older51st = await manager.recordCheck({
+      id: vol.id,
+      status: "ok_silent",
+      deferred_alerts: [
+        {
+          item_key: "ancient-item",
+          title: "Ancient",
+          summary: "Too old to keep",
+          detected_at: new Date(baseMs - 60_000).toISOString(),
+        },
+      ],
+      checked_at: new Date(baseMs + 61 * 60_000).toISOString(),
+    });
+    assert.equal(older51st.written, false);
+
+    // 5. status: "error" with whitespace-only error preserves previous last_error
+    await manager.recordCheck({
+      id: vol.id,
+      status: "error",
+      error: "network timeout",
+      checked_at: new Date(baseMs + 62 * 60_000).toISOString(),
+    });
+    const wsErr = await manager.recordCheck({
+      id: vol.id,
+      status: "error",
+      error: "   ",
+      checked_at: new Date(baseMs + 63 * 60_000).toISOString(),
+    });
+    assert.equal(wsErr.state.last_error, "network timeout");
+  });
+});

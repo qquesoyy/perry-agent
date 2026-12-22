@@ -292,6 +292,14 @@ export async function issueWatcherGrant(input: {
   return record;
 }
 
+function isGrantActiveAt(record: WatcherGrantRecord, nowMs: number): boolean {
+  return (
+    record.issued_at_ms <= nowMs &&
+    record.expires_at_ms > nowMs &&
+    record.expires_at_ms - nowMs <= WATCHER_GRANT_TTL_MS
+  );
+}
+
 export async function consumeMatchingWatcherGrant(
   category: TrustCategory,
   toolName: string,
@@ -348,6 +356,9 @@ export async function consumeMatchingWatcherGrant(
       await unlink(filePath).catch(() => {});
       continue;
     }
+    if (!isGrantActiveAt(record, nowMs)) {
+      continue;
+    }
     candidates.push({ name, filePath, record });
   }
 
@@ -391,7 +402,7 @@ export async function consumeMatchingWatcherGrant(
       const claimed = await readGrantFile(claimedPath);
       if (
         claimed &&
-        claimed.expires_at_ms > nowMs &&
+        isGrantActiveAt(claimed, nowMs) &&
         claimed.category === category &&
         (!claimed.allowed_tools ||
           claimed.allowed_tools.length === 0 ||

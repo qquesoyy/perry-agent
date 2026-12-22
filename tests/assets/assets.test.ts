@@ -296,6 +296,12 @@ describe("modular skills (assets/skills)", () => {
     assert.match(content, /\bconfirmed_auto_act\b/);
     assert.match(content, /\bpayments\b/);
     assert.match(content, /\brender_setup\b/);
+    assert.match(content, /\bdeferred_watcher_alerts\b/);
+    assert.match(content, /\bdeferred_ready\b/);
+    assert.match(content, /perry run-ritual reminders/);
+    assert.match(content, /perry watchers set-mode <id> auto_act --interactive --data/);
+    assert.doesNotMatch(content, /runRitual\("reminders"\)/);
+    assert.doesNotMatch(content, /Zero plaintext at rest/i);
     assert.doesNotMatch(content, /\/Users\//);
   });
 });

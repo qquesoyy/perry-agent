@@ -577,15 +577,18 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
 
     for (const filename of forbiddenPaths) {
       const files = [{ filename, status: "added" }];
-      assert.equal(
-        validate({
-          files,
-          baseExistingFiles: [],
-          changedFilesCount: 1,
-          headTreeEntries: toBlobEntries(files),
-        }).ok,
-        false,
-        `Should reject forbidden path: ${filename}`
+      const result = validate({
+        files,
+        baseExistingFiles: [],
+        changedFilesCount: 1,
+        headTreeEntries: toBlobEntries(files),
+        headTreeTruncated: false,
+      });
+      assert.equal(result.ok, false, `Should reject forbidden path: ${filename}`);
+      assert.match(
+        result.reason ?? "",
+        /Disallowed path/i,
+        `Should reject forbidden path via path allowlist: ${filename}`
       );
     }
 

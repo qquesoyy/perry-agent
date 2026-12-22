@@ -1018,3 +1018,143 @@ test("consumeMatchingWatcherGrant ignores corrupt grant JSON without crashing", 
     assert.equal(consumed?.grant_id, valid.grant_id);
   });
 });
+
+test("fix round 1 regressions: ackDeferred hash check, allowlist filter, seed validation order, last_error preserve, forged grant TTL", async () => {
+  await withTempWatchers(async ({ store, grantsDir, manager }) => {
+    // 1. ackDeferred rejects non-SHA256 strings (raw text, uppercase hex, short hex)
+    const w = await manager.upsert({
+      title: "Hash validation",
+      source_kind: "calendar",
+      condition: "new event",
+    });
+    for (const badHash of [
+      "raw event title with secret",
+      "A".repeat(64),
+      "0123abcd",
+    ]) {
+      await assert.rejects(
+        () => manager.ackDeferred(w.id, [badHash]),
+        /SHA-256|item_hash/i
+      );
+    }
+
+    // 2. renderSetup("antigravity") filters approved_background_connectors via buildHeadlessAllowlist
+    await store.put("schedule", "default", {
+      timezone: "UTC",
+      morning_time: "08:30",
+      evening_time: "20:30",
+      weekly_day: 0,
+      weekly_time: "18:00",
+      quiet_hours_start: "22:00",
+      quiet_hours_end: "08:00",
+      max_notifications_per_hour: 3,
+      enabled_rituals: ["morning", "evening", "weekly", "reminders"],
+      approved_background_connectors: [
+        "gcal.list_events",
+        "shell.exec",
+        "gmail.send_email",
+        "payments.charge",
+      ],
+    });
+    const autoW = await manager.upsert({
+      title: "Scoped auto",
+      source_kind: "calendar",
+      condition: "8Floor",
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Copy",
+        target_scope: "Stability",
+        allowed_tools: ["mcp__gcal__create_event"],
+      },
+    });
+    const anti = await manager.renderSetup("antigravity", autoW.id);
+    const grants =
+      (
+        anti.sidecar as {
+          agent_permissions?: { access_grants?: string[] };
+        }
+      ).agent_permissions?.access_grants ?? [];
+    assert.ok(grants.includes("gcal.list_events"));
+    assert.ok(grants.includes("mcp__gcal__create_event"));
+    assert.equal(grants.includes("shell.exec"), false);
+    assert.equal(grants.includes("gmail.send_email"), false);
+    assert.equal(grants.includes("payments.charge"), false);
+
+    // 3. upsert rejects invalid seed_seen_keys BEFORE creating orphaned watcher record
+    const nonArrayId = "22222222-2222-4222-8222-222222222222";
+    await assert.rejects(() =>
+      manager.upsert({
+        id: nonArrayId,
+        title: "Orphan non-array",
+        source_kind: "calendar",
+        condition: "x",
+        seed_seen_keys: "not-an-array" as never,
+      })
+    );
+    assert.equal(await store.get("watcher", nonArrayId), null);
+
+    const emptyElemId = "33333333-3333-4333-8333-333333333333";
+    await assert.rejects(() =>
+      manager.upsert({
+        id: emptyElemId,
+        title: "Orphan empty seed",
+        source_kind: "calendar",
+        condition: "x",
+        seed_seen_keys: ["valid-key", "   "],
+      })
+    );
+    assert.equal(await store.get("watcher", emptyElemId), null);
+
+    // 4. recordCheck with status: "error" and omitted error preserves previous last_error
+    await manager.recordCheck({
+      id: w.id,
+      status: "error",
+      error: "initial failure",
+      checked_at: "2026-12-22T10:00:00Z",
+    });
+    const stillErr = await manager.recordCheck({
+      id: w.id,
+      status: "error",
+      checked_at: "2026-12-22T10:15:00Z",
+    });
+    assert.equal(stillErr.state.last_error, "initial failure");
+    const cleared = await manager.recordCheck({
+      id: w.id,
+      status: "ok_silent",
+      checked_at: "2026-12-22T10:30:00Z",
+    });
+    assert.equal(cleared.state.last_error, undefined);
+
+    // 5. consumeMatchingWatcherGrant rejects forged grant with TTL > WATCHER_GRANT_TTL_MS
+    const nowMs = 1_766_400_000_000;
+    const legit = await issueWatcherGrant({
+      watcherId: w.id,
+      category: "calendar_write",
+      nowMs,
+      grantsDir,
+    });
+    const forgedPath = path.join(
+      grantsDir,
+      "grant-99999999-9999-4999-8999-999999999999.json"
+    );
+    await writeFile(
+      forgedPath,
+      JSON.stringify({
+        grant_id: "99999999-9999-4999-8999-999999999999",
+        watcher_id: w.id,
+        category: "calendar_write",
+        issued_at_ms: nowMs - 10_000,
+        expires_at_ms: nowMs - 10_000 + WATCHER_GRANT_TTL_MS + 60_000,
+      }),
+      "utf8"
+    );
+    const consumed = await consumeMatchingWatcherGrant(
+      "calendar_write",
+      "any_tool",
+      { nowMs: nowMs + 1000, grantsDir }
+    );
+    assert.equal(consumed?.grant_id, legit.grant_id);
+  });
+});

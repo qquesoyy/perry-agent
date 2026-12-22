@@ -183,7 +183,8 @@ async function readGrantFile(filePath: string): Promise<WatcherGrantRecord | nul
     !Number.isFinite(rec.issued_at_ms) ||
     typeof rec.expires_at_ms !== "number" ||
     !Number.isFinite(rec.expires_at_ms) ||
-    rec.expires_at_ms <= rec.issued_at_ms
+    rec.expires_at_ms <= rec.issued_at_ms ||
+    rec.expires_at_ms - rec.issued_at_ms > WATCHER_GRANT_TTL_MS
   ) {
     return null;
   }
@@ -375,7 +376,14 @@ export async function consumeMatchingWatcherGrant(
     try {
       await rename(candidate.filePath, claimedPath);
     } catch (err) {
-      if (isEnoent(err)) continue;
+      const errCode = (err as { code?: unknown }).code;
+      if (
+        errCode === "ENOENT" ||
+        (process.platform === "win32" &&
+          (errCode === "EPERM" || errCode === "EBUSY" || errCode === "EACCES"))
+      ) {
+        continue;
+      }
       throw err;
     }
 

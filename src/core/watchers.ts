@@ -21,6 +21,8 @@ import {
 } from "../types.js";
 import type { VaultStore } from "../vault/store.js";
 import { isWithinQuietHours } from "../proactive/notifier.js";
+// runner.ts does not import watchers.ts; keep buildHeadlessAllowlist reused without duplication.
+import { buildHeadlessAllowlist } from "../proactive/runner.js";
 import { issueWatcherGrant } from "../security/watcher-grants.js";
 import { DEFAULT_SCHEDULE_CONFIG, getLocalDateAndTime } from "./briefing.js";
 import type { TrustManager } from "./trust.js";
@@ -44,6 +46,7 @@ const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HH_MM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 const SAFE_TOOL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const SECRET_TOKEN_RE = /perry_v1_[A-Za-z0-9_-]+/g;
 
 const VALID_SOURCE_KINDS = new Set<WatcherSourceKind>([
@@ -820,21 +823,25 @@ export class WatcherManager {
       updated_at: nowIso,
     };
 
+    let seedHashes: string[] = [];
+    if (input.seed_seen_keys !== undefined) {
+      if (!Array.isArray(input.seed_seen_keys)) {
+        throw new Error("Invalid seed_seen_keys: expected array");
+      }
+      seedHashes = input.seed_seen_keys.map((key) =>
+        hashWatcherItemKey(sourceKind, key)
+      );
+    }
+
     await this.store.put("watcher", id, watcher, { mergeFields: false });
 
     const currentState = normalizeState(id, existingStateEnv?.data);
     let nextState = currentState;
     let shouldWriteState = !existingStateEnv;
-    if (input.seed_seen_keys && input.seed_seen_keys.length > 0) {
-      if (!Array.isArray(input.seed_seen_keys)) {
-        throw new Error("Invalid seed_seen_keys: expected array");
-      }
-      const hashed = input.seed_seen_keys.map((key) =>
-        hashWatcherItemKey(sourceKind, key)
-      );
+    if (seedHashes.length > 0) {
       const merged = appendUniqueHashes(
         currentState.seen_hashes,
-        hashed,
+        seedHashes,
         WATCHER_HASH_LIMIT
       );
       if (merged.addedCount > 0) {
@@ -1350,6 +1357,13 @@ export class WatcherManager {
       return { written: false, state };
     }
 
+    const nextLastError =
+      status === "error"
+        ? sanitizedError !== undefined
+          ? sanitizedError
+          : state.last_error
+        : undefined;
+
     const nextState: WatcherStateData = {
       watcher_id: input.id,
       last_checked_at: checkedAtIso,
@@ -1359,9 +1373,7 @@ export class WatcherManager {
       deferred_alerts: nextDeferredAlerts,
       recent_action_timestamps_ms: nextActionTs.sort((a, b) => a - b),
       recent_notification_timestamps_ms: nextNotificationTs.sort((a, b) => a - b),
-      ...(status === "error" && sanitizedError !== undefined
-        ? { last_error: sanitizedError }
-        : {}),
+      ...(nextLastError !== undefined ? { last_error: nextLastError } : {}),
     };
 
     await this.store.put("watcher_state", input.id, nextState, {
@@ -1380,9 +1392,19 @@ export class WatcherManager {
     itemHashes?: string[]
   ): Promise<{ remaining: number; written: boolean }> {
     const { state } = await this.get(id);
+    if (itemHashes !== undefined && !Array.isArray(itemHashes)) {
+      throw new Error("Invalid item_hashes: expected array");
+    }
     const targets =
       itemHashes && itemHashes.length > 0
-        ? itemHashes.map((h) => assertNonEmpty(h, "item_hash"))
+        ? itemHashes.map((h) => {
+            if (typeof h !== "string" || !SHA256_HEX_RE.test(h)) {
+              throw new Error(
+                "Invalid item_hash: expected lowercase 64-char hex SHA-256"
+              );
+            }
+            return h;
+          })
         : state.deferred_alerts.map((a) => a.item_hash);
 
     if (targets.length === 0) {
@@ -1476,18 +1498,9 @@ export class WatcherManager {
 
     if (platform === "antigravity") {
       const cronExpr = buildCronForInterval(recommendedInterval);
-      const grantSet = new Set<string>();
-      for (const connector of schedule.approved_background_connectors ?? []) {
-        const trimmed = connector.trim();
-        if (
-          trimmed.length > 0 &&
-          !trimmed.includes("*") &&
-          !trimmed.includes("?") &&
-          SAFE_TOOL_NAME_RE.test(trimmed)
-        ) {
-          grantSet.add(trimmed);
-        }
-      }
+      const grantSet = new Set<string>(
+        buildHeadlessAllowlist(schedule.approved_background_connectors)
+      );
       for (const item of targetWatchers) {
         if (
           item.watcher.enabled &&

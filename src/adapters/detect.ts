@@ -366,11 +366,15 @@ function quoteShellArg(value: string): string {
 export function formatPerryHookCommand(
   event: "pre-tool-use" | "post-tool-use",
   platform: "claude" | "antigravity",
-  perryBin?: string
+  perryBin?: string,
+  workspaceDir?: string
 ): string {
   const bin = perryBin?.trim() || "perry";
   const prefix = isScriptPath(bin)
     ? `${quoteShellArg(process.execPath)} ${quoteShellArg(bin)}`
     : quoteShellArg(bin);
-  return `${prefix} hook ${event} --platform ${platform} --source perry-agent`;
+  const wsPart = workspaceDir
+    ? ` --workspace ${quoteShellArg(path.resolve(workspaceDir))}`
+    : "";
+  return `${prefix} hook ${event} --platform ${platform}${wsPart} --source perry-agent`;
 }

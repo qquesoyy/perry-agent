@@ -105,7 +105,8 @@ export async function installAntigravity(
               command: formatPerryHookCommand(
                 "pre-tool-use",
                 "antigravity",
-                opts?.perryBin
+                opts?.perryBin,
+                opts?.workspaceDir
               ),
             },
           ],
@@ -120,7 +121,8 @@ export async function installAntigravity(
               command: formatPerryHookCommand(
                 "post-tool-use",
                 "antigravity",
-                opts?.perryBin
+                opts?.perryBin,
+                opts?.workspaceDir
               ),
             },
           ],
@@ -152,7 +154,7 @@ export async function installAntigravity(
       "sidecar.json"
     );
     assertInsideDir(paths.antigravitySidecarsDir, sidecarPath);
-    if (opts?.preserveExistingSidecars && (await pathExists(sidecarPath))) {
+    if (opts?.preserveExistingSidecars) {
       continue;
     }
     const sidecar = generateAntigravitySidecar(ritual, schedule, timezone);

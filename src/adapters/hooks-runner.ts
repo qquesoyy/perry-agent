@@ -41,7 +41,92 @@ const PAYMENT_TOKENS = new Set([
   "invoice",
   "stripe",
   "paypal",
+  "transfer",
+  "refund",
 ]);
+
+const BUILTIN_READ_ONLY_TOOLS = new Set([
+  "Read",
+  "Glob",
+  "Grep",
+  "LS",
+  "WebSearch",
+  "WebFetch",
+  "ListDir",
+  "FindByName",
+  "GrepSearch",
+  "ViewFile",
+]);
+
+const PERRY_TOOL_ACTIONS: Readonly<
+  Record<string, Readonly<Record<string, TrustCategory>>>
+> = {
+  perry_profile: {
+    get: "read_only",
+    patch: "drafts_and_vault",
+  },
+  perry_onboarding: {
+    status: "read_only",
+    record_turn: "drafts_and_vault",
+    pause: "drafts_and_vault",
+    complete: "drafts_and_vault",
+  },
+  perry_memory: {
+    search: "read_only",
+    upsert: "drafts_and_vault",
+  },
+  perry_tasks: {
+    list: "read_only",
+    upsert: "drafts_and_vault",
+    complete: "drafts_and_vault",
+    snooze: "drafts_and_vault",
+  },
+  perry_life_tracker: {
+    summary: "read_only",
+    weekly_review: "read_only",
+    log: "drafts_and_vault",
+    upsert_goal: "drafts_and_vault",
+  },
+  perry_research: {
+    list: "read_only",
+    upsert: "drafts_and_vault",
+    archive: "drafts_and_vault",
+  },
+  perry_files_index: {
+    search: "read_only",
+    register: "drafts_and_vault",
+  },
+  perry_comms_snapshot: {
+    get: "read_only",
+    save: "drafts_and_vault",
+  },
+  perry_trust: {
+    list_policies: "read_only",
+    check: "read_only",
+    tighten: "drafts_and_vault",
+  },
+  perry_approvals: {
+    list_pending: "read_only",
+    audit_log: "read_only",
+    request: "drafts_and_vault",
+    record_outcome: "drafts_and_vault",
+  },
+  perry_handoff: {
+    latest: "read_only",
+    save: "drafts_and_vault",
+  },
+  perry_transcripts: {
+    search: "read_only",
+    get_digest: "read_only",
+    sync: "drafts_and_vault",
+  },
+  perry_schedule: {
+    get: "read_only",
+    list_runs: "read_only",
+    update: "drafts_and_vault",
+    record_run: "drafts_and_vault",
+  },
+};
 
 const COMMS_PHRASES = [
   "send_email",
@@ -128,6 +213,14 @@ const MUTATING_TOKENS = new Set([
   "clear",
   "transfer",
   "archive",
+  "forward",
+  "upload",
+  "copy",
+  "change",
+  "revoke",
+  "truncate",
+  "destroy",
+  "broadcast",
   "and",
   "or",
   "then",
@@ -163,9 +256,41 @@ function hasAllTokens(tokens: Set<string>, a: string[], b: string[]): boolean {
   return a.some((x) => tokens.has(x)) && b.some((y) => tokens.has(y));
 }
 
-export function classifyToolCategory(toolName: string): TrustCategory | null {
+function classifyPerryTool(
+  normalized: string,
+  toolInput?: Record<string, unknown>
+): TrustCategory | null {
+  const match = /^(?:mcp__perry[-_]agent__)?(perry_[a-z_]+)$/i.exec(normalized);
+  if (!match) return null;
+  const tool = match[1].toLowerCase();
+  if (tool === "perry_session_briefing") {
+    return "read_only";
+  }
+  if (tool === "perry_notify") {
+    return "drafts_and_vault";
+  }
+  const actionMap = PERRY_TOOL_ACTIONS[tool];
+  if (!actionMap) return null;
+  const action =
+    typeof toolInput?.action === "string" ? toolInput.action.trim().toLowerCase() : "";
+  return actionMap[action] ?? null;
+}
+
+export function classifyToolCategory(
+  toolName: string,
+  toolInput?: Record<string, unknown>
+): TrustCategory | null {
   const normalized = toolName.trim();
   if (normalized.length === 0) return null;
+
+  if (BUILTIN_READ_ONLY_TOOLS.has(normalized)) {
+    return "read_only";
+  }
+
+  const perryMatch = /^(?:mcp__perry[-_]agent__)?perry_[a-z_]+$/i.test(normalized);
+  if (perryMatch) {
+    return classifyPerryTool(normalized, toolInput);
+  }
 
   const allTokensList = splitIdentifierTokens(normalized);
   if (allTokensList.length === 0) return null;
@@ -182,7 +307,13 @@ export function classifyToolCategory(toolName: string): TrustCategory | null {
     hasAnyPhrase(snake, COMMS_PHRASES) ||
     allTokens.has("deliver") ||
     allTokens.has("dm") ||
-    hasAllTokens(allTokens, ["send", "reply"], ["email", "mail", "message", "msg", "sms", "slack"])
+    hasAllTokens(
+      allTokens,
+      ["send", "reply", "forward", "post"],
+      ["email", "mail", "message", "msg", "sms", "slack", "gmail"]
+    ) ||
+    hasAllTokens(allTokens, ["gmail"], ["send", "reply", "forward"]) ||
+    hasAllTokens(allTokens, ["slack"], ["post"])
   ) {
     return "comms_send";
   }
@@ -206,7 +337,7 @@ export function classifyToolCategory(toolName: string): TrustCategory | null {
     hasAllTokens(
       allTokens,
       ["delete", "remove", "trash", "erase"],
-      ["file", "files", "path", "dir", "folder", "doc", "document"]
+      ["file", "files", "path", "dir", "folder", "doc", "document", "item", "object", "blob", "record"]
     )
   ) {
     return "file_delete";
@@ -221,13 +352,6 @@ export function classifyToolCategory(toolName: string): TrustCategory | null {
 
   if (hasAnyPhrase(snake, FILE_ORGANIZE_PHRASES) || allTokens.has("organize")) {
     return "file_organize";
-  }
-
-  const isExactPerryBriefing =
-    normalized === "perry_session_briefing" ||
-    /^mcp__perry[-_]agent__perry_session_briefing$/i.test(normalized);
-  if (isExactPerryBriefing) {
-    return "read_only";
   }
 
   if (
@@ -258,7 +382,8 @@ export async function evaluateGuardHook(
     };
   }
 
-  const category = classifyToolCategory(toolName);
+  const toolInput = payload.tool_input ?? payload.toolInput;
+  const category = classifyToolCategory(toolName, toolInput);
   if (category === null) {
     return {
       decision: "ask",
@@ -327,7 +452,8 @@ export async function handlePostToolUseHook(
     return { recorded: true, approval_id: explicitId, status };
   }
 
-  const category = classifyToolCategory(toolName);
+  const toolInput = payload.tool_input ?? payload.toolInput;
+  const category = classifyToolCategory(toolName, toolInput);
   if (!category) {
     return { recorded: false };
   }

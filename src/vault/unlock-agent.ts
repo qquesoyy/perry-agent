@@ -97,7 +97,7 @@ async function prepareSocketPath(socketPath: string): Promise<void> {
 
 export async function startUnlockAgent(
   masterKey: string,
-  opts?: { socketPath?: string; ttlMs?: number }
+  opts?: { socketPath?: string; ttlMs?: number; onClose?: () => void }
 ): Promise<UnlockAgentHandle> {
   let keyBuf: Buffer | null = parseMasterKey(masterKey);
   const ttlMs = opts?.ttlMs ?? DEFAULT_TTL_MS;
@@ -194,6 +194,7 @@ export async function startUnlockAgent(
           });
         }
       }
+      opts?.onClose?.();
     })();
     return closePromise;
   };

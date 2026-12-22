@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import type { Readable, Writable } from "node:stream";
+import { pathExists } from "../adapters/detect.js";
 import {
   evaluateGuardHook,
   handlePostToolUseHook,
@@ -97,6 +98,7 @@ export interface CliRuntimeOptions {
   stdout?: Writable;
   stderr?: Writable;
   isTTY?: boolean;
+  stderrIsTTY?: boolean;
   outOfBandConfirmed?: boolean;
   keychain?: KeychainBackend;
   socketPath?: string;
@@ -417,6 +419,35 @@ function formatHuman(command: string, result: unknown): string {
   return `${JSON.stringify(result, null, 2)}\n`;
 }
 
+async function isVaultInitialized(workspaceDir: string): Promise<boolean> {
+  const vaultDir = path.join(workspaceDir, "vault");
+  const [hasManifest, hasKeycheck] = await Promise.all([
+    pathExists(path.join(vaultDir, "manifest.json")),
+    pathExists(path.join(vaultDir, "keycheck.enc")),
+  ]);
+  return hasManifest && hasKeycheck;
+}
+
+function emitPreToolUseDecision(
+  stdout: Writable,
+  platform: string,
+  decision: { decision: "allow" | "ask" | "deny"; reason?: string }
+): void {
+  if (platform === "claude") {
+    stdout.write(
+      `${JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: decision.decision,
+          ...(decision.reason ? { permissionDecisionReason: decision.reason } : {}),
+        },
+      })}\n`
+    );
+  } else {
+    stdout.write(`${JSON.stringify(decision)}\n`);
+  }
+}
+
 export async function runCli(
   argv: string[],
   runtime?: CliRuntimeOptions
@@ -426,6 +457,8 @@ export async function runCli(
   const stdout = runtime?.stdout ?? process.stdout;
   const stderr = runtime?.stderr ?? process.stderr;
   const isTTY = runtime?.isTTY ?? Boolean(process.stdin.isTTY);
+  const stderrIsTTY =
+    runtime?.stderrIsTTY ?? (runtime?.stderr ? false : Boolean(process.stderr.isTTY));
   const homeDir = runtime?.homeDir;
 
   let parsed: ParsedArgs;
@@ -487,8 +520,10 @@ export async function runCli(
       const platforms = platformsRaw as PlatformName[] | undefined;
       const shouldInitVault = getBoolFlag(parsed, "init-vault");
       const dryRun = getBoolFlag(parsed, "dry-run");
+      const keychain = runtime?.keychain ?? createPlatformKeychain();
       let keyBuf: Buffer | undefined;
       let generatedKey: string | undefined;
+      let keychainAvailable = false;
       let storedInKeychain = false;
       if (shouldInitVault && !dryRun) {
         try {
@@ -505,25 +540,18 @@ export async function runCli(
           }
           generatedKey = generateMasterKey();
           keyBuf = parseMasterKey(generatedKey);
-          const keychain = runtime?.keychain ?? createPlatformKeychain();
-          if (await keychain.isAvailable()) {
-            try {
-              await keychain.set(generatedKey);
-              storedInKeychain = true;
-            } catch {
-              storedInKeychain = false;
-            }
-          }
-          if (!storedInKeychain && (!isTTY || wantJson)) {
+          keychainAvailable = await keychain.isAvailable();
+          if (!keychainAvailable && (!isTTY || !stderrIsTTY || wantJson)) {
             keyBuf.fill(0);
             keyBuf = undefined;
             throw new Error(
-              "Refusing to initialize vault with a newly generated key because OS keychain is unavailable and the key cannot be safely displayed in non-TTY or --json mode. Configure PERRY_VAULT_KEY or OS keychain and retry."
+              "Refusing to initialize vault with a newly generated key because OS keychain is unavailable and the key cannot be safely displayed in non-TTY stderr or --json mode. Configure PERRY_VAULT_KEY or OS keychain and retry."
             );
           }
         }
       }
       try {
+        // Install and validate platform adapters FIRST so adapter errors never leave an orphaned vault/key.
         const res = await runInit({
           homeDir,
           workspaceDir,
@@ -531,17 +559,48 @@ export async function runCli(
           perryBin: getStringFlag(parsed, "perry-bin"),
           platforms,
           dryRun,
-          initVault: shouldInitVault,
-          key: keyBuf,
+          initVault: shouldInitVault && !generatedKey,
+          key: generatedKey ? undefined : keyBuf,
         });
-        if (generatedKey && storedInKeychain) {
-          stderr.write(
-            "Generated a new master key and stored it in OS keychain.\n"
-          );
-        } else if (generatedKey && !wantJson && isTTY) {
-          stderr.write(
-            `Generated a new master key. Save it securely in your password manager/keychain.\nStore this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}\n`
-          );
+        if (generatedKey && keyBuf && !dryRun) {
+          if (keychainAvailable) {
+            try {
+              await keychain.set(generatedKey);
+              storedInKeychain = true;
+            } catch {
+              storedInKeychain = false;
+            }
+          }
+          if (!storedInKeychain && (!isTTY || !stderrIsTTY || wantJson)) {
+            throw new Error(
+              "Refusing to initialize vault with a newly generated key because storing in OS keychain failed and the key cannot be safely displayed in non-TTY stderr or --json mode."
+            );
+          }
+          try {
+            await runInit({
+              homeDir,
+              workspaceDir,
+              platforms: [],
+              dryRun: false,
+              initVault: true,
+              key: keyBuf,
+            });
+          } catch (err) {
+            if (storedInKeychain) {
+              await keychain.delete().catch(() => {});
+            }
+            throw err;
+          }
+          res.vaultInitialized = true;
+          if (storedInKeychain) {
+            stderr.write(
+              "Generated a new master key and stored it in OS keychain.\n"
+            );
+          } else {
+            stderr.write(
+              `Generated a new master key. Save it securely in your password manager/keychain.\nStore this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}\n`
+            );
+          }
         }
         emit("init", res);
         return 0;
@@ -608,47 +667,74 @@ export async function runCli(
     if (canonicalCmd === "hook") {
       const sub = normalizeAction(parsed.positionals[1]);
       const platform = (getStringFlag(parsed, "platform") ?? "claude").toLowerCase();
-      const rawStdin = await readAllStdin(stdin);
-      const payload = (rawStdin.trim().length > 0 ? JSON.parse(rawStdin) : {}) as HookInput;
 
       if (sub === "pre_tool_use" || sub === "pre") {
-        let trustChecker: Pick<TrustManager, "check">;
+        let payload: HookInput;
         try {
-          const ctx = await createWorkspaceEngine({
-            workspaceDir,
-            env,
-            socketPath: runtime?.socketPath,
-            keychain: runtime?.keychain,
-            transcriptRoots: runtime?.transcriptRoots,
-          });
-          trustChecker = ctx.trust;
+          const rawStdin = await readAllStdin(stdin);
+          const parsedPayload: unknown = rawStdin.trim().length > 0 ? JSON.parse(rawStdin) : {};
+          if (
+            parsedPayload === null ||
+            typeof parsedPayload !== "object" ||
+            Array.isArray(parsedPayload)
+          ) {
+            emitPreToolUseDecision(stdout, platform, {
+              decision: "ask",
+              reason: "Invalid hook payload JSON (expected object); requiring confirmation.",
+            });
+            return 0;
+          }
+          payload = parsedPayload as HookInput;
         } catch {
-          // Fail closed using default trust policies when vault is locked.
-          trustChecker = {
+          emitPreToolUseDecision(stdout, platform, {
+            decision: "ask",
+            reason: "Malformed hook payload JSON; requiring confirmation.",
+          });
+          return 0;
+        }
+
+        const vaultExists = await isVaultInitialized(workspaceDir);
+        let decision: { decision: "allow" | "ask" | "deny"; reason?: string };
+        if (!vaultExists) {
+          const defaultChecker: Pick<TrustManager, "check"> = {
             check: async (cat) => ({
               mode: DEFAULT_TRUST_POLICIES[cat],
               allowed: DEFAULT_TRUST_POLICIES[cat] === "auto",
             }),
           };
-        }
-        const decision = await evaluateGuardHook(payload, trustChecker);
-        if (platform === "claude") {
-          stdout.write(
-            `${JSON.stringify({
-              hookSpecificOutput: {
-                hookEventName: "PreToolUse",
-                permissionDecision: decision.decision,
-                ...(decision.reason ? { permissionDecisionReason: decision.reason } : {}),
-              },
-            })}\n`
-          );
+          decision = await evaluateGuardHook(payload, defaultChecker);
         } else {
-          stdout.write(`${JSON.stringify(decision)}\n`);
+          try {
+            const ctx = await createWorkspaceEngine({
+              workspaceDir,
+              env,
+              socketPath: runtime?.socketPath,
+              keychain: runtime?.keychain,
+              transcriptRoots: runtime?.transcriptRoots,
+            });
+            decision = await evaluateGuardHook(payload, ctx.trust);
+          } catch {
+            // Existing vault is locked or unreadable: never weaken potential user "deny" rules to "allow".
+            const lockedChecker: Pick<TrustManager, "check"> = {
+              check: async (cat) => {
+                const mode = DEFAULT_TRUST_POLICIES[cat] === "deny" ? "deny" : "ask";
+                return { mode, allowed: false };
+              },
+            };
+            decision = await evaluateGuardHook(payload, lockedChecker);
+          }
         }
+        emitPreToolUseDecision(stdout, platform, decision);
         return 0;
       }
 
       if (sub === "post_tool_use" || sub === "post") {
+        const rawStdin = await readAllStdin(stdin);
+        const payload = (rawStdin.trim().length > 0 ? JSON.parse(rawStdin) : {}) as HookInput;
+        if (!(await isVaultInitialized(workspaceDir))) {
+          stdout.write(`${JSON.stringify({ recorded: false })}\n`);
+          return 0;
+        }
         const ctx = await createWorkspaceEngine({
           workspaceDir,
           env,
@@ -675,7 +761,11 @@ export async function runCli(
         });
         masterKey = `perry_v1_${resolved.key.toString("base64url")}`;
         resolved.key.fill(0);
-      } catch {
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (!message.startsWith("No perry-agent master key found.")) {
+          throw err;
+        }
         masterKey = await promptSecretOutOfBand({
           title: "Unlock Perry Vault",
           label: "Master key (perry_v1_...)",
@@ -696,18 +786,27 @@ export async function runCli(
       } finally {
         keyBuf.fill(0);
       }
+      let resolveDone!: () => void;
+      const donePromise = new Promise<void>((resolve) => {
+        resolveDone = resolve;
+      });
       const handle = await startUnlockAgent(masterKey, {
         socketPath: runtime?.socketPath,
         ttlMs: ttlHours * 60 * 60 * 1000,
+        onClose: () => resolveDone(),
       });
       stderr.write(`Perry unlock agent listening on ${handle.socketPath}\n`);
-      await new Promise<void>((resolve) => {
-        const stop = (): void => {
-          void handle.close().finally(resolve);
-        };
-        process.once("SIGINT", stop);
-        process.once("SIGTERM", stop);
-      });
+      const onSignal = (): void => {
+        void handle.close().finally(resolveDone);
+      };
+      process.once("SIGINT", onSignal);
+      process.once("SIGTERM", onSignal);
+      try {
+        await donePromise;
+      } finally {
+        process.off("SIGINT", onSignal);
+        process.off("SIGTERM", onSignal);
+      }
       return 0;
     }
 

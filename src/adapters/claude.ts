@@ -139,7 +139,12 @@ export async function installClaude(
     hooks: [
       {
         type: "command",
-        command: formatPerryHookCommand("pre-tool-use", "claude", opts?.perryBin),
+        command: formatPerryHookCommand(
+          "pre-tool-use",
+          "claude",
+          opts?.perryBin,
+          opts?.workspaceDir
+        ),
       },
     ],
   });
@@ -148,7 +153,12 @@ export async function installClaude(
     hooks: [
       {
         type: "command",
-        command: formatPerryHookCommand("post-tool-use", "claude", opts?.perryBin),
+        command: formatPerryHookCommand(
+          "post-tool-use",
+          "claude",
+          opts?.perryBin,
+          opts?.workspaceDir
+        ),
       },
     ],
   });
@@ -204,7 +214,12 @@ export async function uninstallClaude(opts?: {
     ) {
       const nextServers = { ...config.mcpServers };
       delete nextServers["perry-agent"];
-      const nextConfig = { ...config, mcpServers: nextServers };
+      const nextConfig: Record<string, unknown> = { ...config };
+      if (Object.keys(nextServers).length > 0) {
+        nextConfig.mcpServers = nextServers;
+      } else {
+        delete nextConfig.mcpServers;
+      }
       if (!opts?.dryRun) {
         await writeFileAtomic(
           paths.claudeConfigPath,

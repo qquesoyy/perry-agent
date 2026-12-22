@@ -149,6 +149,68 @@ test("evaluateGuardHook enforces trust policies across all tool categories", asy
     );
     assert.equal(exactPerryMcp.decision, "allow");
 
+    // Built-in read-only tools -> allow (exact names only)
+    for (const builtin of ["Read", "Glob", "Grep", "LS", "WebSearch", "WebFetch", "ListDir", "FindByName", "GrepSearch", "ViewFile"]) {
+      const res = await evaluateGuardHook({ tool_name: builtin }, trust);
+      assert.equal(res.decision, "allow", `expected allow for built-in ${builtin}`);
+    }
+
+    // Exact perry_* tools with safe actions -> allow; dangerous/unknown actions -> ask
+    const perryTasksList = await evaluateGuardHook(
+      { tool_name: "mcp__perry-agent__perry_tasks", tool_input: { action: "list" } },
+      trust
+    );
+    assert.equal(perryTasksList.decision, "allow");
+    const perryMemoryForget = await evaluateGuardHook(
+      { tool_name: "mcp__perry-agent__perry_memory", tool_input: { action: "forget" } },
+      trust
+    );
+    assert.equal(perryMemoryForget.decision, "ask");
+    const perryTrustLoosen = await evaluateGuardHook(
+      { tool_name: "perry_trust", tool_input: { action: "loosen" } },
+      trust
+    );
+    assert.equal(perryTrustLoosen.decision, "ask");
+
+    // Newly added mutating tokens must fail closed to ask (restore comms_send to ask first
+    // because get_forward_email classifies as comms_send, which was set to auto above).
+    await trust.setPolicyOutOfBand("comms_send", "ask");
+    for (const mut of [
+      "get_forward_email",
+      "get_upload_file",
+      "get_change_password",
+      "get_revoke_token",
+      "get_truncate_table",
+      "get_destroy_vm",
+      "get_copy_secret",
+      "get_broadcast_note",
+    ]) {
+      const res = await evaluateGuardHook({ tool_name: mut }, trust);
+      assert.equal(res.decision, "ask", `expected fail-closed ask for ${mut}`);
+    }
+
+    // Extended comms_send -> ask
+    for (const comms of [
+      "mcp__gmail__send",
+      "mcp__slack__post_message",
+      "mcp__gmail__forward_email",
+    ]) {
+      const res = await evaluateGuardHook({ tool_name: comms }, trust);
+      assert.equal(res.decision, "ask", `expected comms_send ask for ${comms}`);
+    }
+
+    // Extended payments -> deny
+    for (const pay of ["mcp__bank__transfer", "mcp__billing__refund"]) {
+      const res = await evaluateGuardHook({ tool_name: pay }, trust);
+      assert.equal(res.decision, "deny", `expected payments deny for ${pay}`);
+    }
+
+    // Extended file_delete (tightened to "deny" above)
+    for (const del of ["mcp__gdrive__delete_item", "mcp__s3__delete_object"]) {
+      const res = await evaluateGuardHook({ tool_name: del }, trust);
+      assert.equal(res.decision, "deny", `expected file_delete deny for ${del}`);
+    }
+
     const unknownTool = await evaluateGuardHook({ tool_name: "mystery_action" }, trust);
     assert.equal(unknownTool.decision, "ask");
   } finally {

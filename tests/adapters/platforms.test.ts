@@ -1056,6 +1056,235 @@ test("runUpgrade preserves custom sidecar.json schedule and timezone with or wit
     });
     const afterWithoutKey = JSON.parse(await readFile(morningSidecarPath, "utf8"));
     assert.equal(afterWithoutKey.args[0], "CRON_TZ=Asia/Tokyo 15 6 * * *");
+
+    // Deleting a sidecar and upgrading WITHOUT a key must NOT recreate it from defaults.
+    await rm(path.dirname(morningSidecarPath), { recursive: true, force: true });
+    await runUpgrade({
+      homeDir,
+      workspaceDir,
+      assetsDir,
+      perryBin: "/usr/local/bin/perry",
+      env: {},
+      keychain: noKeychain,
+    });
+    assert.equal(await exists(morningSidecarPath), false);
+    assert.equal(
+      await exists(path.join(homeDir, ".gemini", "config", "sidecars", "perry-agent-evening", "sidecar.json")),
+      false
+    );
+
+    // Upgrading with a WRONG key must throw instead of silently swallowing the error.
+    await assert.rejects(() =>
+      runUpgrade({
+        homeDir,
+        workspaceDir,
+        assetsDir,
+        perryBin: "/usr/local/bin/perry",
+        env: { PERRY_VAULT_KEY: generateMasterKey() },
+        keychain: noKeychain,
+      })
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("guard hooks pass --workspace, never create vault/ in foreign cwd, and fail closed on bad JSON or wrong key", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-hook-ws-"));
+  try {
+    const assetsDir = await seedAssetsDir(root);
+    const workspaceDir = path.join(root, "my-perry");
+    const foreignCwd = path.join(root, "work-repo");
+    const homeDir = path.join(root, "home");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(foreignCwd, { recursive: true });
+    await mkdir(path.join(homeDir, ".claude"), { recursive: true });
+
+    const keyStr = generateMasterKey();
+    const store = new VaultStore(path.join(workspaceDir, "vault"), parseMasterKey(keyStr));
+    await store.put("trust_policy", "comms_send", {
+      category: "comms_send",
+      mode: "deny",
+      updated_at: "2026-12-22T00:00:00Z",
+    });
+
+    await installClaude({ homeDir, assetsDir, workspaceDir, perryBin: "/usr/local/bin/perry" });
+    const settings = JSON.parse(
+      await readFile(path.join(homeDir, ".claude", "settings.json"), "utf8")
+    );
+    const preCmd: string = settings.hooks.PreToolUse[0].hooks[0].command;
+    assert.ok(preCmd.includes("--workspace"), `expected --workspace in ${preCmd}`);
+    assert.ok(preCmd.includes(workspaceDir), `expected workspaceDir in ${preCmd}`);
+
+    const runHook = async (
+      args: string[],
+      stdinText: string,
+      envOverride: Record<string, string | undefined>,
+      cwd = foreignCwd
+    ) => {
+      const stdoutBuf: string[] = [];
+      const stderrBuf: string[] = [];
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.on("data", (c) => stdoutBuf.push(String(c)));
+      stderr.on("data", (c) => stderrBuf.push(String(c)));
+      const stdin = new PassThrough();
+      stdin.end(stdinText);
+      const exitCode = await runCli(args, {
+        env: { ...envOverride },
+        cwd,
+        homeDir,
+        stdin,
+        stdout,
+        stderr,
+        isTTY: false,
+        keychain: {
+          isAvailable: async () => false,
+          get: async () => null,
+          set: async () => {},
+          delete: async () => {},
+        },
+      });
+      return { exitCode, stdout: stdoutBuf.join(""), stderr: stderrBuf.join("") };
+    };
+
+    // Foreign cwd with --workspace pointing at my-perry uses my-perry's deny policy
+    // and NEVER creates vault/ in foreignCwd.
+    const foreignRes = await runHook(
+      ["hook", "pre-tool-use", "--platform", "claude", "--workspace", workspaceDir],
+      JSON.stringify({ tool_name: "mcp__gmail__send_email" }),
+      { PERRY_VAULT_KEY: keyStr }
+    );
+    assert.equal(foreignRes.exitCode, 0, foreignRes.stderr);
+    assert.equal(JSON.parse(foreignRes.stdout).hookSpecificOutput.permissionDecision, "deny");
+    assert.equal(await exists(path.join(foreignCwd, "vault")), false);
+
+    // hook post-tool-use in uninitialized foreign cwd must NOT create vault/.
+    const postRes = await runHook(
+      ["hook", "post-tool-use", "--platform", "claude"],
+      JSON.stringify({ tool_name: "mcp__gmail__send_email" }),
+      { PERRY_VAULT_KEY: keyStr }
+    );
+    assert.equal(postRes.exitCode, 0, postRes.stderr);
+    assert.equal(JSON.parse(postRes.stdout).recorded, false);
+    assert.equal(await exists(path.join(foreignCwd, "vault")), false);
+
+    // Malformed JSON and non-object JSON must exit 0 with valid { permissionDecision: "ask" } JSON.
+    for (const badPayload of ["{not-json", "null", '"str"', "123"]) {
+      const res = await runHook(
+        ["hook", "pre-tool-use", "--platform", "claude", "--workspace", workspaceDir],
+        badPayload,
+        { PERRY_VAULT_KEY: keyStr }
+      );
+      assert.equal(res.exitCode, 0, `expected exit 0 for ${badPayload}`);
+      assert.equal(JSON.parse(res.stdout).hookSpecificOutput.permissionDecision, "ask");
+    }
+
+    // Wrong key or missing key on an EXISTING vault must return exit 0 with "ask" (NOT "allow"!).
+    const wrongKeyRes = await runHook(
+      ["hook", "pre-tool-use", "--platform", "claude", "--workspace", workspaceDir],
+      JSON.stringify({ tool_name: "mcp__gmail__list_messages" }),
+      { PERRY_VAULT_KEY: generateMasterKey() }
+    );
+    assert.equal(wrongKeyRes.exitCode, 0, wrongKeyRes.stderr);
+    assert.equal(JSON.parse(wrongKeyRes.stdout).hookSpecificOutput.permissionDecision, "ask");
+
+    const lockedRes = await runHook(
+      ["hook", "pre-tool-use", "--platform", "claude", "--workspace", workspaceDir],
+      JSON.stringify({ tool_name: "mcp__gmail__list_messages" }),
+      {}
+    );
+    assert.equal(lockedRes.exitCode, 0, lockedRes.stderr);
+    assert.equal(JSON.parse(lockedRes.stdout).hookSpecificOutput.permissionDecision, "ask");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runInit throws without key, init --init-vault never drops key on adapter failure or non-TTY stderr, unlock propagates bad key, and uninstallClaude handles sole server", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-init-unlock-"));
+  try {
+    const assetsDir = await seedAssetsDir(root);
+    const workspaceDir = path.join(root, "ws");
+    const homeDir = path.join(root, "home");
+    await mkdir(path.join(homeDir, ".claude"), { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    // Programmatic runInit({ initVault: true }) without key must throw.
+    await assert.rejects(() =>
+      runInit({ homeDir, workspaceDir, assetsDir, initVault: true })
+    );
+
+    const noKeychain = {
+      isAvailable: async () => false,
+      get: async () => null,
+      set: async () => {},
+      delete: async () => {},
+    };
+
+    const run = async (
+      args: string[],
+      extraEnv: Record<string, string | undefined>,
+      opts?: { isTTY?: boolean; stderrIsTTY?: boolean }
+    ) => {
+      const stdoutBuf: string[] = [];
+      const stderrBuf: string[] = [];
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.on("data", (c) => stdoutBuf.push(String(c)));
+      stderr.on("data", (c) => stderrBuf.push(String(c)));
+      const stdin = new PassThrough();
+      stdin.end();
+      const exitCode = await runCli(args, {
+        env: { PERRY_AGENT_HOME: workspaceDir, ...extraEnv },
+        cwd: workspaceDir,
+        homeDir,
+        stdin,
+        stdout,
+        stderr,
+        isTTY: opts?.isTTY ?? false,
+        stderrIsTTY: opts?.stderrIsTTY ?? false,
+        keychain: noKeychain,
+      });
+      return { exitCode, stdout: stdoutBuf.join(""), stderr: stderrBuf.join("") };
+    };
+
+    // stdin TTY true but stderr TTY false without keychain must refuse before creating vault.
+    const nonTtyStderr = await run(
+      ["init", "--init-vault", "--assets-dir", assetsDir],
+      {},
+      { isTTY: true, stderrIsTTY: false }
+    );
+    assert.notEqual(nonTtyStderr.exitCode, 0);
+    assert.equal(await exists(path.join(workspaceDir, "vault", "manifest.json")), false);
+
+    // Malformed ~/.claude.json causes adapter failure -> vault/ must NOT be initialized with lost key.
+    await writeFile(path.join(homeDir, ".claude.json"), "{broken json", "utf8");
+    const badAdapter = await run(
+      ["init", "--init-vault", "--assets-dir", assetsDir],
+      {},
+      { isTTY: true, stderrIsTTY: true }
+    );
+    assert.notEqual(badAdapter.exitCode, 0);
+    assert.equal(await exists(path.join(workspaceDir, "vault", "manifest.json")), false);
+
+    // perry unlock must propagate invalid PERRY_VAULT_KEY loudly instead of falling through to prompt.
+    const unlockBad = await run(
+      ["unlock"],
+      { PERRY_VAULT_KEY: "not-a-valid-key" },
+      { isTTY: false, stderrIsTTY: false }
+    );
+    assert.notEqual(unlockBad.exitCode, 0);
+    assert.match(unlockBad.stderr, /Invalid master key/i);
+
+    // uninstallClaude when perry-agent was the ONLY MCP server in ~/.claude.json.
+    await rm(path.join(homeDir, ".claude.json"), { force: true });
+    await installClaude({ homeDir, assetsDir, perryBin: "/usr/local/bin/perry" });
+    await uninstallClaude({ homeDir });
+    const afterUninstall = JSON.parse(
+      await readFile(path.join(homeDir, ".claude.json"), "utf8")
+    );
+    assert.deepEqual(afterUninstall.mcpServers ?? {}, {});
   } finally {
     await rm(root, { recursive: true, force: true });
   }

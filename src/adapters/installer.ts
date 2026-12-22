@@ -158,11 +158,8 @@ export async function runInit(opts?: InitOptions): Promise<InitResult> {
         (p) => detected[p]
       );
 
-  let vaultInitialized = false;
-  if (opts?.initVault && opts?.key && !opts?.dryRun) {
-    const store = new VaultStore(path.join(workspaceDir, "vault"), opts.key);
-    await store.ensureInitialized();
-    vaultInitialized = true;
+  if (opts?.initVault && !opts?.dryRun && !opts?.key) {
+    throw new Error("runInit requires a master key when initVault is true.");
   }
 
   const installed: PlatformName[] = [];
@@ -195,6 +192,13 @@ export async function runInit(opts?: InitOptions): Promise<InitResult> {
       files.push(...res.updatedFiles);
       installed.push("codex");
     }
+  }
+
+  let vaultInitialized = false;
+  if (opts?.initVault && opts?.key && !opts?.dryRun) {
+    const store = new VaultStore(path.join(workspaceDir, "vault"), opts.key);
+    await store.ensureInitialized();
+    vaultInitialized = true;
   }
 
   return { detected, installed, files, vaultInitialized };
@@ -375,7 +379,11 @@ export async function runUpgrade(opts?: UpgradeOptions): Promise<UpgradeResult> 
       ]);
       schedule = vaultSchedule;
       timezone = profileTz?.trim() || vaultSchedule.timezone;
-    } catch {
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!message.startsWith("No perry-agent master key found.")) {
+        throw err;
+      }
       preserveExistingSidecars = true;
     } finally {
       resolvedKey?.fill(0);

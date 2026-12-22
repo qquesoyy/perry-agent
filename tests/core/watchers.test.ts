@@ -1,0 +1,1020 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { chmod, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
+import { VaultStore } from "../../src/vault/store.js";
+import { TrustManager } from "../../src/core/trust.js";
+import {
+  WATCHER_GRANT_TTL_MS,
+  consumeMatchingWatcherGrant,
+  issueWatcherGrant,
+  resolveWatcherGrantsDir,
+} from "../../src/security/watcher-grants.js";
+import {
+  WatcherManager,
+  hashWatcherItemKey,
+} from "../../src/core/watchers.js";
+import type { WatcherStateData } from "../../src/types.js";
+
+async function withTempWatchers(
+  fn: (ctx: {
+    dir: string;
+    vaultDir: string;
+    grantsDir: string;
+    store: VaultStore;
+    trust: TrustManager;
+    manager: WatcherManager;
+  }) => Promise<void>
+): Promise<void> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "perry-watchers-test-"));
+  const vaultDir = path.join(dir, "vault");
+  const grantsDir = path.join(dir, "grants");
+  const key = parseMasterKey(generateMasterKey());
+  const store = new VaultStore(vaultDir, key);
+  const trust = new TrustManager(store);
+  const manager = new WatcherManager(store, trust, { grantsDir });
+  try {
+    await fn({ dir, vaultDir, grantsDir, store, trust, manager });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function listFilesRecursive(rootDir: string): Promise<string[]> {
+  const out: string[] = [];
+  async function walk(cur: string): Promise<void> {
+    let entries;
+    try {
+      entries = await readdir(cur, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+      } else {
+        out.push(full);
+      }
+    }
+  }
+  await walk(rootDir);
+  return out;
+}
+
+test("resolveWatcherGrantsDir follows per-user runtime/tmp convention", () => {
+  if (process.platform === "win32") {
+    assert.equal(
+      resolveWatcherGrantsDir({ LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local" }),
+      path.join("C:\\Users\\Alice\\AppData\\Local", "perry-agent", "grants")
+    );
+    return;
+  }
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  assert.equal(
+    resolveWatcherGrantsDir({ XDG_RUNTIME_DIR: "/run/user/1000" }),
+    path.join("/run/user/1000", "perry-agent", "grants")
+  );
+  assert.equal(
+    resolveWatcherGrantsDir({}),
+    path.join(os.tmpdir(), `perry-agent-${uid}`, "grants")
+  );
+});
+
+test("watcher grants: issue, single-use consume, expiry pruning, mismatch isolation, and race safety", async () => {
+  await withTempWatchers(async ({ grantsDir }) => {
+    const baseMs = 1_766_400_000_000;
+
+    // payments rejected on issue & null on consume
+    await assert.rejects(() =>
+      issueWatcherGrant({
+        watcherId: "11111111-1111-4111-8111-111111111111",
+        category: "payments" as never,
+        nowMs: baseMs,
+        grantsDir,
+      })
+    );
+    // wildcard / invalid tools rejected
+    for (const badTool of ["*", "gcal.*", "gcal?create", "", "has space"]) {
+      await assert.rejects(() =>
+        issueWatcherGrant({
+          watcherId: "11111111-1111-4111-8111-111111111111",
+          category: "calendar_write",
+          allowedTools: [badTool],
+          nowMs: baseMs,
+          grantsDir,
+        })
+      );
+    }
+
+    const grant = await issueWatcherGrant({
+      watcherId: "11111111-1111-4111-8111-111111111111",
+      category: "calendar_write",
+      allowedTools: ["mcp__gcal__create_event"],
+      nowMs: baseMs,
+      grantsDir,
+    });
+    assert.equal(grant.expires_at_ms - grant.issued_at_ms, WATCHER_GRANT_TTL_MS);
+
+    // payments consume always null and leaves grant intact
+    assert.equal(
+      await consumeMatchingWatcherGrant("payments", "mcp__gcal__create_event", {
+        nowMs: baseMs + 1000,
+        grantsDir,
+      }),
+      null
+    );
+    // category mismatch leaves grant intact
+    assert.equal(
+      await consumeMatchingWatcherGrant("comms_send", "mcp__gcal__create_event", {
+        nowMs: baseMs + 1000,
+        grantsDir,
+      }),
+      null
+    );
+    // tool mismatch leaves grant intact
+    assert.equal(
+      await consumeMatchingWatcherGrant("calendar_write", "mcp__gcal__delete_event", {
+        nowMs: baseMs + 1000,
+        grantsDir,
+      }),
+      null
+    );
+
+    // exact match consumes atomically once; second consume returns null
+    const consumed1 = await consumeMatchingWatcherGrant(
+      "calendar_write",
+      "mcp__gcal__create_event",
+      { nowMs: baseMs + 1000, grantsDir }
+    );
+    assert.equal(consumed1?.grant_id, grant.grant_id);
+    const consumed2 = await consumeMatchingWatcherGrant(
+      "calendar_write",
+      "mcp__gcal__create_event",
+      { nowMs: baseMs + 1000, grantsDir }
+    );
+    assert.equal(consumed2, null);
+
+    // expired grant returns null and is pruned from disk
+    await issueWatcherGrant({
+      watcherId: "11111111-1111-4111-8111-111111111111",
+      category: "calendar_write",
+      nowMs: baseMs,
+      grantsDir,
+    });
+    assert.equal((await readdir(grantsDir)).length, 1);
+    const expired = await consumeMatchingWatcherGrant(
+      "calendar_write",
+      "mcp__gcal__create_event",
+      { nowMs: baseMs + WATCHER_GRANT_TTL_MS + 1, grantsDir }
+    );
+    assert.equal(expired, null);
+    assert.equal((await readdir(grantsDir)).length, 0);
+
+    // concurrent double-consume awards grant to exactly 1 caller
+    const raced = await issueWatcherGrant({
+      watcherId: "11111111-1111-4111-8111-111111111111",
+      category: "comms_send",
+      allowedTools: ["gmail.send_draft"],
+      nowMs: baseMs,
+      grantsDir,
+    });
+    const results = await Promise.all([
+      consumeMatchingWatcherGrant("comms_send", "gmail.send_draft", {
+        nowMs: baseMs + 10,
+        grantsDir,
+      }),
+      consumeMatchingWatcherGrant("comms_send", "gmail.send_draft", {
+        nowMs: baseMs + 10,
+        grantsDir,
+      }),
+      consumeMatchingWatcherGrant("comms_send", "gmail.send_draft", {
+        nowMs: baseMs + 10,
+        grantsDir,
+      }),
+    ]);
+    const winners = results.filter((r) => r !== null);
+    assert.equal(winners.length, 1);
+    assert.equal(winners[0]?.grant_id, raced.grant_id);
+  });
+});
+
+test("watcher grants reject unsafe permissions and symlinks on POSIX", async () => {
+  if (process.platform === "win32") return;
+  await withTempWatchers(async ({ dir }) => {
+    const looseDir = path.join(dir, "loose-grants");
+    await issueWatcherGrant({
+      watcherId: "11111111-1111-4111-8111-111111111111",
+      category: "calendar_write",
+      grantsDir: looseDir,
+    });
+    await chmod(looseDir, 0o755);
+    await assert.rejects(() =>
+      issueWatcherGrant({
+        watcherId: "11111111-1111-4111-8111-111111111111",
+        category: "calendar_write",
+        grantsDir: looseDir,
+      })
+    );
+    assert.equal(
+      await consumeMatchingWatcherGrant("calendar_write", "any_tool", {
+        grantsDir: looseDir,
+      }),
+      null
+    );
+
+    const realTarget = path.join(dir, "real-grants");
+    const linkDir = path.join(dir, "link-grants");
+    await issueWatcherGrant({
+      watcherId: "11111111-1111-4111-8111-111111111111",
+      category: "calendar_write",
+      grantsDir: realTarget,
+    });
+    await symlink(realTarget, linkDir);
+    await assert.rejects(() =>
+      issueWatcherGrant({
+        watcherId: "11111111-1111-4111-8111-111111111111",
+        category: "calendar_write",
+        grantsDir: linkDir,
+      })
+    );
+    assert.equal(
+      await consumeMatchingWatcherGrant("calendar_write", "any_tool", {
+        grantsDir: linkDir,
+      }),
+      null
+    );
+  });
+});
+
+test("WatcherManager.upsert validates fields and hashes seed_seen_keys without plaintext leak", async () => {
+  await withTempWatchers(async ({ vaultDir, manager }) => {
+    // invalid UUID, interval, max_actions_per_hour, payments, wildcard, active_hours
+    await assert.rejects(() =>
+      manager.upsert({
+        id: "not-a-uuid",
+        title: "Bad id",
+        source_kind: "calendar",
+        condition: "new booking",
+      })
+    );
+    for (const badInterval of [0, 4, 1441, 15.5]) {
+      await assert.rejects(() =>
+        manager.upsert({
+          title: "Bad interval",
+          source_kind: "calendar",
+          condition: "new booking",
+          interval_minutes: badInterval,
+        })
+      );
+    }
+    for (const badMax of [0, 21, 2.5]) {
+      await assert.rejects(() =>
+        manager.upsert({
+          title: "Bad max",
+          source_kind: "calendar",
+          condition: "new booking",
+          action_mode: "auto_act",
+          confirmed_auto_act: true,
+          auto_action: {
+            category: "calendar_write",
+            instruction: "copy",
+            target_scope: "Stability only",
+            max_actions_per_hour: badMax,
+          },
+        })
+      );
+    }
+    await assert.rejects(() =>
+      manager.upsert({
+        title: "Payments banned",
+        source_kind: "email",
+        condition: "invoice",
+        action_mode: "auto_act",
+        confirmed_auto_act: true,
+        auto_action: {
+          category: "payments" as never,
+          instruction: "pay invoice",
+          target_scope: "bank",
+        },
+      })
+    );
+    await assert.rejects(() =>
+      manager.upsert({
+        title: "Wildcard banned",
+        source_kind: "calendar",
+        condition: "new booking",
+        action_mode: "auto_act",
+        confirmed_auto_act: true,
+        auto_action: {
+          category: "calendar_write",
+          instruction: "copy",
+          target_scope: "Stability",
+          allowed_tools: ["gcal_*"],
+        },
+      })
+    );
+    await assert.rejects(() =>
+      manager.upsert({
+        title: "Unconfirmed auto_act",
+        source_kind: "calendar",
+        condition: "new booking",
+        action_mode: "auto_act",
+        auto_action: {
+          category: "calendar_write",
+          instruction: "copy",
+          target_scope: "Stability",
+        },
+      })
+    );
+    await assert.rejects(() =>
+      manager.upsert(
+        {
+          title: "CLI auto_act forbidden",
+          source_kind: "calendar",
+          condition: "new booking",
+          action_mode: "auto_act",
+          confirmed_auto_act: true,
+          auto_action: {
+            category: "calendar_write",
+            instruction: "copy",
+            target_scope: "Stability",
+          },
+        },
+        { allowAutoAct: false }
+      )
+    );
+    await assert.rejects(() =>
+      manager.upsert({
+        title: "Bad hours",
+        source_kind: "calendar",
+        condition: "new booking",
+        active_hours: { start: "25:00", end: "23:00" },
+      })
+    );
+
+    const rawSecretKey = "evt-kirill-vocal-session-8floor-secret";
+    const created = await manager.upsert({
+      title: "Studios",
+      source_kind: "calendar",
+      condition: "New event matching Kirill",
+      seed_seen_keys: [rawSecretKey, `  ${rawSecretKey}  `],
+    });
+    const expectedHash = hashWatcherItemKey("calendar", rawSecretKey);
+    assert.match(expectedHash, /^[0-9a-f]{64}$/);
+    assert.deepEqual(created.state.seen_hashes, [expectedHash]);
+    assert.equal(created.state.last_status, "ok_silent");
+    assert.equal(created.watcher.interval_minutes, 15);
+    assert.equal(created.watcher.action_mode, "notify_only");
+    assert.equal(created.watcher.urgency, "normal");
+
+    // Verify raw key never appears in encrypted .enc files
+    const encFiles = (await listFilesRecursive(vaultDir)).filter((f) => f.endsWith(".enc"));
+    assert.ok(encFiles.length > 0);
+    for (const filePath of encFiles) {
+      const content = await readFile(filePath);
+      assert.equal(content.toString("latin1").includes(rawSecretKey), false);
+    }
+  });
+});
+
+test("partial upsert on auto_act watcher preserves benign edits and demands fresh consent on scope changes", async () => {
+  await withTempWatchers(async ({ manager }) => {
+    const t0 = new Date("2026-12-22T10:00:00Z");
+    const t1 = new Date("2026-12-22T11:00:00Z");
+    const t2 = new Date("2026-12-22T12:00:00Z");
+
+    const created = await manager.upsert(
+      {
+        title: "Studios",
+        source_kind: "calendar",
+        condition: "8Floor booking with Kirill",
+        interval_minutes: 15,
+        action_mode: "auto_act",
+        confirmed_auto_act: true,
+        auto_action: {
+          category: "calendar_write",
+          instruction: "Copy booking to Stability",
+          target_scope: "Stability calendar only",
+          allowed_tools: ["mcp__gcal__create_event"],
+          max_actions_per_hour: 5,
+          notify_on_action: true,
+        },
+      },
+      { approvedVia: "interactive_chat", now: t0 }
+    );
+    assert.equal(created.watcher.action_mode, "auto_act");
+    assert.equal(created.watcher.auto_action?.approved_at, t0.toISOString());
+
+    // Omitting action_mode + changing benign metadata or lowering max_actions_per_hour preserves approval
+    // (even when allowAutoAct is false, like CLI metadata edit)
+    const benign = await manager.upsert(
+      {
+        id: created.id,
+        title: "Studios (renamed)",
+        source_kind: "calendar",
+        condition: "8Floor booking with Kirill",
+        interval_minutes: 30,
+        active_hours: { start: "09:00", end: "22:00" },
+        urgency: "urgent",
+        suggested_action: "Check Stability",
+        auto_action: {
+          category: "calendar_write",
+          instruction: "Copy booking to Stability",
+          target_scope: "Stability calendar only",
+          allowed_tools: ["mcp__gcal__create_event"],
+          max_actions_per_hour: 3,
+          notify_on_action: false,
+        },
+      },
+      { allowAutoAct: false, now: t1 }
+    );
+    assert.equal(benign.watcher.action_mode, "auto_act");
+    assert.equal(benign.watcher.title, "Studios (renamed)");
+    assert.equal(benign.watcher.interval_minutes, 30);
+    assert.equal(benign.watcher.auto_action?.max_actions_per_hour, 3);
+    assert.equal(benign.watcher.auto_action?.notify_on_action, false);
+    assert.equal(benign.watcher.auto_action?.approved_at, t0.toISOString());
+    assert.equal(benign.watcher.auto_action?.approved_via, "interactive_chat");
+
+    // Scope-widening edits MUST fail without fresh confirmed_auto_act: true
+    const wideningCases = [
+      { condition: "ANY calendar booking" },
+      { source_kind: "email" as const },
+      {
+        auto_action: {
+          category: "comms_send" as const,
+          instruction: "Copy booking to Stability",
+          target_scope: "Stability calendar only",
+          allowed_tools: ["mcp__gcal__create_event"],
+        },
+      },
+      {
+        auto_action: {
+          category: "calendar_write" as const,
+          instruction: "Delete and recreate booking",
+          target_scope: "Stability calendar only",
+          allowed_tools: ["mcp__gcal__create_event"],
+        },
+      },
+      {
+        auto_action: {
+          category: "calendar_write" as const,
+          instruction: "Copy booking to Stability",
+          target_scope: "All calendars",
+          allowed_tools: ["mcp__gcal__create_event"],
+        },
+      },
+      {
+        auto_action: {
+          category: "calendar_write" as const,
+          instruction: "Copy booking to Stability",
+          target_scope: "Stability calendar only",
+          allowed_tools: ["mcp__gcal__create_event", "mcp__gcal__update_event"],
+        },
+      },
+      {
+        auto_action: {
+          category: "calendar_write" as const,
+          instruction: "Copy booking to Stability",
+          target_scope: "Stability calendar only",
+          allowed_tools: ["mcp__gcal__create_event"],
+          max_actions_per_hour: 4,
+        },
+      },
+    ];
+
+    for (const patch of wideningCases) {
+      await assert.rejects(() =>
+        manager.upsert({
+          id: created.id,
+          title: "Studios (renamed)",
+          source_kind: patch.source_kind ?? "calendar",
+          condition: patch.condition ?? "8Floor booking with Kirill",
+          ...(patch.auto_action ? { auto_action: patch.auto_action } : {}),
+        })
+      );
+    }
+
+    // Fresh confirmation with allowAutoAct: false still throws
+    await assert.rejects(() =>
+      manager.upsert(
+        {
+          id: created.id,
+          title: "Studios",
+          source_kind: "calendar",
+          condition: "Broader condition",
+          confirmed_auto_act: true,
+        },
+        { allowAutoAct: false, now: t2 }
+      )
+    );
+
+    // Fresh confirmation via interactive chat succeeds and updates approved_at
+    const widened = await manager.upsert(
+      {
+        id: created.id,
+        title: "Studios",
+        source_kind: "calendar",
+        condition: "Broader condition",
+        confirmed_auto_act: true,
+      },
+      { approvedVia: "interactive_chat", now: t2 }
+    );
+    assert.equal(widened.watcher.condition, "Broader condition");
+    assert.equal(widened.watcher.auto_action?.approved_at, t2.toISOString());
+
+    // Downgrade to notify_only clears auto_action permanently
+    const downgraded = await manager.setMode({
+      id: created.id,
+      action_mode: "notify_only",
+    });
+    assert.equal(downgraded.watcher.action_mode, "notify_only");
+    assert.equal(downgraded.watcher.auto_action, undefined);
+
+    // Re-enabling via CLI without allowAutoAct throws; with cli_tty succeeds
+    await assert.rejects(() =>
+      manager.setMode(
+        {
+          id: created.id,
+          action_mode: "auto_act",
+          confirmed_auto_act: true,
+          auto_action: {
+            category: "calendar_write",
+            instruction: "Copy booking",
+            target_scope: "Stability only",
+          },
+        },
+        { allowAutoAct: false }
+      )
+    );
+    const reenabled = await manager.setMode(
+      {
+        id: created.id,
+        action_mode: "auto_act",
+        confirmed_auto_act: true,
+        auto_action: {
+          category: "calendar_write",
+          instruction: "Copy booking",
+          target_scope: "Stability only",
+        },
+      },
+      { allowAutoAct: true, approvedVia: "cli_tty", now: t2 }
+    );
+    assert.equal(reenabled.watcher.auto_action?.approved_via, "cli_tty");
+  });
+});
+
+test("due() filters by platform event coverage, quiet/active hours, and interval", async () => {
+  await withTempWatchers(async ({ store, manager }) => {
+    await store.put("schedule", "default", {
+      timezone: "UTC",
+      morning_time: "08:30",
+      evening_time: "20:30",
+      weekly_day: 0,
+      weekly_time: "18:00",
+      quiet_hours_start: "22:00",
+      quiet_hours_end: "08:00",
+      max_notifications_per_hour: 3,
+      enabled_rituals: ["morning", "evening", "weekly", "reminders"],
+    });
+
+    const emailAuto = await manager.upsert({
+      title: "VIP emails",
+      source_kind: "email",
+      condition: "from boss",
+      trigger_mode: "auto",
+      active_hours: { start: "09:00", end: "20:00" },
+    });
+    const ghAuto = await manager.upsert({
+      title: "PR reviews",
+      source_kind: "github",
+      condition: "review requested",
+      trigger_mode: "auto",
+    });
+    const calNotify = await manager.upsert({
+      title: "Day calendar",
+      source_kind: "calendar",
+      condition: "new event",
+      trigger_mode: "auto",
+      active_hours: { start: "09:00", end: "18:00" },
+    });
+    const calAutoAct = await manager.upsert({
+      title: "Night copy",
+      source_kind: "calendar",
+      condition: "8Floor booking",
+      trigger_mode: "auto",
+      active_hours: { start: "09:00", end: "18:00" },
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Copy to Stability",
+        target_scope: "Stability only",
+      },
+    });
+
+    // Daytime 12:00 UTC:
+    const dayNow = new Date("2026-12-22T12:00:00Z");
+    const codexDue = await manager.due({ now: dayNow, platform: "codex" });
+    assert.equal(codexDue.in_quiet_hours, false);
+    assert.deepEqual(
+      codexDue.due.map((w) => w.id).sort(),
+      [calAutoAct.id, calNotify.id].sort()
+    );
+
+    const claudeDue = await manager.due({ now: dayNow, platform: "claude" });
+    assert.deepEqual(
+      claudeDue.due.map((w) => w.id).sort(),
+      [calAutoAct.id, calNotify.id, emailAuto.id].sort()
+    );
+
+    const antiDue = await manager.due({ now: dayNow, platform: "antigravity" });
+    assert.equal(antiDue.due.length, 4);
+
+    const includeCovered = await manager.due({
+      now: dayNow,
+      platform: "codex",
+      include_event_covered: true,
+    });
+    assert.equal(includeCovered.due.length, 4);
+
+    // Nighttime 23:30 UTC (in quiet_hours and outside active_hours 09:00-18:00):
+    // auto_act stays due; notify_only outside active_hours is skipped; ghAuto (no active_hours) stays due
+    const nightNow = new Date("2026-12-22T23:30:00Z");
+    const nightDue = await manager.due({ now: nightNow, platform: "antigravity" });
+    assert.equal(nightDue.in_quiet_hours, true);
+    assert.deepEqual(
+      nightDue.due.map((w) => w.id).sort(),
+      [calAutoAct.id, ghAuto.id].sort()
+    );
+
+    // Recent last_checked_at inside interval skips ghAuto
+    await manager.recordCheck({
+      id: ghAuto.id,
+      status: "error",
+      error: "temporary error",
+      checked_at: "2026-12-22T23:25:00Z",
+    });
+    const afterCheck = await manager.due({ now: nightNow, platform: "antigravity" });
+    assert.deepEqual(
+      afterCheck.due.map((w) => w.id),
+      [calAutoAct.id]
+    );
+  });
+});
+
+test("canAutoAct enforces pause, notify_only, trust deny kill-switch, rate limit, and issues 120s grant", async () => {
+  await withTempWatchers(async ({ trust, grantsDir, manager }) => {
+    const now = new Date("2026-12-22T12:00:00Z");
+
+    const notifyOnly = await manager.upsert({
+      title: "Notify only",
+      source_kind: "calendar",
+      condition: "new event",
+    });
+    const blockedNotify = await manager.canAutoAct(notifyOnly.id, now);
+    assert.equal(blockedNotify.allowed, false);
+    assert.equal(blockedNotify.reason, "notify_only");
+
+    const auto = await manager.upsert({
+      title: "Auto copy",
+      source_kind: "calendar",
+      condition: "8Floor booking",
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Copy to Stability",
+        target_scope: "Stability only",
+        allowed_tools: ["mcp__gcal__create_event"],
+        max_actions_per_hour: 2,
+      },
+    });
+
+    // Allowed: issues single-use grant with +120s TTL
+    const ok = await manager.canAutoAct(auto.id, now);
+    assert.equal(ok.allowed, true);
+    assert.equal(ok.remaining_this_hour, 2);
+    assert.equal(ok.category, "calendar_write");
+    assert.equal(
+      ok.grant_expires_at,
+      new Date(now.getTime() + WATCHER_GRANT_TTL_MS).toISOString()
+    );
+    const consumed = await consumeMatchingWatcherGrant(
+      "calendar_write",
+      "mcp__gcal__create_event",
+      { nowMs: now.getTime() + 1000, grantsDir }
+    );
+    assert.equal(consumed?.watcher_id, auto.id);
+
+    // Pause blocks
+    await manager.pause(auto.id, now);
+    const paused = await manager.canAutoAct(auto.id, now);
+    assert.equal(paused.allowed, false);
+    assert.equal(paused.reason, "watcher_paused");
+    await manager.resume(auto.id, now);
+
+    // Global trust === deny kill-switch blocks
+    await trust.setPolicyOutOfBand("calendar_write", "deny");
+    const denied = await manager.canAutoAct(auto.id, now);
+    assert.equal(denied.allowed, false);
+    assert.equal(denied.reason, "trust_denied");
+    await trust.setPolicyOutOfBand("calendar_write", "ask");
+
+    // Rate limit blocks once max_actions_per_hour reached
+    await manager.recordCheck({
+      id: auto.id,
+      status: "auto_acted",
+      checked_at: now.toISOString(),
+      executed_actions: [
+        { status: "executed", target: "Stability", preview: "Event 1" },
+        { status: "executed", target: "Stability", preview: "Event 2" },
+      ],
+    });
+    const limited = await manager.canAutoAct(auto.id, now);
+    assert.equal(limited.allowed, false);
+    assert.equal(limited.reason, "rate_limited");
+    assert.equal(limited.remaining_this_hour, 0);
+  });
+});
+
+test("recordCheck enforces Silence-on-Git, error recovery, secret redaction, audit trail on race, and ackDeferred preserves metadata", async () => {
+  await withTempWatchers(async ({ vaultDir, store, trust, manager }) => {
+    const created = await manager.upsert({
+      title: "Studios",
+      source_kind: "calendar",
+      condition: "8Floor",
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Copy",
+        target_scope: "Stability",
+        max_actions_per_hour: 1,
+      },
+    });
+    const stateDir = path.join(vaultDir, "events", "watcher_state", created.id);
+    const countStateFiles = async () => (await readdir(stateDir)).filter((f) => f.endsWith(".enc")).length;
+
+    const initialFiles = await countStateFiles();
+    // Repeated ok_silent with no delta writes 0 new .enc files
+    const s1 = await manager.recordCheck({ id: created.id, status: "ok_silent" });
+    assert.equal(s1.written, false);
+    assert.equal(await countStateFiles(), initialFiles);
+
+    // error writes & redacts perry_v1_* and caps at 300 chars
+    const longErr = `failed token perry_v1_secretABC123xyz ${"x".repeat(400)}`;
+    const e1 = await manager.recordCheck({
+      id: created.id,
+      status: "error",
+      error: longErr,
+      checked_at: "2026-12-22T10:00:00Z",
+    });
+    assert.equal(e1.written, true);
+    assert.equal(e1.state.last_error?.includes("perry_v1_"), false);
+    assert.ok((e1.state.last_error?.length ?? 0) <= 300);
+
+    // error -> ok_silent writes 1 file and clears last_error
+    const recovered = await manager.recordCheck({
+      id: created.id,
+      status: "ok_silent",
+      checked_at: "2026-12-22T10:15:00Z",
+    });
+    assert.equal(recovered.written, true);
+    assert.equal(recovered.state.last_status, "ok_silent");
+    assert.equal(recovered.state.last_error, undefined);
+
+    // Deferred alert + ackDeferred preserves last_checked_at and last_status
+    const withAlert = await manager.recordCheck({
+      id: created.id,
+      status: "deferred_quiet",
+      new_seen_keys: ["evt-night-1"],
+      deferred_alerts: [
+        {
+          item_key: "evt-night-1",
+          title: "Night booking",
+          summary: "Kirill 23:00",
+        },
+      ],
+      checked_at: "2026-12-22T23:00:00Z",
+    });
+    assert.equal(withAlert.written, true);
+    assert.equal(withAlert.state.deferred_alerts.length, 1);
+
+    // Duplicate ok_silent with already-seen key writes 0 files
+    const dupSilent = await manager.recordCheck({
+      id: created.id,
+      status: "ok_silent",
+      new_seen_keys: ["evt-night-1"],
+      checked_at: "2026-12-22T23:15:00Z",
+    });
+    assert.equal(dupSilent.written, false);
+
+    // ackDeferred preserves last_checked_at and last_status
+    const acked = await manager.ackDeferred(created.id);
+    assert.equal(acked.written, true);
+    assert.equal(acked.remaining, 0);
+    const afterAck = await manager.get(created.id);
+    assert.equal(afterAck.state.last_checked_at, "2026-12-22T23:00:00.000Z");
+    assert.equal(afterAck.state.last_status, "deferred_quiet");
+    assert.equal(afterAck.state.deferred_alerts.length, 0);
+    assert.equal(afterAck.state.acked_deferred_hashes.length, 1);
+
+    // Re-acking empty queue is silent
+    const ackedAgain = await manager.ackDeferred(created.id);
+    assert.equal(ackedAgain.written, false);
+
+    // Concurrently pause watcher, then report executed_actions -> STILL audited with audit_warnings!
+    await manager.pause(created.id);
+    const raced = await manager.recordCheck({
+      id: created.id,
+      status: "auto_acted",
+      notified_count: 2,
+      checked_at: "2026-12-22T23:30:00Z",
+      executed_actions: [
+        {
+          status: "executed",
+          target: "Stability",
+          preview: "Copied event A",
+          item_key: "evt-a",
+          executed_at: "2026-12-22T23:29:00Z",
+        },
+        {
+          status: "failed",
+          target: "Stability",
+          preview: "Failed event B",
+          item_key: "evt-b",
+          executed_at: "2026-12-22T23:29:30Z",
+        },
+      ],
+    });
+    assert.equal(raced.written, true);
+    assert.ok(raced.audit_warnings && raced.audit_warnings.length > 0);
+    assert.equal(raced.state.recent_action_timestamps_ms.length, 2);
+    assert.equal(raced.state.recent_notification_timestamps_ms.length, 2);
+
+    const audit = await trust.auditLog();
+    assert.equal(audit.length, 2);
+    assert.ok(audit.every((a) => a.action === `watcher_auto_act:${created.id}`));
+
+    // Delete tombstones both watcher and watcher_state with mergeFields: false
+    const del = await manager.delete(created.id);
+    assert.deepEqual(del, { deleted: true, id: created.id });
+    assert.equal(await store.get("watcher", created.id), null);
+    assert.equal(await store.get<WatcherStateData>("watcher_state", created.id), null);
+    const watcherHist = await store.getHistory("watcher", created.id);
+    const stateHist = await store.getHistory("watcher_state", created.id);
+    assert.equal(watcherHist[watcherHist.length - 1]?.tombstone, true);
+    assert.equal(stateHist[stateHist.length - 1]?.tombstone, true);
+  });
+});
+
+test("recordCheck caps seen_hashes at 500 FIFO and deferred_alerts at 50 newest", async () => {
+  await withTempWatchers(async ({ manager }) => {
+    const w = await manager.upsert({
+      title: "High volume",
+      source_kind: "web",
+      condition: "price drop",
+    });
+
+    const seenKeys = Array.from({ length: 520 }, (_, i) => `item-${i}`);
+    const alerts = Array.from({ length: 60 }, (_, i) => ({
+      item_key: `alert-${i}`,
+      title: `Alert ${i}`,
+      summary: `Summary ${i}`,
+      detected_at: new Date(Date.parse("2026-12-22T00:00:00Z") + i * 60_000).toISOString(),
+    }));
+
+    const res = await manager.recordCheck({
+      id: w.id,
+      status: "deferred_quiet",
+      new_seen_keys: seenKeys,
+      deferred_alerts: alerts,
+      checked_at: "2026-12-22T02:00:00Z",
+    });
+
+    assert.equal(res.state.seen_hashes.length, 500);
+    assert.equal(res.state.seen_hashes[0], hashWatcherItemKey("web", "item-20"));
+    assert.equal(res.state.seen_hashes[499], hashWatcherItemKey("web", "item-519"));
+    assert.equal(res.state.deferred_alerts.length, 50);
+    assert.equal(res.state.deferred_alerts[0].title, "Alert 10");
+    assert.equal(res.state.deferred_alerts[49].title, "Alert 59");
+  });
+});
+
+test("renderSetup covers antigravity sidecar, claude hybrid, and codex split + native email tip", async () => {
+  await withTempWatchers(async ({ store, manager }) => {
+    await store.put("schedule", "default", {
+      timezone: "Europe/Moscow",
+      morning_time: "08:30",
+      evening_time: "20:30",
+      weekly_day: 0,
+      weekly_time: "18:00",
+      quiet_hours_start: "22:00",
+      quiet_hours_end: "08:00",
+      max_notifications_per_hour: 3,
+      enabled_rituals: ["morning", "evening", "weekly", "reminders"],
+      approved_background_connectors: ["gcal.list_events"],
+    });
+
+    await manager.upsert({
+      title: "GitHub PRs",
+      source_kind: "github",
+      condition: "review requested",
+      trigger_mode: "auto",
+      interval_minutes: 15,
+    });
+    const autoCal = await manager.upsert({
+      title: "Studios",
+      source_kind: "calendar",
+      condition: "8Floor booking",
+      trigger_mode: "auto",
+      interval_minutes: 20,
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Copy to Stability",
+        target_scope: "Stability only",
+        allowed_tools: ["mcp__gcal__create_event"],
+      },
+    });
+    const paused = await manager.upsert({
+      title: "Paused watcher",
+      source_kind: "calendar",
+      condition: "old rule",
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Do not grant",
+        target_scope: "None",
+        allowed_tools: ["mcp__gcal__forbidden_paused"],
+      },
+    });
+    await manager.pause(paused.id);
+
+    const workspaceDir = path.join(os.tmpdir(), "my-perry-demo");
+    const anti = await manager.renderSetup("antigravity", undefined, { workspaceDir });
+    assert.equal(anti.strategy, "schedule");
+    assert.equal(anti.recommended_interval_minutes, 15);
+    assert.ok(anti.sidecar);
+    const sidecar = anti.sidecar as {
+      display_name?: string;
+      args?: string[];
+      agent_permissions?: { workspace_uris?: string[]; access_grants?: string[] };
+    };
+    assert.ok(sidecar.display_name);
+    assert.ok(sidecar.args?.[0]?.startsWith("CRON_TZ=Europe/Moscow "));
+    assert.ok(
+      sidecar.agent_permissions?.workspace_uris?.some((u) => u.startsWith("file://"))
+    );
+    assert.ok(
+      sidecar.agent_permissions?.access_grants?.includes("mcp__gcal__create_event")
+    );
+    assert.ok(sidecar.agent_permissions?.access_grants?.includes("gcal.list_events"));
+    assert.equal(
+      sidecar.agent_permissions?.access_grants?.includes("mcp__gcal__forbidden_paused"),
+      false
+    );
+
+    const claude = await manager.renderSetup("claude");
+    assert.equal(claude.strategy, "hybrid");
+    assert.match(claude.instructions, /github/i);
+    assert.match(claude.instructions, /routine|schedule/i);
+
+    const codex = await manager.renderSetup("codex");
+    assert.equal(codex.strategy, "hybrid");
+    assert.match(codex.instructions, /event-triggered/i);
+    assert.match(codex.instructions, /scheduled/i);
+    assert.match(codex.instructions, /gmail|email/i);
+    assert.doesNotMatch(codex.instructions, /use google apps script/i);
+
+    const single = await manager.renderSetup("codex", autoCal.id);
+    assert.equal(single.strategy, "schedule");
+    assert.equal(single.recommended_interval_minutes, 20);
+  });
+});
+
+// Keep writeFile import check clean: verify corrupt grant file is ignored safely
+test("consumeMatchingWatcherGrant ignores corrupt grant JSON without crashing", async () => {
+  await withTempWatchers(async ({ grantsDir }) => {
+    const valid = await issueWatcherGrant({
+      watcherId: "11111111-1111-4111-8111-111111111111",
+      category: "calendar_write",
+      grantsDir,
+    });
+    await writeFile(
+      path.join(grantsDir, "grant-00000000-0000-4000-8000-000000000000.json"),
+      "{not-json",
+      "utf8"
+    );
+    const consumed = await consumeMatchingWatcherGrant("calendar_write", "any_tool", {
+      grantsDir,
+    });
+    assert.equal(consumed?.grant_id, valid.grant_id);
+  });
+});

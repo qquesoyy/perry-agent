@@ -20,6 +20,7 @@ import type {
   TrustCategory,
   TrustMode,
   VaultEventEnvelope,
+  WatcherSourceKind,
 } from "../types.js";
 import { commitVaultChanges } from "../vault/git-sync.js";
 import type { VaultStore } from "../vault/store.js";
@@ -35,6 +36,13 @@ import type {
   ApprovalRequestInput,
   TrustManager,
 } from "./trust.js";
+import {
+  WatcherManager,
+  type WatcherDueInput,
+  type WatcherRecordCheckInput,
+  type WatcherSetModeInput,
+  type WatcherUpsertInput,
+} from "./watchers.js";
 
 export const ONBOARDING_MODULES = [
   "identity_and_rhythm",
@@ -267,6 +275,7 @@ function defaultOnboardingData(): OnboardingData {
 export class PerryEngine {
   private readonly store: VaultStore;
   private readonly trustManager: TrustManager;
+  private readonly watcherManager: WatcherManager;
   private readonly autoCommit: boolean;
   private readonly repoDir?: string;
   private readonly syncTranscriptsDep?: (
@@ -278,6 +287,7 @@ export class PerryEngine {
   constructor(store: VaultStore, trust: TrustManager, deps?: PerryEngineDeps) {
     this.store = store;
     this.trustManager = trust;
+    this.watcherManager = new WatcherManager(store, trust);
     this.autoCommit = deps?.autoCommit === true;
     this.repoDir = deps?.repoDir;
     if (
@@ -292,14 +302,18 @@ export class PerryEngine {
     this.sendNotificationDep = deps?.sendNotification;
   }
 
-  private async afterWrite(): Promise<void> {
-    if (!this.autoCommit || !this.repoDir) return;
+  private async afterWrite(): Promise<boolean> {
+    if (!this.autoCommit || !this.repoDir) return false;
     const repoDir = this.repoDir;
     const next = this.commitChain.then(async () => {
-      await commitVaultChanges(repoDir);
+      const result = await commitVaultChanges(repoDir);
+      return result.committed;
     });
-    this.commitChain = next.catch(() => {});
-    await next;
+    this.commitChain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
   }
 
   async sessionBriefing(now: Date = new Date()): Promise<SessionBriefing> {
@@ -1172,6 +1186,82 @@ export class PerryEngine {
         return filter.limit <= 0 ? [] : runs.slice(0, filter.limit);
       }
       return runs;
+    },
+  };
+
+  readonly watchers = {
+    list: async (opts?: {
+      enabled_only?: boolean;
+      source_kind?: WatcherSourceKind;
+    }) => {
+      return this.watcherManager.list(opts);
+    },
+    get: async (id: string) => {
+      return this.watcherManager.get(id);
+    },
+    upsert: async (
+      input: WatcherUpsertInput,
+      opts?: {
+        allowAutoAct?: boolean;
+        approvedVia?: "interactive_chat" | "cli_tty";
+        now?: Date;
+      }
+    ) => {
+      const result = await this.watcherManager.upsert(input, opts);
+      await this.afterWrite();
+      return result;
+    },
+    set_mode: async (
+      input: WatcherSetModeInput,
+      opts?: {
+        allowAutoAct?: boolean;
+        approvedVia?: "interactive_chat" | "cli_tty";
+        now?: Date;
+      }
+    ) => {
+      const result = await this.watcherManager.setMode(input, opts);
+      await this.afterWrite();
+      return result;
+    },
+    pause: async (id: string, now?: Date) => {
+      const result = await this.watcherManager.pause(id, now);
+      await this.afterWrite();
+      return result;
+    },
+    resume: async (id: string, now?: Date) => {
+      const result = await this.watcherManager.resume(id, now);
+      await this.afterWrite();
+      return result;
+    },
+    delete: async (id: string) => {
+      const result = await this.watcherManager.delete(id);
+      await this.afterWrite();
+      return result;
+    },
+    due: async (opts?: WatcherDueInput) => {
+      return this.watcherManager.due(opts);
+    },
+    can_auto_act: async (id: string, now?: Date) => {
+      return this.watcherManager.canAutoAct(id, now);
+    },
+    record_check: async (input: WatcherRecordCheckInput) => {
+      const result = await this.watcherManager.recordCheck(input);
+      const committed = result.written ? await this.afterWrite() : false;
+      return { ...result, committed };
+    },
+    ack_deferred: async (id: string, itemHashes?: string[]) => {
+      const result = await this.watcherManager.ackDeferred(id, itemHashes);
+      if (result.written) {
+        await this.afterWrite();
+      }
+      return result;
+    },
+    render_setup: async (
+      platform: TranscriptPlatform,
+      watcherId?: string,
+      opts?: { workspaceDir?: string }
+    ) => {
+      return this.watcherManager.renderSetup(platform, watcherId, opts);
     },
   };
 }

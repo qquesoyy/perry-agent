@@ -1,5 +1,6 @@
 import type {
   CommsSnapshotData,
+  DeferredBriefingAlert,
   HandoffData,
   OnboardingData,
   ProfileData,
@@ -8,6 +9,8 @@ import type {
   ScheduleConfig,
   SessionBriefing,
   TaskData,
+  WatcherData,
+  WatcherStateData,
 } from "../types.js";
 import type { VaultStore } from "../vault/store.js";
 import type { TrustManager } from "./trust.js";
@@ -159,17 +162,29 @@ export async function buildSessionBriefing(
   trust: TrustManager,
   now: Date = new Date()
 ): Promise<SessionBriefing> {
-  const [profile, onboarding, schedule, taskEnvs, pendingApprovals, commsEnvs, handoffEnvs, ritualRuns] =
-    await Promise.all([
-      getSingletonOrLatest<ProfileData>(store, "profile"),
-      getSingletonOrLatest<OnboardingData>(store, "onboarding"),
-      getSingletonOrLatest<ScheduleConfig>(store, "schedule"),
-      store.list<TaskData>("task"),
-      trust.listPending(),
-      store.list<CommsSnapshotData>("comms_snapshot"),
-      store.list<HandoffData>("handoff"),
-      store.list<RitualRunData>("ritual_run"),
-    ]);
+  const [
+    profile,
+    onboarding,
+    schedule,
+    taskEnvs,
+    pendingApprovals,
+    commsEnvs,
+    handoffEnvs,
+    ritualRuns,
+    watcherEnvs,
+    watcherStateEnvs,
+  ] = await Promise.all([
+    getSingletonOrLatest<ProfileData>(store, "profile"),
+    getSingletonOrLatest<OnboardingData>(store, "onboarding"),
+    getSingletonOrLatest<ScheduleConfig>(store, "schedule"),
+    store.list<TaskData>("task"),
+    trust.listPending(),
+    store.list<CommsSnapshotData>("comms_snapshot"),
+    store.list<HandoffData>("handoff"),
+    store.list<RitualRunData>("ritual_run"),
+    store.list<WatcherData>("watcher"),
+    store.list<WatcherStateData>("watcher_state"),
+  ]);
 
   const effectiveTz = profile?.timezone ?? schedule?.timezone;
   const { localDate, localTime, timeZone } = getLocalDateAndTime(now, effectiveTz);
@@ -216,6 +231,43 @@ export async function buildSessionBriefing(
   const latest_handoff = handoffEnvs[0]?.data ?? null;
   const onboarding_state = onboarding?.state ?? "not_started";
 
+  const activeWatchers = watcherEnvs.filter((env) => env.data.enabled === true);
+  const active_watchers_count = activeWatchers.length;
+  const stateByWatcherId = new Map<string, WatcherStateData>();
+  for (const env of watcherStateEnvs) {
+    stateByWatcherId.set(env.id, env.data);
+  }
+  const deferred_watcher_alerts: DeferredBriefingAlert[] = [];
+  for (const env of activeWatchers) {
+    const state = stateByWatcherId.get(env.id);
+    if (!state || !Array.isArray(state.deferred_alerts)) continue;
+    const acked = new Set(state.acked_deferred_hashes ?? []);
+    for (const alert of state.deferred_alerts) {
+      if (acked.has(alert.item_hash)) continue;
+      deferred_watcher_alerts.push({
+        watcher_id: env.id,
+        watcher_title: env.data.title,
+        item_hash: alert.item_hash,
+        title: alert.title,
+        summary: alert.summary,
+        detected_at: alert.detected_at,
+        ...(alert.suggested_action !== undefined
+          ? { suggested_action: alert.suggested_action }
+          : {}),
+        ...(alert.urgency !== undefined ? { urgency: alert.urgency } : {}),
+      });
+    }
+  }
+  deferred_watcher_alerts.sort((a, b) => {
+    const aMs = Date.parse(a.detected_at);
+    const bMs = Date.parse(b.detected_at);
+    const aFinite = Number.isFinite(aMs);
+    const bFinite = Number.isFinite(bMs);
+    if (aFinite !== bFinite) return aFinite ? 1 : -1;
+    if (aFinite && aMs !== bMs) return aMs - bMs;
+    return a.item_hash < b.item_hash ? -1 : a.item_hash > b.item_hash ? 1 : 0;
+  });
+
   const bullets: string[] = [];
   const pushBullet = (text: string): void => {
     if (bullets.length < MAX_BRIEFING_BULLETS) {
@@ -232,6 +284,17 @@ export async function buildSessionBriefing(
   if (pendingApprovals.length > 0) {
     pushBullet(
       `${pendingApprovals.length} pending approval${pendingApprovals.length === 1 ? "" : "s"} awaiting confirmation.`
+    );
+  }
+  if (deferred_watcher_alerts.length > 0) {
+    const titles = [...new Set(deferred_watcher_alerts.map((a) => a.watcher_title))];
+    const count = deferred_watcher_alerts.length;
+    const scopeLabel =
+      titles.length === 1
+        ? truncate(titles[0], 30)
+        : `${titles.length} watchers`;
+    pushBullet(
+      `${count} deferred watcher alert${count === 1 ? "" : "s"} (${scopeLabel}) — ask for details.`
     );
   }
   if (comms_snapshot) {
@@ -269,6 +332,8 @@ export async function buildSessionBriefing(
     latest_handoff,
     missed_rituals,
     missedMorningRitual,
+    active_watchers_count,
+    deferred_watcher_alerts,
     bullets: bullets.slice(0, MAX_BRIEFING_BULLETS),
     generated_at: now.toISOString(),
   };

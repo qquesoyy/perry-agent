@@ -841,3 +841,94 @@ test("engine validates enum fields at runtime and get_digest returns latest chun
     assert.equal(latest?.digest, "Newer digest");
   });
 });
+
+test("PerryEngine.watchers Silence-on-Git controls autoCommit and sessionBriefing surfaces deferred alerts within <= 7 bullets", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "perry-watcher-engine-test-"));
+  try {
+    await execFileAsync("git", ["init"], { cwd: dir });
+    await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+    await execFileAsync("git", ["config", "user.name", "Test User"], { cwd: dir });
+
+    const vaultDir = path.join(dir, "vault");
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+    const trust = new TrustManager(store);
+    const engine = new PerryEngine(store, trust, { autoCommit: true, repoDir: dir });
+
+    const countCommits = async (): Promise<number> => {
+      const { stdout } = await execFileAsync("git", ["rev-list", "--count", "HEAD"], {
+        cwd: dir,
+      });
+      return Number(stdout.trim());
+    };
+
+    const created = await engine.watchers.upsert({
+      title: "Studios",
+      source_kind: "calendar",
+      condition: "8Floor booking with Kirill",
+    });
+    const commitsAfterCreate = await countCommits();
+    assert.ok(commitsAfterCreate >= 1);
+
+    // Silent ok_silent check must return committed: false and create 0 git commits
+    const silent = await engine.watchers.record_check({
+      id: created.id,
+      status: "ok_silent",
+    });
+    assert.equal(silent.written, false);
+    assert.equal(silent.committed, false);
+    assert.equal(await countCommits(), commitsAfterCreate);
+
+    // New deferred alert must write, commit, and return committed: true
+    const deferred = await engine.watchers.record_check({
+      id: created.id,
+      status: "deferred_quiet",
+      new_seen_keys: ["evt-night-1"],
+      deferred_alerts: [
+        {
+          item_key: "evt-night-1",
+          title: "Night booking",
+          summary: "Kirill 23:00",
+        },
+      ],
+      checked_at: "2026-12-22T23:00:00Z",
+    });
+    assert.equal(deferred.written, true);
+    assert.equal(deferred.committed, true);
+    assert.equal(await countCommits(), commitsAfterCreate + 1);
+
+    // Add 10 urgent tasks + paused watcher to confirm briefing stays <= 7 bullets and excludes paused watchers
+    for (let i = 1; i <= 10; i += 1) {
+      await engine.tasks.upsert({ title: `Urgent ${i}`, priority: "urgent" });
+    }
+    const paused = await engine.watchers.upsert({
+      title: "Paused",
+      source_kind: "email",
+      condition: "ignored",
+    });
+    await engine.watchers.record_check({
+      id: paused.id,
+      status: "deferred_quiet",
+      deferred_alerts: [
+        { item_key: "mail-1", title: "Should hide", summary: "Paused" },
+      ],
+    });
+    await engine.watchers.pause(paused.id);
+
+    const briefing = await engine.sessionBriefing(new Date("2026-12-23T09:00:00Z"));
+    assert.equal(briefing.active_watchers_count, 1);
+    assert.equal(briefing.deferred_watcher_alerts?.length, 1);
+    assert.equal(briefing.deferred_watcher_alerts?.[0].watcher_title, "Studios");
+    assert.ok(briefing.bullets.length <= 7);
+    assert.ok(briefing.bullets.some((b) => /watcher/i.test(b)));
+
+    // Acking deferred alert commits once and clears briefing alert list
+    const acked = await engine.watchers.ack_deferred(created.id);
+    assert.equal(acked.written, true);
+    assert.equal(acked.remaining, 0);
+    const afterAckBriefing = await engine.sessionBriefing(new Date("2026-12-23T09:05:00Z"));
+    assert.equal(afterAckBriefing.deferred_watcher_alerts?.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

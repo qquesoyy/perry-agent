@@ -38,13 +38,19 @@ import {
   flushDeferredWatcherAlerts,
   runRitual,
 } from "../proactive/runner.js";
-import type {
-  WatcherAutoActionInput,
-  WatcherRecordCheckInput,
-  WatcherUpsertInput,
+import {
+  sanitizeAutoActionFields,
+  type WatcherAutoActionInput,
+  type WatcherDeferredAlertInput,
+  type WatcherExecutedActionInput,
+  type WatcherRecordCheckInput,
+  type WatcherUpsertInput,
 } from "../core/watchers.js";
 import { applyLocalSchedules } from "../proactive/scheduler.js";
-import { promptSecretOutOfBand } from "../security/out-of-band.js";
+import {
+  promptSecretOutOfBand,
+  type PromptSecretOptions,
+} from "../security/out-of-band.js";
 import {
   TRUST_CATEGORIES,
   type GoalData,
@@ -60,6 +66,9 @@ import {
   type WatcherActionMode,
   type WatcherSourceKind,
   type WatcherStateData,
+  type WatcherStatus,
+  type WatcherTriggerMode,
+  type WatcherUrgency,
 } from "../types.js";
 import { generateMasterKey, parseMasterKey, verifyKeyCheck } from "../vault/crypto.js";
 import { syncWorkspaceRepo } from "../vault/git-sync.js";
@@ -139,6 +148,65 @@ const WATCHER_PLATFORMS = ["antigravity", "claude", "codex"] as const;
 
 const WATCHER_ACTION_MODES = ["notify_only", "auto_act"] as const;
 
+const WATCHER_ACTIVE_HOURS_ALLOWED_KEYS = new Set(["start", "end"]);
+const WATCHER_AUTO_ACTION_ALLOWED_KEYS = new Set([
+  "category",
+  "instruction",
+  "target_scope",
+  "allowed_tools",
+  "max_actions_per_hour",
+  "notify_on_action",
+]);
+const WATCHER_UPSERT_ALLOWED_KEYS = new Set([
+  "id",
+  "title",
+  "enabled",
+  "source_kind",
+  "condition",
+  "trigger_mode",
+  "interval_minutes",
+  "active_hours",
+  "urgency",
+  "action_mode",
+  "suggested_action",
+  "auto_action",
+  "confirmed_auto_act",
+  "seed_seen_keys",
+]);
+const WATCHER_SET_MODE_ALLOWED_KEYS = new Set([
+  "id",
+  "action_mode",
+  "auto_action",
+  "confirmed_auto_act",
+]);
+const WATCHER_RECORD_CHECK_ALLOWED_KEYS = new Set([
+  "id",
+  "status",
+  "new_seen_keys",
+  "deferred_alerts",
+  "notified_count",
+  "executed_actions",
+  "error",
+  "checked_at",
+  "force_touch_checked_at",
+]);
+const WATCHER_DEFERRED_ALERT_ALLOWED_KEYS = new Set([
+  "item_key",
+  "title",
+  "summary",
+  "suggested_action",
+  "urgency",
+  "detected_at",
+]);
+const WATCHER_EXECUTED_ACTION_ALLOWED_KEYS = new Set([
+  "status",
+  "target",
+  "preview",
+  "item_key",
+  "executed_at",
+  "note",
+]);
+
 const OPTIONAL_BOOLEAN_FLAGS = new Set([
   "sidecar-enabled",
   "fallback-used",
@@ -154,6 +222,7 @@ export interface CliRuntimeOptions {
   isTTY?: boolean;
   stderrIsTTY?: boolean;
   outOfBandConfirmed?: boolean;
+  promptSecret?: (opts: PromptSecretOptions) => Promise<string>;
   keychain?: KeychainBackend;
   socketPath?: string;
   transcriptRoots?: HostTranscriptRoots;
@@ -352,6 +421,253 @@ function assertWatcherActionMode(raw: string): WatcherActionMode {
     );
   }
   return raw as WatcherActionMode;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function assertAllowedKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  label: string
+): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw new Error(`Unexpected property "${key}" in ${label}`);
+    }
+  }
+}
+
+function optionalJsonString(
+  obj: Record<string, unknown>,
+  field: string,
+  label: string
+): string | undefined {
+  const value = obj[field];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    throw new Error(`Invalid ${label}.${field}: expected string`);
+  }
+  return value;
+}
+
+function optionalJsonBoolean(
+  obj: Record<string, unknown>,
+  field: string,
+  label: string
+): boolean | undefined {
+  const value = obj[field];
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw new Error(`Invalid ${label}.${field}: expected boolean`);
+  }
+  return value;
+}
+
+function optionalJsonNumber(
+  obj: Record<string, unknown>,
+  field: string,
+  label: string
+): number | undefined {
+  const value = obj[field];
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`Invalid ${label}.${field}: expected finite number`);
+  }
+  return value;
+}
+
+function optionalJsonStringArray(
+  obj: Record<string, unknown>,
+  field: string,
+  label: string
+): string[] | undefined {
+  const value = obj[field];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
+    throw new Error(`Invalid ${label}.${field}: expected array of strings`);
+  }
+  return value;
+}
+
+function parseWatcherActiveHours(
+  raw: unknown,
+  label: string
+): { start: string; end: string } {
+  if (!isPlainObject(raw)) {
+    throw new Error(`Invalid ${label}: expected object`);
+  }
+  assertAllowedKeys(raw, WATCHER_ACTIVE_HOURS_ALLOWED_KEYS, label);
+  const start = optionalJsonString(raw, "start", label);
+  const end = optionalJsonString(raw, "end", label);
+  return { start: start as string, end: end as string };
+}
+
+function parseWatcherAutoAction(
+  raw: unknown,
+  label: string
+): WatcherAutoActionInput {
+  if (!isPlainObject(raw)) {
+    throw new Error(`Invalid ${label}: expected object`);
+  }
+  assertAllowedKeys(raw, WATCHER_AUTO_ACTION_ALLOWED_KEYS, label);
+  if (Object.hasOwn(raw, "category") && raw.category !== undefined) {
+    if (raw.category === "payments") {
+      throw new Error('auto_act is permanently forbidden for category "payments"');
+    }
+    if (typeof raw.category !== "string") {
+      throw new Error(`Invalid ${label}.category: expected string`);
+    }
+  }
+  const category = optionalJsonString(raw, "category", label) as
+    | WatcherAutoActionInput["category"]
+    | undefined;
+  const instruction = optionalJsonString(raw, "instruction", label);
+  const target_scope = optionalJsonString(raw, "target_scope", label);
+  const allowed_tools = optionalJsonStringArray(raw, "allowed_tools", label);
+  const max_actions_per_hour = optionalJsonNumber(raw, "max_actions_per_hour", label);
+  const notify_on_action = optionalJsonBoolean(raw, "notify_on_action", label);
+  return {
+    ...(category !== undefined ? { category } : {}),
+    ...(instruction !== undefined ? { instruction } : {}),
+    ...(target_scope !== undefined ? { target_scope } : {}),
+    ...(allowed_tools !== undefined ? { allowed_tools } : {}),
+    ...(max_actions_per_hour !== undefined ? { max_actions_per_hour } : {}),
+    ...(notify_on_action !== undefined ? { notify_on_action } : {}),
+  };
+}
+
+function parseWatcherUpsertPayload(d: Record<string, unknown>): WatcherUpsertInput {
+  const label = "watchers.upsert";
+  assertAllowedKeys(d, WATCHER_UPSERT_ALLOWED_KEYS, label);
+  if (d.confirmed_auto_act !== undefined && d.confirmed_auto_act !== false) {
+    throw new Error(
+      "confirmed_auto_act is not accepted by `perry watchers upsert`; use interactive MCP chat or `perry watchers set-mode <id> auto_act --interactive`."
+    );
+  }
+  const id = optionalJsonString(d, "id", label);
+  const title = optionalJsonString(d, "title", label);
+  const enabled = optionalJsonBoolean(d, "enabled", label);
+  const source_kind = optionalJsonString(d, "source_kind", label);
+  const condition = optionalJsonString(d, "condition", label);
+  const trigger_mode = optionalJsonString(d, "trigger_mode", label);
+  const interval_minutes = optionalJsonNumber(d, "interval_minutes", label);
+  const active_hours =
+    d.active_hours !== undefined
+      ? parseWatcherActiveHours(d.active_hours, `${label}.active_hours`)
+      : undefined;
+  const urgency = optionalJsonString(d, "urgency", label);
+  const action_mode = optionalJsonString(d, "action_mode", label);
+  const suggested_action = optionalJsonString(d, "suggested_action", label);
+  const auto_action =
+    d.auto_action !== undefined
+      ? parseWatcherAutoAction(d.auto_action, `${label}.auto_action`)
+      : undefined;
+  const seed_seen_keys = optionalJsonStringArray(d, "seed_seen_keys", label);
+  return {
+    ...(id !== undefined ? { id } : {}),
+    title: title as string,
+    ...(enabled !== undefined ? { enabled } : {}),
+    source_kind: source_kind as WatcherSourceKind,
+    condition: condition as string,
+    ...(trigger_mode !== undefined
+      ? { trigger_mode: trigger_mode as WatcherTriggerMode }
+      : {}),
+    ...(interval_minutes !== undefined ? { interval_minutes } : {}),
+    ...(active_hours !== undefined ? { active_hours } : {}),
+    ...(urgency !== undefined ? { urgency: urgency as WatcherUrgency } : {}),
+    ...(action_mode !== undefined
+      ? { action_mode: action_mode as WatcherActionMode }
+      : {}),
+    ...(suggested_action !== undefined ? { suggested_action } : {}),
+    ...(auto_action !== undefined ? { auto_action } : {}),
+    confirmed_auto_act: false,
+    ...(seed_seen_keys !== undefined ? { seed_seen_keys } : {}),
+  };
+}
+
+function parseWatcherRecordCheckPayload(
+  d: Record<string, unknown>
+): WatcherRecordCheckInput {
+  const label = "watchers.record_check";
+  assertAllowedKeys(d, WATCHER_RECORD_CHECK_ALLOWED_KEYS, label);
+  const id = optionalJsonString(d, "id", label);
+  const status = optionalJsonString(d, "status", label);
+  const new_seen_keys = optionalJsonStringArray(d, "new_seen_keys", label);
+  let deferred_alerts: WatcherDeferredAlertInput[] | undefined;
+  if (d.deferred_alerts !== undefined) {
+    if (!Array.isArray(d.deferred_alerts)) {
+      throw new Error(`Invalid ${label}.deferred_alerts: expected array`);
+    }
+    deferred_alerts = d.deferred_alerts.map((item, idx) => {
+      const itemLabel = `${label}.deferred_alerts[${idx}]`;
+      if (!isPlainObject(item)) {
+        throw new Error(`Invalid ${itemLabel}: expected object`);
+      }
+      assertAllowedKeys(item, WATCHER_DEFERRED_ALERT_ALLOWED_KEYS, itemLabel);
+      const item_key = optionalJsonString(item, "item_key", itemLabel);
+      const title = optionalJsonString(item, "title", itemLabel);
+      const summary = optionalJsonString(item, "summary", itemLabel);
+      const suggested_action = optionalJsonString(item, "suggested_action", itemLabel);
+      const urgency = optionalJsonString(item, "urgency", itemLabel);
+      const detected_at = optionalJsonString(item, "detected_at", itemLabel);
+      return {
+        item_key: item_key as string,
+        title: title as string,
+        summary: summary as string,
+        ...(suggested_action !== undefined ? { suggested_action } : {}),
+        ...(urgency !== undefined ? { urgency: urgency as WatcherUrgency } : {}),
+        ...(detected_at !== undefined ? { detected_at } : {}),
+      };
+    });
+  }
+  const notified_count = optionalJsonNumber(d, "notified_count", label);
+  let executed_actions: WatcherExecutedActionInput[] | undefined;
+  if (d.executed_actions !== undefined) {
+    if (!Array.isArray(d.executed_actions)) {
+      throw new Error(`Invalid ${label}.executed_actions: expected array`);
+    }
+    executed_actions = d.executed_actions.map((item, idx) => {
+      const itemLabel = `${label}.executed_actions[${idx}]`;
+      if (!isPlainObject(item)) {
+        throw new Error(`Invalid ${itemLabel}: expected object`);
+      }
+      assertAllowedKeys(item, WATCHER_EXECUTED_ACTION_ALLOWED_KEYS, itemLabel);
+      const execStatus = optionalJsonString(item, "status", itemLabel);
+      const target = optionalJsonString(item, "target", itemLabel);
+      const preview = optionalJsonString(item, "preview", itemLabel);
+      const item_key = optionalJsonString(item, "item_key", itemLabel);
+      const executed_at = optionalJsonString(item, "executed_at", itemLabel);
+      const note = optionalJsonString(item, "note", itemLabel);
+      return {
+        status: execStatus as WatcherExecutedActionInput["status"],
+        target: target as string,
+        preview: preview as string,
+        ...(item_key !== undefined ? { item_key } : {}),
+        ...(executed_at !== undefined ? { executed_at } : {}),
+        ...(note !== undefined ? { note } : {}),
+      };
+    });
+  }
+  const error = optionalJsonString(d, "error", label);
+  const checked_at = optionalJsonString(d, "checked_at", label);
+  const force_touch_checked_at = optionalJsonBoolean(
+    d,
+    "force_touch_checked_at",
+    label
+  );
+  return {
+    id: id as string,
+    status: status as WatcherStatus,
+    ...(new_seen_keys !== undefined ? { new_seen_keys } : {}),
+    ...(deferred_alerts !== undefined ? { deferred_alerts } : {}),
+    ...(notified_count !== undefined ? { notified_count } : {}),
+    ...(executed_actions !== undefined ? { executed_actions } : {}),
+    ...(error !== undefined ? { error } : {}),
+    ...(checked_at !== undefined ? { checked_at } : {}),
+    ...(force_touch_checked_at !== undefined ? { force_touch_checked_at } : {}),
+  };
 }
 
 function normalizeAction(raw?: string): string {
@@ -1782,15 +2098,7 @@ export async function runCli(
       }
       if (sub === "upsert") {
         const d = parseJsonFlag(parsed);
-        if (d.confirmed_auto_act === true) {
-          throw new Error(
-            "confirmed_auto_act is not accepted by `perry watchers upsert`; use interactive MCP chat or `perry watchers set-mode <id> auto_act --interactive`."
-          );
-        }
-        const input: WatcherUpsertInput = {
-          ...(d as unknown as WatcherUpsertInput),
-          confirmed_auto_act: false,
-        };
+        const input = parseWatcherUpsertPayload(d);
         emit(
           "watchers",
           await engine.watchers.upsert(input, { allowAutoAct: false })
@@ -1799,26 +2107,27 @@ export async function runCli(
       }
       if (sub === "set_mode") {
         const d = parseJsonFlag(parsed);
-        const id =
-          getStringFlag(parsed, "id") ??
-          parsed.positionals[2] ??
-          (typeof d.id === "string" ? d.id : "");
+        assertAllowedKeys(d, WATCHER_SET_MODE_ALLOWED_KEYS, "watchers.set_mode");
+        const dataId = optionalJsonString(d, "id", "watchers.set_mode");
+        const dataMode = optionalJsonString(d, "action_mode", "watchers.set_mode");
+        optionalJsonBoolean(d, "confirmed_auto_act", "watchers.set_mode");
+        const autoAction =
+          d.auto_action !== undefined
+            ? parseWatcherAutoAction(d.auto_action, "watchers.set_mode.auto_action")
+            : undefined;
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? dataId ?? "";
         const mode = assertWatcherActionMode(
-          parsed.positionals[3] ??
-            (typeof d.action_mode === "string" ? d.action_mode : "")
+          parsed.positionals[3] ?? dataMode ?? ""
         );
-        let autoAction: WatcherAutoActionInput | undefined;
-        if (d.auto_action !== undefined) {
-          if (
-            typeof d.auto_action !== "object" ||
-            d.auto_action === null ||
-            Array.isArray(d.auto_action)
-          ) {
-            throw new Error("Invalid auto_action: expected object");
-          }
-          autoAction = d.auto_action as WatcherAutoActionInput;
-        }
         if (mode === "auto_act") {
+          if (
+            autoAction &&
+            (autoAction.category as string | undefined) === "payments"
+          ) {
+            throw new Error(
+              'auto_act is permanently forbidden for category "payments"'
+            );
+          }
           if (!getBoolFlag(parsed, "interactive")) {
             throw new Error(
               "Refusing `watchers set-mode <id> auto_act` without --interactive. Enabling auto_act via non-interactive CLI is forbidden."
@@ -1829,19 +2138,29 @@ export async function runCli(
               "Refusing `watchers set-mode <id> auto_act --interactive` in non-interactive mode (requires TTY or out-of-band confirmation)."
             );
           }
-          if (
-            autoAction &&
-            (autoAction.category as string | undefined) === "payments"
-          ) {
-            throw new Error(
-              'auto_act is permanently forbidden for category "payments"'
-            );
-          }
-          await engine.watchers.get(id);
+          const existing = await engine.watchers.get(id);
+          const validatedAutoAction = sanitizeAutoActionFields(
+            autoAction,
+            existing.watcher.auto_action
+          );
           if (!runtime?.outOfBandConfirmed) {
-            const confirmed = await promptSecretOutOfBand({
+            const promptSecret = runtime?.promptSecret ?? promptSecretOutOfBand;
+            const toolsSummary =
+              validatedAutoAction.allowed_tools &&
+              validatedAutoAction.allowed_tools.length > 0
+                ? validatedAutoAction.allowed_tools.join(", ")
+                : "(none)";
+            const scopeLabel = [
+              `Type YES to enable auto_act for watcher "${existing.watcher.title}" (${id})`,
+              `category=${validatedAutoAction.category}`,
+              `target_scope=${JSON.stringify(validatedAutoAction.target_scope)}`,
+              `instruction=${JSON.stringify(validatedAutoAction.instruction)}`,
+              `allowed_tools=[${toolsSummary}]`,
+              `max_actions_per_hour=${validatedAutoAction.max_actions_per_hour}`,
+            ].join(" | ");
+            const confirmed = await promptSecret({
               title: "Confirm watcher auto_act activation",
-              label: `Type YES to enable auto_act for watcher ${id}`,
+              label: scopeLabel,
             });
             if (confirmed.trim().toUpperCase() !== "YES") {
               throw new Error(
@@ -1861,7 +2180,7 @@ export async function runCli(
             },
             {
               allowAutoAct: mode === "auto_act",
-              approvedVia: "cli_tty",
+              ...(mode === "auto_act" ? { approvedVia: "cli_tty" as const } : {}),
             }
           )
         );
@@ -1913,12 +2232,8 @@ export async function runCli(
       }
       if (sub === "record_check") {
         const d = parseJsonFlag(parsed);
-        emit(
-          "watchers",
-          await engine.watchers.record_check(
-            d as unknown as WatcherRecordCheckInput
-          )
-        );
+        const input = parseWatcherRecordCheckPayload(d);
+        emit("watchers", await engine.watchers.record_check(input));
         return 0;
       }
       if (sub === "ack_deferred") {
@@ -1942,9 +2257,18 @@ export async function runCli(
         const platform = assertWatcherPlatform(
           getStringFlag(parsed, "platform") ?? ""
         );
-        const watcherId = parsed.flags.has("id")
-          ? (getStringFlag(parsed, "id") ?? "")
-          : parsed.positionals[2];
+        let watcherId: string | undefined;
+        if (parsed.flags.has("id")) {
+          const rawId = getStringFlag(parsed, "id");
+          if (typeof rawId !== "string" || rawId.trim().length === 0) {
+            throw new Error(
+              "Invalid --id value: expected a valid watcher UUID."
+            );
+          }
+          watcherId = rawId.trim();
+        } else {
+          watcherId = parsed.positionals[2];
+        }
         emit(
           "watchers",
           await engine.watchers.render_setup(platform, watcherId, {

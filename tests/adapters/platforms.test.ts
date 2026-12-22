@@ -40,6 +40,7 @@ import {
   issueWatcherGrant,
   resolveWatcherGrantsDir,
 } from "../../src/security/watcher-grants.js";
+import type { PromptSecretOptions } from "../../src/security/out-of-band.js";
 import { createWorkspaceEngine, runCli } from "../../src/cli/commands.js";
 
 const execFileAsync = promisify(execFile);
@@ -1664,10 +1665,12 @@ test("CLI supports perry mcp --watcher-mode with read-only precedence over stdio
 test("CLI supports perry watchers lifecycle, auto_act safety, secret rejection, notify rate-limit, and schedule workspaceDir", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "perry-cli-watchers-"));
   const prevXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
+  const prevLocalAppData = process.env.LOCALAPPDATA;
   try {
     const runtimeDir = path.join(root, "xdg-runtime");
     await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
     process.env.XDG_RUNTIME_DIR = runtimeDir;
+    process.env.LOCALAPPDATA = runtimeDir;
     const workspaceDir = path.join(root, "ws");
     const homeDir = path.join(root, "home");
     await mkdir(workspaceDir, { recursive: true });
@@ -2163,6 +2166,11 @@ test("CLI supports perry watchers lifecycle, auto_act safety, secret rejection, 
     } else {
       process.env.XDG_RUNTIME_DIR = prevXdgRuntimeDir;
     }
+    if (prevLocalAppData === undefined) {
+      delete process.env.LOCALAPPDATA;
+    } else {
+      process.env.LOCALAPPDATA = prevLocalAppData;
+    }
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -2170,10 +2178,12 @@ test("CLI supports perry watchers lifecycle, auto_act safety, secret rejection, 
 test("perry hook pre-tool-use ignores local watcher grants when vault is missing or locked", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "perry-hook-nogrant-"));
   const prevXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
+  const prevLocalAppData = process.env.LOCALAPPDATA;
   try {
     const runtimeDir = path.join(root, "xdg-runtime");
     await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
     process.env.XDG_RUNTIME_DIR = runtimeDir;
+    process.env.LOCALAPPDATA = runtimeDir;
     const grantsDir = resolveWatcherGrantsDir(process.env);
 
     const missingWs = path.join(root, "missing-ws");
@@ -2290,6 +2300,457 @@ test("perry hook pre-tool-use ignores local watcher grants when vault is missing
       delete process.env.XDG_RUNTIME_DIR;
     } else {
       process.env.XDG_RUNTIME_DIR = prevXdgRuntimeDir;
+    }
+    if (prevLocalAppData === undefined) {
+      delete process.env.LOCALAPPDATA;
+    } else {
+      process.env.LOCALAPPDATA = prevLocalAppData;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI watchers rejects empty render-setup --id, checks payments before --interactive, validates JSON payloads, and rejects valueless --hashes", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-cli-watchers-reg-"));
+  const prevXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
+  const prevLocalAppData = process.env.LOCALAPPDATA;
+  try {
+    const runtimeDir = path.join(root, "xdg-runtime");
+    await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
+    process.env.XDG_RUNTIME_DIR = runtimeDir;
+    process.env.LOCALAPPDATA = runtimeDir;
+
+    const workspaceDir = path.join(root, "ws");
+    const homeDir = path.join(root, "home");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(homeDir, { recursive: true });
+
+    const keyStr = generateMasterKey();
+    const store = new VaultStore(path.join(workspaceDir, "vault"), parseMasterKey(keyStr));
+    await store.ensureInitialized();
+
+    const capture = async (
+      args: string[],
+      opts?: {
+        isTTY?: boolean;
+        outOfBandConfirmed?: boolean;
+        promptSecret?: (opts: PromptSecretOptions) => Promise<string>;
+      }
+    ) => {
+      const stdoutBuf: string[] = [];
+      const stderrBuf: string[] = [];
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.on("data", (c) => stdoutBuf.push(String(c)));
+      stderr.on("data", (c) => stderrBuf.push(String(c)));
+      const stdin = new PassThrough();
+      stdin.end();
+      const exitCode = await runCli(args, {
+        env: { PERRY_AGENT_HOME: workspaceDir, PERRY_VAULT_KEY: keyStr },
+        cwd: workspaceDir,
+        homeDir,
+        stdin,
+        stdout,
+        stderr,
+        isTTY: opts?.isTTY ?? false,
+        outOfBandConfirmed: opts?.outOfBandConfirmed,
+        promptSecret: opts?.promptSecret,
+      });
+      return { exitCode, stdout: stdoutBuf.join(""), stderr: stderrBuf.join("") };
+    };
+
+    const upsertA = await capture([
+      "watchers",
+      "upsert",
+      "--data",
+      JSON.stringify({
+        title: "Team Calendar",
+        source_kind: "calendar",
+        condition: "new invite from lead",
+      }),
+      "--json",
+    ]);
+    assert.equal(upsertA.exitCode, 0, upsertA.stderr);
+    const watcherAId: string = JSON.parse(upsertA.stdout).id;
+
+    const upsertB = await capture([
+      "watchers",
+      "upsert",
+      "--data",
+      JSON.stringify({
+        title: "Other Auto",
+        source_kind: "calendar",
+        condition: "daily sync",
+      }),
+      "--json",
+    ]);
+    assert.equal(upsertB.exitCode, 0, upsertB.stderr);
+    const watcherBId: string = JSON.parse(upsertB.stdout).id;
+
+    const enableB = await capture(
+      [
+        "watchers",
+        "set-mode",
+        watcherBId,
+        "auto_act",
+        "--data",
+        JSON.stringify({
+          auto_action: {
+            category: "calendar_write",
+            instruction: "accept sync",
+            target_scope: "work",
+            allowed_tools: ["google_calendar_create_event"],
+          },
+        }),
+        "--interactive",
+        "--json",
+      ],
+      { outOfBandConfirmed: true }
+    );
+    assert.equal(enableB.exitCode, 0, enableB.stderr);
+
+    // 1. Valueless, empty, and whitespace-only --id in render-setup must fail and not widen scope
+    for (const args of [
+      ["watchers", "render-setup", "--platform", "antigravity", "--id"],
+      ["watchers", "render-setup", "--platform", "antigravity", "--id", "--json"],
+      ["watchers", "render-setup", "--platform", "antigravity", "--id", "", "--json"],
+      ["watchers", "render-setup", "--platform", "antigravity", "--id", "   ", "--json"],
+    ]) {
+      const res = await capture(args);
+      assert.notEqual(res.exitCode, 0, `expected failure for ${args.join(" ")}`);
+      assert.equal(res.stdout, "");
+      assert.doesNotMatch(res.stderr, /google_calendar_create_event/);
+      assert.match(res.stderr, /--id/i);
+    }
+
+    // 2. payments category rejected directly even without --interactive
+    const paymentsNoFlag = await capture([
+      "watchers",
+      "set-mode",
+      watcherAId,
+      "auto_act",
+      "--data",
+      JSON.stringify({
+        auto_action: {
+          category: "payments",
+          instruction: "pay invoice",
+          target_scope: "bank",
+        },
+      }),
+      "--json",
+    ]);
+    assert.notEqual(paymentsNoFlag.exitCode, 0);
+    assert.match(paymentsNoFlag.stderr, /permanently forbidden.*payments/i);
+    assert.doesNotMatch(paymentsNoFlag.stderr, /--interactive/i);
+
+    // 2b. Invalid auto_action and set-mode --data rejected BEFORE confirmation prompt
+    const promptCalls: PromptSecretOptions[] = [];
+    const spyPrompt = async (opts: PromptSecretOptions): Promise<string> => {
+      promptCalls.push(opts);
+      return "YES";
+    };
+
+    for (const [dataPayload, expectedErr] of [
+      [{}, /auto_action\.category/i],
+      [{ auto_action: null }, /auto_action.*object/i],
+      [{ extra: true }, /Unexpected property/i],
+      [
+        {
+          auto_action: {
+            category: "calendar_write",
+            instruction: "accept",
+            target_scope: "primary",
+            extra: true,
+          },
+        },
+        /Unexpected property/i,
+      ],
+      [
+        {
+          auto_action: {
+            category: null,
+            instruction: "accept",
+            target_scope: "primary",
+          },
+        },
+        /category.*string/i,
+      ],
+      [
+        {
+          auto_action: {
+            category: "bogus",
+            instruction: "accept",
+            target_scope: "primary",
+          },
+        },
+        /category/i,
+      ],
+      [
+        {
+          auto_action: {
+            category: "calendar_write",
+            instruction: "   ",
+            target_scope: "primary",
+          },
+        },
+        /instruction/i,
+      ],
+      [
+        {
+          auto_action: {
+            category: "calendar_write",
+            instruction: "accept",
+            target_scope: "",
+          },
+        },
+        /target_scope/i,
+      ],
+      [
+        {
+          auto_action: {
+            category: "calendar_write",
+            instruction: "accept",
+            target_scope: "primary",
+            allowed_tools: ["google_calendar_*"],
+          },
+        },
+        /wildcard/i,
+      ],
+      [
+        {
+          auto_action: {
+            category: "calendar_write",
+            instruction: "accept",
+            target_scope: "primary",
+            allowed_tools: ["perry_trust"],
+          },
+        },
+        /perry/i,
+      ],
+      [
+        {
+          auto_action: {
+            category: "calendar_write",
+            instruction: "accept",
+            target_scope: "primary",
+            allowed_tools: ["stripe_charge"],
+          },
+        },
+        /payment/i,
+      ],
+      [
+        {
+          auto_action: {
+            category: "calendar_write",
+            instruction: "accept",
+            target_scope: "primary",
+            max_actions_per_hour: 99,
+          },
+        },
+        /max_actions_per_hour/i,
+      ],
+    ] as const) {
+      const res = await capture(
+        [
+          "watchers",
+          "set-mode",
+          watcherAId,
+          "auto_act",
+          "--data",
+          JSON.stringify(dataPayload),
+          "--interactive",
+          "--json",
+        ],
+        { isTTY: true, promptSecret: spyPrompt }
+      );
+      assert.notEqual(res.exitCode, 0, `expected failure for ${JSON.stringify(dataPayload)}`);
+      assert.match(res.stderr, expectedErr);
+      assert.equal(promptCalls.length, 0, `prompt must not fire for ${JSON.stringify(dataPayload)}`);
+    }
+
+    // 2c. Valid auto_act prompt shows watcher title and full scope before confirming
+    const setValid = await capture(
+      [
+        "watchers",
+        "set-mode",
+        watcherAId,
+        "auto_act",
+        "--data",
+        JSON.stringify({
+          auto_action: {
+            category: "calendar_write",
+            instruction: "accept team invites",
+            target_scope: "primary calendar",
+            allowed_tools: ["google_calendar_create_event"],
+            max_actions_per_hour: 3,
+          },
+        }),
+        "--interactive",
+        "--json",
+      ],
+      { isTTY: true, promptSecret: spyPrompt }
+    );
+    assert.equal(setValid.exitCode, 0, setValid.stderr);
+    assert.equal(promptCalls.length, 1);
+    const label = promptCalls[0].label;
+    assert.match(label, /Team Calendar/);
+    assert.match(label, /calendar_write/);
+    assert.match(label, /primary calendar/);
+    assert.match(label, /accept team invites/);
+    assert.match(label, /google_calendar_create_event/);
+    assert.match(label, /max_actions_per_hour=3/);
+    assert.equal(JSON.parse(setValid.stdout).watcher.auto_action.approved_via, "cli_tty");
+
+    // 2d. Partial update on existing auto_act merges scope into prompt label
+    const setMerged = await capture(
+      [
+        "watchers",
+        "set-mode",
+        watcherAId,
+        "auto_act",
+        "--data",
+        JSON.stringify({
+          auto_action: {
+            max_actions_per_hour: 2,
+          },
+        }),
+        "--interactive",
+        "--json",
+      ],
+      { isTTY: true, promptSecret: spyPrompt }
+    );
+    assert.equal(setMerged.exitCode, 0, setMerged.stderr);
+    assert.equal(promptCalls.length, 2);
+    assert.match(promptCalls[1].label, /calendar_write/);
+    assert.match(promptCalls[1].label, /primary calendar/);
+    assert.match(promptCalls[1].label, /accept team invites/);
+    assert.match(promptCalls[1].label, /google_calendar_create_event/);
+    assert.match(promptCalls[1].label, /max_actions_per_hour=2/);
+
+    // 2e. Downgrade to notify_only does not trigger confirmation prompt
+    const setDowngrade = await capture(
+      ["watchers", "set-mode", watcherAId, "notify_only", "--json"],
+      { isTTY: true, promptSecret: spyPrompt }
+    );
+    assert.equal(setDowngrade.exitCode, 0, setDowngrade.stderr);
+    assert.equal(promptCalls.length, 2);
+    assert.equal(JSON.parse(setDowngrade.stdout).watcher.action_mode, "notify_only");
+
+    // 3. Invalid JSON payloads in upsert and record-check rejected cleanly (no raw TypeError)
+    for (const payload of [
+      {
+        title: "Null Auto",
+        source_kind: "email",
+        condition: "x",
+        auto_action: null,
+      },
+      {
+        title: "String Confirm",
+        source_kind: "email",
+        condition: "x",
+        confirmed_auto_act: "true",
+      },
+      {
+        title: "Numeric Confirm",
+        source_kind: "email",
+        condition: "x",
+        confirmed_auto_act: 1,
+      },
+      {
+        title: "Unknown Key",
+        source_kind: "email",
+        condition: "x",
+        unexpected_key: true,
+      },
+      {
+        title: "Unknown Nested",
+        source_kind: "email",
+        condition: "x",
+        active_hours: { start: "09:00", end: "18:00", extra: true },
+      },
+    ]) {
+      const res = await capture([
+        "watchers",
+        "upsert",
+        "--data",
+        JSON.stringify(payload),
+        "--json",
+      ]);
+      assert.notEqual(res.exitCode, 0, `expected failure for ${JSON.stringify(payload)}`);
+      assert.doesNotMatch(res.stderr, /TypeError/i);
+    }
+
+    for (const payload of [
+      {
+        id: watcherAId,
+        status: "deferred_quiet",
+        deferred_alerts: [null],
+      },
+      {
+        id: watcherAId,
+        status: "ok_silent",
+        unexpected_key: true,
+      },
+      {
+        id: watcherAId,
+        status: "deferred_quiet",
+        deferred_alerts: [
+          {
+            item_key: "k1",
+            title: "t",
+            summary: "s",
+            extra: 1,
+          },
+        ],
+      },
+      {
+        id: watcherAId,
+        status: "auto_acted",
+        executed_actions: [null],
+      },
+      {
+        id: watcherAId,
+        status: "auto_acted",
+        executed_actions: [
+          {
+            status: "executed",
+            target: "cal",
+            preview: "ok",
+            extra: 1,
+          },
+        ],
+      },
+    ]) {
+      const res = await capture([
+        "watchers",
+        "record-check",
+        "--data",
+        JSON.stringify(payload),
+        "--json",
+      ]);
+      assert.notEqual(res.exitCode, 0, `expected failure for ${JSON.stringify(payload)}`);
+      assert.doesNotMatch(res.stderr, /TypeError/i);
+    }
+
+    // 4. Valueless --hashes in ack-deferred rejected
+    const valuelessHashes = await capture([
+      "watchers",
+      "ack-deferred",
+      watcherAId,
+      "--hashes",
+    ]);
+    assert.notEqual(valuelessHashes.exitCode, 0);
+    assert.match(valuelessHashes.stderr, /--hashes/i);
+  } finally {
+    if (prevXdgRuntimeDir === undefined) {
+      delete process.env.XDG_RUNTIME_DIR;
+    } else {
+      process.env.XDG_RUNTIME_DIR = prevXdgRuntimeDir;
+    }
+    if (prevLocalAppData === undefined) {
+      delete process.env.LOCALAPPDATA;
+    } else {
+      process.env.LOCALAPPDATA = prevLocalAppData;
     }
     await rm(root, { recursive: true, force: true });
   }

@@ -645,7 +645,7 @@ export function generateAntigravityWatchersSidecar(
   };
 }
 
-function sanitizeAutoActionFields(
+export function sanitizeAutoActionFields(
   input: WatcherAutoActionInput | undefined,
   existing: WatcherAutoAction | undefined
 ): {
@@ -1670,9 +1670,10 @@ export class WatcherManager {
     opts?: { workspaceDir?: string }
   ): Promise<WatcherRenderSetupResult> {
     assertEnum(platform, VALID_PLATFORMS, "platform");
-    const targetWatchers = watcherId
-      ? [await this.get(watcherId)]
-      : await this.list({ enabled_only: true });
+    const targetWatchers =
+      watcherId !== undefined
+        ? [await this.get(watcherId)]
+        : await this.list({ enabled_only: true });
     const { schedule, timezone } = await this.readScheduleAndTimezone();
 
     const recommendedInterval =

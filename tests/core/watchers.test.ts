@@ -996,6 +996,8 @@ test("renderSetup covers antigravity sidecar, claude hybrid, and codex split + n
     const single = await manager.renderSetup("codex", autoCal.id);
     assert.equal(single.strategy, "schedule");
     assert.equal(single.recommended_interval_minutes, 20);
+
+    await assert.rejects(() => manager.renderSetup("codex", ""), /UUID/i);
   });
 });
 

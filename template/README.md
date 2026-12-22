@@ -2,12 +2,12 @@
 
 **English** | [Русский](#русский)
 
-Private personal workspace template for [`perry-agent`](https://github.com/soicybeetz1/perry-agent) — works out of the box with **Antigravity**, **Claude Code**, and **OpenAI Codex** (Mobile, Web, Cloud, and Desktop).
+Private personal workspace template for [`perry-agent`](https://github.com/qquesoyy/perry-agent) — works out of the box with **Antigravity**, **Claude Code**, and **OpenAI Codex** (Mobile, Web, Cloud, and Desktop).
 
 ## Quick Start (Cloud / Phone)
 
 1. Click **Use this template → Create a new repository**, name it `my-perry`, and set visibility to **Private**.
-2. Generate your 256-bit `perry_v1_...` key using the offline Web Crypto generator: [soicybeetz1.github.io/perry-agent](https://soicybeetz1.github.io/perry-agent/) (100% client-side, zero network requests).
+2. Generate your 256-bit `perry_v1_...` key using the offline Web Crypto generator: [qquesoyy.github.io/perry-agent](https://qquesoyy.github.io/perry-agent/) (100% client-side, zero network requests).
 3. Save that key in your password manager (iCloud Keychain, 1Password, or Bitwarden) — **it is your only recovery key**.
 4. Add `PERRY_VAULT_KEY` as an environment secret in your cloud AI project settings (Antigravity, Claude Code, or Codex). **Never** paste the key into chat.
 5. Open a chat inside `my-perry` and say hello. On the first run Perry automatically initializes `vault/manifest.json` + `vault/keycheck.enc` and starts adaptive onboarding (*"Tell me briefly about yourself"*).
@@ -32,18 +32,18 @@ Enable GitHub Branch Protection (or a Repository Ruleset) + `CODEOWNERS` requiri
 - `.claude/**`
 - `.codex/**`
 
-Full documentation: [github.com/soicybeetz1/perry-agent](https://github.com/soicybeetz1/perry-agent)
+Full documentation: [github.com/qquesoyy/perry-agent](https://github.com/qquesoyy/perry-agent)
 
 ---
 
 ## Русский
 
-Шаблон приватного личного пространства для [`perry-agent`](https://github.com/soicybeetz1/perry-agent) — работает из коробки с **Antigravity**, **Claude Code** и **OpenAI Codex** (Mobile, Web, Cloud и Desktop).
+Шаблон приватного личного пространства для [`perry-agent`](https://github.com/qquesoyy/perry-agent) — работает из коробки с **Antigravity**, **Claude Code** и **OpenAI Codex** (Mobile, Web, Cloud и Desktop).
 
 ### Быстрый старт (облако / телефон)
 
 1. Нажмите **Use this template → Create a new repository**, назовите репозиторий `my-perry` и выберите видимость **Private**.
-2. Сгенерируйте 256-битный ключ `perry_v1_...` в оффлайн Web Crypto генераторе: [soicybeetz1.github.io/perry-agent](https://soicybeetz1.github.io/perry-agent/) (100% на стороне браузера, без сетевых запросов).
+2. Сгенерируйте 256-битный ключ `perry_v1_...` в оффлайн Web Crypto генераторе: [qquesoyy.github.io/perry-agent](https://qquesoyy.github.io/perry-agent/) (100% на стороне браузера, без сетевых запросов).
 3. Сохраните ключ в менеджер паролей (iCloud Keychain, 1Password или Bitwarden) — **это ваш единственный ключ восстановления**.
 4. Добавьте `PERRY_VAULT_KEY` как секрет окружения в настройках облачного проекта (Antigravity, Claude Code или Codex). **Никогда** не вставляйте ключ в чат.
 5. Откройте чат внутри `my-perry` и поздоровайтесь. При первом запуске Perry автоматически создаст `vault/manifest.json` + `vault/keycheck.enc` и начнёт адаптивный онбординг (*«Кратко расскажи о себе»*).
@@ -68,4 +68,4 @@ Full documentation: [github.com/soicybeetz1/perry-agent](https://github.com/soic
 - `.claude/**`
 - `.codex/**`
 
-Полная документация: [github.com/soicybeetz1/perry-agent](https://github.com/soicybeetz1/perry-agent)
+Полная документация: [github.com/qquesoyy/perry-agent](https://github.com/qquesoyy/perry-agent)

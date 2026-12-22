@@ -22,8 +22,8 @@
 
 Идеально, если вы в основном работаете с телефона в Antigravity Mobile, Claude Mobile/Web или Codex Cloud — ПК для старта не нужен.
 
-1. Откройте шаблонный репозиторий [`perry-agent-workspace-template`](https://github.com/soicybeetz1/perry-agent-workspace-template) на GitHub и нажмите **Use this template**, чтобы создать свой **приватный** репозиторий `my-perry`.
-2. Сгенерируйте случайный 256-битный ключ сейфа (`perry_v1_...`) на оффлайн-странице Web Crypto генератора ([GitHub Pages](https://soicybeetz1.github.io/perry-agent/) · локальный [`assets/keygen/index.html`](assets/keygen/index.html) — без сети и сервера).
+1. Откройте шаблонный репозиторий [`perry-agent-workspace-template`](https://github.com/qquesoyy/perry-agent-workspace-template) на GitHub и нажмите **Use this template**, чтобы создать свой **приватный** репозиторий `my-perry`.
+2. Сгенерируйте случайный 256-битный ключ сейфа (`perry_v1_...`) на оффлайн-странице Web Crypto генератора ([GitHub Pages](https://qquesoyy.github.io/perry-agent/) · локальный [`assets/keygen/index.html`](assets/keygen/index.html) — без сети и сервера).
 3. Сохраните ключ в менеджер паролей (iCloud Keychain, 1Password или Bitwarden — **это одновременно ваш единственный ключ восстановления**).
 4. Добавьте его как секрет окружения `PERRY_VAULT_KEY` в настройках облачного проекта Antigravity, Claude и/или Codex (**никогда** не вставляйте ключ в чат).
 5. Откройте чат внутри `my-perry` с телефона. При первом запуске движок автоматически создаст `vault/manifest.json` и `vault/keycheck.enc` и начнёт знакомство (*«Кратко расскажи о себе»*).
@@ -114,7 +114,7 @@ perry unlock --ttl-hours 8
 - [Гайд по выбору моделей (декабрь 2026)](docs/ru/MODELS.md) · [EN](docs/MODELS.md)
 - [Подключение почты и календаря (коннекторы)](docs/ru/CONNECTORS.md) · [EN](docs/CONNECTORS.md)
 - [Приватность, шифрование и модель угроз](docs/ru/PRIVACY.md) · [EN](docs/PRIVACY.md)
-- [Оффлайн-генератор ключа сейфа](https://soicybeetz1.github.io/perry-agent/) ([локальный `assets/keygen/index.html`](assets/keygen/index.html))
+- [Оффлайн-генератор ключа сейфа](https://qquesoyy.github.io/perry-agent/) ([локальный `assets/keygen/index.html`](assets/keygen/index.html))
 - [Участие в разработке (CONTRIBUTING)](CONTRIBUTING.md)
 - [Политика безопасности (SECURITY)](SECURITY.md)
 - [Лицензия (MIT)](LICENSE)

@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { ONBOARDING_MODULES } from "../../src/core/engine.js";
 import { MCP_TOOL_DEFINITIONS } from "../../src/mcp/tools.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -114,6 +115,8 @@ describe("PERRY_CORE.md", () => {
 
     // Smart activation
     assert.match(content, /perry_session_briefing/);
+    assert.match(content, /onboarding_state !== "completed"/);
+    assert.doesNotMatch(content, /onboarding\.state/);
     assert.match(content, /my-perry/);
     assert.match(content, /unrelated|work/i);
     assert.match(content, /\/perry/);
@@ -237,6 +240,13 @@ describe("modular skills (assets/skills)", () => {
     for (let i = 1; i <= 8; i += 1) {
       assert.match(content, new RegExp(`^\\s*${i}\\.\\s+`, "m"), `Missing module ${i} in perry-onboarding`);
     }
+    for (const moduleSlug of ONBOARDING_MODULES) {
+      assert.match(
+        content,
+        new RegExp(`\`${moduleSlug}\``),
+        `Missing canonical ONBOARDING_MODULES slug "${moduleSlug}" in perry-onboarding`
+      );
+    }
 
     assert.match(content, /record_turn/);
     assert.match(content, /pause/i);
@@ -245,8 +255,11 @@ describe("modular skills (assets/skills)", () => {
     assert.match(content, /module 2/i);
   });
 
-  it("implements perry-briefing schedule contract accurately (enabled_rituals vs ritual_type, apply vs sync)", async () => {
+  it("implements perry-briefing schedule and briefing response contracts accurately", async () => {
     const content = await readFile(path.join(SKILLS_DIR, "perry-briefing", "SKILL.md"), "utf8");
+    assert.match(content, /\bonboarding_state\b/);
+    assert.match(content, /\blatest_handoff\b/);
+    assert.match(content, /`comms_snapshot` is `null`[\s\S]*`perry_comms_snapshot` `get`/);
     const updateLine = content.split(/\r?\n/).find((line) => line.includes("`update`"));
     assert.ok(updateLine, "Expected `update` line in perry-briefing/SKILL.md");
     assert.match(updateLine, /\benabled_rituals\b/);

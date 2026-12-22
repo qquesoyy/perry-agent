@@ -9,14 +9,14 @@ Use this skill when opening a session inside `my-perry` (or approved personal wo
 
 ## Session Opening Flow
 1. Call `perry_session_briefing` once (zero arguments).
-2. Read what comes back: assistant identity, onboarding status, urgent tasks/follow-ups, `comms_snapshot` freshness, latest cross-AI `handoff`, missed rituals, and pending approvals.
-3. If `onboarding` is not `completed`, switch to `perry-onboarding` instead of lecturing.
+2. Read what comes back: `assistant_name`, `onboarding_state`, `urgent_tasks`, `comms_snapshot`, `latest_handoff`, `missed_rituals`, and `pending_approvals`. (Note: `perry_onboarding` `status` returns `state`, while `perry_session_briefing` returns `onboarding_state`.)
+3. If `onboarding_state` is not `"completed"`, switch to `perry-onboarding` instead of lecturing.
 4. If the user started with a concrete urgent request, answer it first and add at most 1 reminder line for anything critical.
 
 ## Mobile-First Briefing Format
 - Keep the entire briefing to **5–7 short bullets max** — no wide Markdown tables, no walls of text.
 - Group clearly with short 1–3 line items:
-  - Top focus today (up to 3 items, noting `comms_snapshot` age if stale).
+  - Top focus today (up to 3 items; if `comms_snapshot` is `null`, it is missing or stale — call `perry_comms_snapshot` `get` to inspect snapshot age/freshness metadata).
   - 1–2 stalled follow-ups or overdue deadlines.
   - Missed ritual catch-up (e.g., laptop was off for morning plan — surface it cleanly here).
   - 1 brief goal/habit nudge or pending approval count if relevant.

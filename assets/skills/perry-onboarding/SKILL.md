@@ -22,16 +22,16 @@ Save the chosen assistant name, user name, language, and timezone via `perry_pro
 Never dump a rigid questionnaire. Build each next question from the user's previous answer and skip irrelevant branches.
 
 ## 8 Adaptive Modules
-Cover these modules naturally, branching only where useful:
+Cover these modules naturally, branching only where useful. Always pass the exact canonical slug below as `module` in `record_turn` and as `current_module` in `pause` so progress (`remaining_modules`, `progress_ratio`) tracks accurately:
 
-1. Identity and daily rhythm (who they are, roles, timezone, energy peaks, typical day).
-2. Work, projects, and main time leaks (active projects, repetitive friction, what catches fire most often).
-3. People and communications (key family/team/client contacts, who deserves fast replies).
-4. Calendar, email, and tools (Google, Apple, Outlook, or manual; if interested, guide them to the platform's official connector — never ask for custom OAuth keys or tokens in chat).
-5. Personal goals, habits, health, and finance (what to track, what to leave alone, comfortable reminder softness).
-6. Files, documents, and current interests (approved doc folders, upcoming trips, purchases, research topics).
-7. Trust levels and boundaries (what runs on `auto`, what stays `ask`, keeping `payments` on `deny`, quiet hours).
-8. Tone and proactive rhythm (communication style, preferred `morning_time`, `evening_time`, `weekly_day`/`weekly_time`).
+1. `identity_and_rhythm` — Identity and daily rhythm (who they are, roles, timezone, energy peaks, typical day).
+2. `work_projects_and_leaks` — Work, projects, and main time leaks (active projects, repetitive friction, what catches fire most often).
+3. `people_and_comms` — People and communications (key family/team/client contacts, who deserves fast replies).
+4. `calendar_mail_and_tools` — Calendar, email, and tools (Google, Apple, Outlook, or manual; if interested, guide them to the platform's official connector — never ask for custom OAuth keys or tokens in chat).
+5. `goals_habits_health_finance` — Personal goals, habits, health, and finance (what to track, what to leave alone, comfortable reminder softness).
+6. `files_docs_and_interests` — Files, documents, and current interests (approved doc folders, upcoming trips, purchases, research topics).
+7. `trust_and_boundaries` — Trust levels and boundaries (what runs on `auto`, what stays `ask`, keeping `payments` on `deny`, quiet hours).
+8. `tone_and_proactive_rhythm` — Tone and proactive rhythm (communication style, preferred `morning_time`, `evening_time`, `weekly_day`/`weekly_time`).
 
 Persist user-level settings as you go:
 - Profile fields (`assistant_name`, `user_name`, `language`, `timezone`, `tone`, `roles`, `daily_rhythm`, `notes`) with `perry_profile` (`patch`).

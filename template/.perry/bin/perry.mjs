@@ -2,7 +2,7 @@
 
 // src/cli/commands.ts
 import { readFile as readFile4 } from "node:fs/promises";
-import path17 from "node:path";
+import path18 from "node:path";
 import { createInterface as createInterface2 } from "node:readline/promises";
 
 // src/adapters/detect.ts
@@ -6873,20 +6873,1497 @@ async function runUninstall(opts) {
   return { removed, vaultDeleted };
 }
 
+// src/adapters/self-update.ts
+import { execFile as execFile4 } from "node:child_process";
+import { constants as fsConstants5 } from "node:fs";
+import {
+  chmod as chmod2,
+  lstat as lstat8,
+  mkdtemp,
+  open as open6,
+  readdir as readdir7,
+  rm as rm4,
+  rmdir as rmdir2
+} from "node:fs/promises";
+import os8 from "node:os";
+import path13 from "node:path";
+import { promisify as promisify3 } from "node:util";
+var execFileAsync3 = promisify3(execFile4);
+var DEFAULT_SELF_UPDATE_SOURCE = "https://github.com/qquesoyy/perry-agent-workspace-template.git";
+var DEFAULT_SELF_UPDATE_REF = "main";
+var MANAGED_WORKFLOW_FILES = [
+  "perry-automerge.yml",
+  "perry-update.yml"
+];
+var MAX_BUNDLE_BYTES = 10 * 1024 * 1024;
+var MAX_RULE_BYTES = 4e3;
+var BUNDLE_REL_PATH = ".perry/bin/perry.mjs";
+var VERSION_REL_PATH = ".perry/version.json";
+var RULE_FILES = ["AGENTS.md", "CLAUDE.md"];
+var SKILL_ROOTS = [
+  ".agents/skills",
+  ".claude/skills",
+  ".codex/skills"
+];
+var REF_REGEX = /^[A-Za-z0-9._/-]{1,128}$/;
+var GIT_URL_PREFIXES = ["https://", "ssh://", "git@", "file://"];
+var URL_SCHEME_REGEX = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+var GIT_SCP_URL_REGEX = /^git@([A-Za-z0-9][A-Za-z0-9.-]*):([^\s]+)$/;
+var CONTROL_OR_WS_REGEX = /[\s\0-\x1f\x7f]/;
+var SECRET_TOKEN_REGEX = /perry_v1_[A-Za-z0-9_-]+/g;
+var URL_USERINFO_REGEX = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^\s/"']+@/g;
+var REGEX_PRECEDING_KEYWORDS = /* @__PURE__ */ new Set([
+  "return",
+  "throw",
+  "case",
+  "delete",
+  "void",
+  "typeof",
+  "yield",
+  "await",
+  "in",
+  "instanceof",
+  "new",
+  "of",
+  "else",
+  "do"
+]);
+var COND_KEYWORDS = /* @__PURE__ */ new Set([
+  "if",
+  "while",
+  "for",
+  "with",
+  "switch",
+  "catch"
+]);
+var BLOCK_KEYWORDS = /* @__PURE__ */ new Set(["else", "do", "try", "finally", "catch"]);
+var ASI_KEYWORDS = /* @__PURE__ */ new Set([
+  "return",
+  "throw",
+  "break",
+  "continue",
+  "yield"
+]);
+function redactUrlAndSecrets(text) {
+  return text.replace(URL_USERINFO_REGEX, "$1[REDACTED]@").replace(SECRET_TOKEN_REGEX, "perry_v1_[REDACTED]");
+}
+function validateSelfUpdateRef(ref) {
+  if (typeof ref !== "string" || !REF_REGEX.test(ref) || ref.startsWith("-") || ref.startsWith("/") || ref.endsWith("/") || ref.endsWith(".lock") || ref.includes("..") || ref.includes("@{") || ref.includes("//")) {
+    throw new Error(
+      `Invalid self-update ref: ${JSON.stringify(redactUrlAndSecrets(ref))}`
+    );
+  }
+  return ref;
+}
+async function validateSelfUpdateSource(source) {
+  if (typeof source !== "string") {
+    throw new Error("Invalid self-update source: expected string");
+  }
+  const trimmed = source.trim();
+  if (trimmed.length === 0) {
+    throw new Error("Invalid self-update source: cannot be empty");
+  }
+  if (trimmed.startsWith("-")) {
+    throw new Error(`Invalid self-update source: cannot start with '-'`);
+  }
+  if (trimmed.toLowerCase().startsWith("http://")) {
+    throw new Error(
+      "Invalid self-update source: plaintext http:// is not allowed"
+    );
+  }
+  if (GIT_URL_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) {
+    if (CONTROL_OR_WS_REGEX.test(trimmed)) {
+      throw new Error(
+        "Invalid self-update source URL: contains whitespace or control characters"
+      );
+    }
+    if (trimmed.startsWith("git@")) {
+      const match = GIT_SCP_URL_REGEX.exec(trimmed);
+      if (!match || match[2].startsWith("-")) {
+        throw new Error(
+          `Invalid self-update source URL: ${redactUrlAndSecrets(trimmed)}`
+        );
+      }
+      return { kind: "git_url", value: trimmed };
+    }
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error(
+        `Invalid self-update source URL: ${redactUrlAndSecrets(trimmed)}`
+      );
+    }
+    if (trimmed.startsWith("file://")) {
+      if (!parsed.pathname || parsed.pathname === "/" || parsed.hostname.startsWith("-")) {
+        throw new Error(
+          `Invalid self-update source URL: ${redactUrlAndSecrets(trimmed)}`
+        );
+      }
+    } else if (!parsed.hostname || parsed.hostname.startsWith("-") || !parsed.pathname || parsed.pathname === "/") {
+      throw new Error(
+        `Invalid self-update source URL: ${redactUrlAndSecrets(trimmed)}`
+      );
+    }
+    return { kind: "git_url", value: trimmed };
+  }
+  if (URL_SCHEME_REGEX.test(trimmed)) {
+    throw new Error(
+      `Invalid self-update source URL: ${redactUrlAndSecrets(trimmed)}`
+    );
+  }
+  const resolved = path13.resolve(trimmed);
+  let st;
+  try {
+    st = await lstat8(resolved);
+  } catch {
+    throw new Error(
+      `Self-update source directory does not exist: ${redactUrlAndSecrets(resolved)}`
+    );
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(
+      `Refusing symlink at self-update source directory: ${redactUrlAndSecrets(resolved)}`
+    );
+  }
+  if (!st.isDirectory()) {
+    throw new Error(
+      `Self-update source path is not a directory: ${redactUrlAndSecrets(resolved)}`
+    );
+  }
+  return { kind: "local_dir", value: resolved };
+}
+function isIdentStart(src, idx) {
+  const code = src.charCodeAt(idx);
+  if (code === 95 || // _
+  code === 36 || // $
+  code >= 65 && code <= 90 || // A-Z
+  code >= 97 && code <= 122) {
+    return true;
+  }
+  return code >= 128 && !/\s/.test(src[idx]);
+}
+function isIdentPart(src, idx) {
+  const code = src.charCodeAt(idx);
+  if (code >= 48 && code <= 57) return true;
+  return isIdentStart(src, idx);
+}
+function skipTrivia(src, start) {
+  const n = src.length;
+  let pos = start;
+  while (pos < n) {
+    const ch = src[pos];
+    const code = ch.charCodeAt(0);
+    if (ch === " " || ch === "	" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v" || code >= 128 && /\s/.test(ch)) {
+      pos += 1;
+      continue;
+    }
+    if (ch === "/" && src[pos + 1] === "/") {
+      pos += 2;
+      while (pos < n && src[pos] !== "\n" && src[pos] !== "\r") {
+        pos += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && src[pos + 1] === "*") {
+      pos += 2;
+      const end = src.indexOf("*/", pos);
+      pos = end === -1 ? n : end + 2;
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+function skipQuotedString(src, start) {
+  const n = src.length;
+  const quote = src[start];
+  let pos = start + 1;
+  while (pos < n) {
+    const ch = src[pos];
+    if (ch === "\\") {
+      pos += 2;
+      continue;
+    }
+    if (quote !== "`" && (ch === "\n" || ch === "\r")) {
+      return pos + 1;
+    }
+    if (ch === quote) {
+      return pos + 1;
+    }
+    pos += 1;
+  }
+  return n;
+}
+function readStaticSpecifier(src, start) {
+  const n = src.length;
+  const quote = src[start];
+  if (quote !== '"' && quote !== "'" && quote !== "`") {
+    return { ok: false, label: "non-literal", end: start };
+  }
+  let pos = start + 1;
+  let hasEscape = false;
+  while (pos < n) {
+    const ch = src[pos];
+    if (ch === "\\") {
+      hasEscape = true;
+      pos += 2;
+      continue;
+    }
+    if (quote === "`" && ch === "$" && src[pos + 1] === "{") {
+      return {
+        ok: false,
+        label: "non-literal template expression",
+        end: pos + 2
+      };
+    }
+    if (quote !== "`" && (ch === "\n" || ch === "\r")) {
+      return { ok: false, label: "unterminated specifier", end: pos };
+    }
+    if (ch === quote) {
+      if (hasEscape) {
+        return { ok: false, label: "escaped specifier", end: pos + 1 };
+      }
+      return { ok: true, value: src.slice(start + 1, pos), end: pos + 1 };
+    }
+    pos += 1;
+  }
+  return { ok: false, label: "unterminated specifier", end: n };
+}
+function readDecodedStringLiteral(src, start) {
+  const n = src.length;
+  const quote = src[start];
+  let pos = start + 1;
+  let value = "";
+  while (pos < n) {
+    const ch = src[pos];
+    if (ch === "\\") {
+      if (pos + 1 >= n) {
+        return { value, end: n };
+      }
+      const next = src[pos + 1];
+      if (next === "\n" || next === "\u2028" || next === "\u2029") {
+        pos += 2;
+        continue;
+      }
+      if (next === "\r") {
+        pos += src[pos + 2] === "\n" ? 3 : 2;
+        continue;
+      }
+      if (next === "x" && pos + 3 < n) {
+        const hex = src.slice(pos + 2, pos + 4);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          value += String.fromCharCode(parseInt(hex, 16));
+          pos += 4;
+          continue;
+        }
+      }
+      if (next === "u" && pos + 2 < n) {
+        if (src[pos + 2] === "{") {
+          let cp = 0;
+          let scan = pos + 3;
+          let digits = 0;
+          let valid = true;
+          while (scan < n && src[scan] !== "}") {
+            const c = src.charCodeAt(scan);
+            let digit = -1;
+            if (c >= 48 && c <= 57) digit = c - 48;
+            else if (c >= 65 && c <= 70) digit = c - 55;
+            else if (c >= 97 && c <= 102) digit = c - 87;
+            else {
+              valid = false;
+              break;
+            }
+            digits += 1;
+            cp = cp <= 1114111 ? cp * 16 + digit : 1114112;
+            scan += 1;
+          }
+          if (valid && digits > 0 && scan < n && src[scan] === "}" && cp <= 1114111) {
+            value += String.fromCodePoint(cp);
+            pos = scan + 1;
+            continue;
+          }
+          pos = scan;
+          continue;
+        }
+        if (pos + 5 < n) {
+          const hex = src.slice(pos + 2, pos + 6);
+          if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+            value += String.fromCharCode(parseInt(hex, 16));
+            pos += 6;
+            continue;
+          }
+        }
+      }
+      switch (next) {
+        case "n":
+          value += "\n";
+          break;
+        case "r":
+          value += "\r";
+          break;
+        case "t":
+          value += "	";
+          break;
+        case "b":
+          value += "\b";
+          break;
+        case "f":
+          value += "\f";
+          break;
+        case "v":
+          value += "\v";
+          break;
+        case "0":
+          value += "\0";
+          break;
+        default:
+          value += next;
+          break;
+      }
+      pos += 2;
+      continue;
+    }
+    if (quote !== "`" && (ch === "\n" || ch === "\r")) {
+      return { value, end: pos + 1 };
+    }
+    if (ch === quote) {
+      return { value, end: pos + 1 };
+    }
+    value += ch;
+    pos += 1;
+  }
+  return { value, end: n };
+}
+function validateNodeSpecifier(spec, violations) {
+  if (spec === "node:module") {
+    violations.add(
+      'Disallowed built-in module "node:module" in workspace bundle'
+    );
+    return;
+  }
+  if (!spec.startsWith("node:")) {
+    violations.add(spec);
+  }
+}
+function scanBundleImports(content) {
+  const n = content.length;
+  const violations = /* @__PURE__ */ new Set();
+  const braceStack = [];
+  const parenStack = [];
+  let i = content.indexOf("\n") + 1;
+  let bracketDepth = 0;
+  let canStartRegex = true;
+  let atStmtStart = true;
+  let nextBraceIsBlock = false;
+  let prevIsDot = false;
+  let lastIdentWasCond = false;
+  let lastIdentWasFor = false;
+  let lastIdentWasAsiKeyword = false;
+  let pendingCaseLabel = false;
+  let ternaryDepth = 0;
+  let prevWasStmtStartIdent = false;
+  let hadNewline = false;
+  let pendingExportDecl = false;
+  let pendingAsyncDecl = false;
+  let pendingFnDecl = false;
+  let pendingClassDecl = false;
+  const inStatementContainer = () => parenStack.length === 0 && bracketDepth === 0 && (braceStack.length === 0 || braceStack[braceStack.length - 1] === "block");
+  const resetFlags = (opts) => {
+    canStartRegex = opts.regex;
+    atStmtStart = opts.stmtStart ?? false;
+    nextBraceIsBlock = opts.nextBlock ?? false;
+    prevIsDot = opts.dot ?? false;
+    lastIdentWasCond = opts.cond ?? false;
+    lastIdentWasFor = opts.forKw ?? false;
+    lastIdentWasAsiKeyword = opts.asi ?? false;
+    prevWasStmtStartIdent = opts.stmtIdent ?? false;
+    if (!opts.keepExport) pendingExportDecl = false;
+    if (!opts.keepAsync) pendingAsyncDecl = false;
+    if (!opts.keepFn) pendingFnDecl = false;
+    if (!opts.keepClass) pendingClassDecl = false;
+  };
+  const validateCallSpecifier = (kind, openParenPos) => {
+    const argPos = skipTrivia(content, openParenPos + 1);
+    const spec = readStaticSpecifier(content, argPos);
+    if (!spec.ok) {
+      violations.add(`${kind}(${spec.label})`);
+      return argPos;
+    }
+    const afterSpec = skipTrivia(content, spec.end);
+    if (content[afterSpec] !== ")") {
+      violations.add(`${kind}(non-literal expression)`);
+      return spec.end;
+    }
+    validateNodeSpecifier(spec.value, violations);
+    return afterSpec + 1;
+  };
+  const validateFromSpecifier = (kind, afterFromPos) => {
+    const specPos = skipTrivia(content, afterFromPos);
+    const spec = readStaticSpecifier(content, specPos);
+    if (!spec.ok) {
+      violations.add(`${kind}(${spec.label})`);
+      return specPos;
+    }
+    validateNodeSpecifier(spec.value, violations);
+    return spec.end;
+  };
+  const readIdent = (start) => {
+    let end = start + 1;
+    while (end < n && isIdentPart(content, end)) {
+      end += 1;
+    }
+    return { ident: content.slice(start, end), end };
+  };
+  const scanTemplateBody = (start) => {
+    let pos = start;
+    while (pos < n) {
+      const ch = content[pos];
+      if (ch === "\\") {
+        pos += 2;
+        continue;
+      }
+      if (ch === "`") {
+        resetFlags({ regex: false });
+        hadNewline = false;
+        return pos + 1;
+      }
+      if (ch === "$" && content[pos + 1] === "{") {
+        braceStack.push("template");
+        resetFlags({ regex: true });
+        hadNewline = false;
+        return pos + 2;
+      }
+      pos += 1;
+    }
+    return n;
+  };
+  while (i < n) {
+    const ch = content[i];
+    const code = ch.charCodeAt(0);
+    if (ch === " " || ch === "	" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v" || code >= 128 && /\s/.test(ch)) {
+      if (ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029") {
+        hadNewline = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && content[i + 1] === "/") {
+      i += 2;
+      while (i < n && content[i] !== "\n" && content[i] !== "\r") {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && content[i + 1] === "*") {
+      i += 2;
+      const end = content.indexOf("*/", i);
+      const commentEnd = end === -1 ? n : end;
+      for (let k = i; k < commentEnd; k += 1) {
+        const cc = content[k];
+        if (cc === "\n" || cc === "\r" || cc === "\u2028" || cc === "\u2029") {
+          hadNewline = true;
+          break;
+        }
+      }
+      i = end === -1 ? n : end + 2;
+      continue;
+    }
+    const tokenHadNewline = hadNewline;
+    hadNewline = false;
+    if (ch === "/") {
+      if (canStartRegex) {
+        i += 1;
+        let inCharClass = false;
+        while (i < n) {
+          const rch = content[i];
+          if (rch === "\\") {
+            i += 2;
+            continue;
+          }
+          if (rch === "\n" || rch === "\r") {
+            break;
+          }
+          if (rch === "[") {
+            inCharClass = true;
+          } else if (rch === "]") {
+            inCharClass = false;
+          } else if (rch === "/" && !inCharClass) {
+            i += 1;
+            while (i < n && /[A-Za-z]/.test(content[i])) {
+              i += 1;
+            }
+            break;
+          }
+          i += 1;
+        }
+        resetFlags({ regex: false });
+        continue;
+      }
+      resetFlags({ regex: true });
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      i = skipQuotedString(content, i);
+      resetFlags({ regex: false });
+      continue;
+    }
+    if (ch === "`") {
+      i = scanTemplateBody(i + 1);
+      continue;
+    }
+    if (isIdentStart(content, i)) {
+      const isPropertyAccess = prevIsDot;
+      const wasAtStmtStart = atStmtStart;
+      const wasAfterExportDecl = pendingExportDecl;
+      const wasAfterAsyncDecl = pendingAsyncDecl;
+      prevIsDot = false;
+      const { ident, end } = readIdent(i);
+      if (ident === "createRequire") {
+        violations.add("createRequire");
+      }
+      if (!isPropertyAccess && ident === "import") {
+        const afterImport = skipTrivia(content, end);
+        const nextCh = content[afterImport];
+        if (nextCh === "(") {
+          i = validateCallSpecifier("import", afterImport);
+          resetFlags({ regex: false });
+          continue;
+        }
+        if (nextCh === ".") {
+          i = end;
+          resetFlags({ regex: false });
+          continue;
+        }
+        if (nextCh === ":") {
+          i = afterImport + 1;
+          resetFlags({ regex: true, stmtStart: prevWasStmtStartIdent });
+          continue;
+        }
+        if (nextCh === '"' || nextCh === "'" || nextCh === "`") {
+          i = validateFromSpecifier("import", afterImport);
+          resetFlags({ regex: false, stmtStart: inStatementContainer() });
+          continue;
+        }
+        let j = afterImport;
+        let braceDepth = 0;
+        let sawBinding = false;
+        let sawCloseBrace = false;
+        let done = false;
+        while (j < n) {
+          j = skipTrivia(content, j);
+          if (j >= n) break;
+          const ich = content[j];
+          if (ich === "{") {
+            braceDepth += 1;
+            sawBinding = true;
+            j += 1;
+            continue;
+          }
+          if (ich === "}") {
+            if (braceDepth > 0) braceDepth -= 1;
+            if (braceDepth === 0) sawCloseBrace = true;
+            j += 1;
+            continue;
+          }
+          if (ich === "," || ich === "*") {
+            sawBinding = true;
+            j += 1;
+            continue;
+          }
+          if (ich === '"' || ich === "'" || ich === "`") {
+            if (braceDepth > 0) {
+              const str = readDecodedStringLiteral(content, j);
+              if (str.value === "createRequire") {
+                violations.add("createRequire");
+              }
+              j = str.end;
+              continue;
+            }
+            break;
+          }
+          if (isIdentStart(content, j)) {
+            const clauseTok = readIdent(j);
+            if (clauseTok.ident === "createRequire") {
+              violations.add("createRequire");
+            }
+            if (braceDepth === 0 && clauseTok.ident === "from") {
+              const peek = skipTrivia(content, clauseTok.end);
+              if (sawCloseBrace || sawBinding || content[peek] === '"' || content[peek] === "'" || content[peek] === "`") {
+                i = validateFromSpecifier("import", clauseTok.end);
+                done = true;
+                break;
+              }
+            }
+            sawBinding = true;
+            j = clauseTok.end;
+            continue;
+          }
+          break;
+        }
+        if (!done) {
+          violations.add("import(unparsed)");
+          i = j;
+        }
+        resetFlags({ regex: false, stmtStart: inStatementContainer() });
+        continue;
+      }
+      if (!isPropertyAccess && ident === "export") {
+        const afterExport = skipTrivia(content, end);
+        const nextCh = content[afterExport];
+        if (nextCh === ":") {
+          i = afterExport + 1;
+          resetFlags({ regex: true, stmtStart: prevWasStmtStartIdent });
+          continue;
+        }
+        if (nextCh === "*") {
+          let j = skipTrivia(content, afterExport + 1);
+          let kw = "";
+          let kwEnd = j;
+          if (j < n && isIdentStart(content, j)) {
+            const tok = readIdent(j);
+            kw = tok.ident;
+            kwEnd = tok.end;
+            if (kw === "as") {
+              j = skipTrivia(content, kwEnd);
+              if (content[j] === '"' || content[j] === "'" || content[j] === "`") {
+                const str = readDecodedStringLiteral(content, j);
+                if (str.value === "createRequire") {
+                  violations.add("createRequire");
+                }
+                j = str.end;
+              } else if (j < n && isIdentStart(content, j)) {
+                const nsTok = readIdent(j);
+                if (nsTok.ident === "createRequire") {
+                  violations.add("createRequire");
+                }
+                j = nsTok.end;
+              }
+              j = skipTrivia(content, j);
+              if (j < n && isIdentStart(content, j)) {
+                const fromTok = readIdent(j);
+                kw = fromTok.ident;
+                kwEnd = fromTok.end;
+              } else {
+                kw = "";
+              }
+            }
+          }
+          if (kw === "from") {
+            i = validateFromSpecifier("export", kwEnd);
+          } else {
+            violations.add("export(unparsed)");
+            i = j;
+          }
+          resetFlags({ regex: false, stmtStart: inStatementContainer() });
+          continue;
+        }
+        if (nextCh === "{") {
+          let j = afterExport + 1;
+          let braceDepth = 1;
+          while (j < n && braceDepth > 0) {
+            j = skipTrivia(content, j);
+            if (j >= n) break;
+            const ech = content[j];
+            if (ech === "{") {
+              braceDepth += 1;
+              j += 1;
+            } else if (ech === "}") {
+              braceDepth -= 1;
+              j += 1;
+            } else if (ech === '"' || ech === "'" || ech === "`") {
+              const str = readDecodedStringLiteral(content, j);
+              if (str.value === "createRequire") {
+                violations.add("createRequire");
+              }
+              j = str.end;
+            } else if (isIdentStart(content, j)) {
+              const eTok = readIdent(j);
+              if (eTok.ident === "createRequire") {
+                violations.add("createRequire");
+              }
+              j = eTok.end;
+            } else {
+              j += 1;
+            }
+          }
+          const afterBrace = skipTrivia(content, j);
+          if (afterBrace < n && isIdentStart(content, afterBrace)) {
+            const maybeFrom = readIdent(afterBrace);
+            if (maybeFrom.ident === "from") {
+              i = validateFromSpecifier("export", maybeFrom.end);
+              resetFlags({ regex: false, stmtStart: inStatementContainer() });
+              continue;
+            }
+          }
+          i = afterBrace;
+          resetFlags({ regex: false, stmtStart: inStatementContainer() });
+          continue;
+        }
+        i = afterExport;
+        resetFlags({ regex: true });
+        pendingExportDecl = true;
+        continue;
+      }
+      if (!isPropertyAccess && ident === "require") {
+        const afterReq = skipTrivia(content, end);
+        let callParenPos = -1;
+        if (content[afterReq] === "(") {
+          callParenPos = afterReq;
+        } else if (content[afterReq] === "?" && content[afterReq + 1] === ".") {
+          const afterOpt = skipTrivia(content, afterReq + 2);
+          if (content[afterOpt] === "(") {
+            callParenPos = afterOpt;
+          }
+        }
+        if (callParenPos !== -1) {
+          i = validateCallSpecifier("require", callParenPos);
+          resetFlags({ regex: false });
+          continue;
+        }
+      }
+      const isDeclPos = wasAtStmtStart || tokenHadNewline && !canStartRegex && inStatementContainer();
+      const isDefaultAfterExport = !isPropertyAccess && ident === "default" && wasAfterExportDecl;
+      const isAsyncDecl = !isPropertyAccess && ident === "async" && (isDeclPos || wasAfterExportDecl);
+      const isFnDecl = !isPropertyAccess && ident === "function" && (isDeclPos || wasAfterExportDecl || wasAfterAsyncDecl);
+      const isClassDecl = !isPropertyAccess && ident === "class" && (isDeclPos || wasAfterExportDecl);
+      const isForKw = !isPropertyAccess && ident === "for";
+      const isForAwait = !isPropertyAccess && ident === "await" && lastIdentWasFor;
+      const isCaseLabel = !isPropertyAccess && (ident === "case" || ident === "default" && !wasAfterExportDecl) && inStatementContainer();
+      const isKeyword = !isPropertyAccess && (COND_KEYWORDS.has(ident) || BLOCK_KEYWORDS.has(ident) || REGEX_PRECEDING_KEYWORDS.has(ident));
+      const keepFn = pendingFnDecl && !isFnDecl && !isClassDecl && !isAsyncDecl;
+      const keepClass = pendingClassDecl && !isFnDecl && !isClassDecl && !isAsyncDecl;
+      resetFlags({
+        regex: isDefaultAfterExport || !isPropertyAccess && REGEX_PRECEDING_KEYWORDS.has(ident),
+        cond: !isPropertyAccess && COND_KEYWORDS.has(ident) || isForAwait,
+        forKw: isForKw,
+        asi: !isPropertyAccess && ASI_KEYWORDS.has(ident),
+        nextBlock: !isPropertyAccess && BLOCK_KEYWORDS.has(ident),
+        stmtIdent: wasAtStmtStart && !isPropertyAccess && !isKeyword,
+        keepExport: isDefaultAfterExport,
+        keepFn,
+        keepClass
+      });
+      if (isCaseLabel) pendingCaseLabel = true;
+      if (isAsyncDecl) pendingAsyncDecl = true;
+      if (isFnDecl) pendingFnDecl = true;
+      if (isClassDecl) pendingClassDecl = true;
+      i = end;
+      continue;
+    }
+    if (code >= 48 && code <= 57) {
+      i += 1;
+      while (i < n) {
+        const nch = content[i];
+        const ncode = nch.charCodeAt(0);
+        if (ncode >= 48 && ncode <= 57 || ncode >= 65 && ncode <= 90 || ncode >= 97 && ncode <= 122 || ncode === 95) {
+          i += 1;
+          continue;
+        }
+        if (nch === "." && i + 1 < n && content.charCodeAt(i + 1) >= 48 && content.charCodeAt(i + 1) <= 57) {
+          i += 1;
+          continue;
+        }
+        break;
+      }
+      resetFlags({ regex: false });
+      continue;
+    }
+    if (ch === ".") {
+      if (content[i + 1] === "." && content[i + 2] === ".") {
+        i += 3;
+        resetFlags({ regex: true });
+      } else {
+        i += 1;
+        resetFlags({ regex: false, dot: true, keepClass: pendingClassDecl });
+      }
+      continue;
+    }
+    if (ch === "(") {
+      parenStack.push(
+        lastIdentWasCond ? "cond" : pendingFnDecl ? "fn_decl" : "expr"
+      );
+      resetFlags({ regex: true, keepClass: pendingClassDecl });
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      const parenKind = parenStack.pop() ?? "expr";
+      resetFlags({
+        regex: parenKind === "cond",
+        stmtStart: parenKind === "cond",
+        nextBlock: parenKind === "fn_decl",
+        keepClass: pendingClassDecl
+      });
+      i += 1;
+      continue;
+    }
+    if (ch === "{") {
+      const isBlock = nextBraceIsBlock || atStmtStart || tokenHadNewline && (!canStartRegex || lastIdentWasAsiKeyword) && inStatementContainer() || pendingClassDecl && parenStack.length === 0 && bracketDepth === 0;
+      if (isBlock) pendingCaseLabel = false;
+      braceStack.push(isBlock ? "block" : "expr");
+      resetFlags({
+        regex: true,
+        stmtStart: isBlock,
+        keepClass: pendingClassDecl && (!isBlock || parenStack.length > 0 || bracketDepth > 0)
+      });
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      const kind = braceStack.pop();
+      if (kind === "template") {
+        i = scanTemplateBody(i + 1);
+        continue;
+      }
+      const wasBlock = kind === "block";
+      if (wasBlock) pendingCaseLabel = false;
+      resetFlags({
+        regex: wasBlock,
+        stmtStart: wasBlock && inStatementContainer(),
+        keepClass: pendingClassDecl
+      });
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      bracketDepth += 1;
+      resetFlags({ regex: true, keepClass: pendingClassDecl });
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      resetFlags({ regex: false, keepClass: pendingClassDecl });
+      i += 1;
+      continue;
+    }
+    if (ch === ";") {
+      pendingCaseLabel = false;
+      resetFlags({ regex: true, stmtStart: inStatementContainer() });
+      i += 1;
+      continue;
+    }
+    if (ch === "?") {
+      if (content[i + 1] === "?") {
+        resetFlags({ regex: true });
+        i += 2;
+        continue;
+      }
+      if (content[i + 1] !== "." && braceStack[braceStack.length - 1] !== "expr") {
+        ternaryDepth += 1;
+      }
+      resetFlags({ regex: true });
+      i += 1;
+      continue;
+    }
+    if (ch === ":") {
+      const inNonExprBrace = braceStack[braceStack.length - 1] !== "expr";
+      let isCaseColon = false;
+      if (inNonExprBrace) {
+        if (ternaryDepth > 0) {
+          ternaryDepth -= 1;
+        } else if (pendingCaseLabel && inStatementContainer()) {
+          isCaseColon = true;
+          pendingCaseLabel = false;
+        }
+      }
+      resetFlags({
+        regex: true,
+        stmtStart: prevWasStmtStartIdent || isCaseColon
+      });
+      i += 1;
+      continue;
+    }
+    if (ch === "*" && pendingFnDecl) {
+      resetFlags({ regex: false, keepFn: true });
+      i += 1;
+      continue;
+    }
+    if (ch === "=" && content[i + 1] === ">") {
+      resetFlags({ regex: true, nextBlock: true, keepClass: pendingClassDecl });
+      i += 2;
+      continue;
+    }
+    if ((ch === "+" || ch === "-") && content[i + 1] === ch) {
+      resetFlags({ regex: false });
+      i += 2;
+      continue;
+    }
+    resetFlags({ regex: true });
+    i += 1;
+  }
+  return [...violations].sort();
+}
+function validateBundleText(content, byteLength) {
+  if (!Number.isFinite(byteLength) || byteLength <= 0 || byteLength > MAX_BUNDLE_BYTES || Buffer.byteLength(content, "utf8") > MAX_BUNDLE_BYTES) {
+    throw new Error(
+      `Invalid bundle size: must be between 1 and ${MAX_BUNDLE_BYTES} bytes`
+    );
+  }
+  if (!content.startsWith("#!/usr/bin/env node\n")) {
+    throw new Error(
+      'Invalid bundle: must start with "#!/usr/bin/env node\\n"'
+    );
+  }
+  const violations = scanBundleImports(content);
+  if (violations.length > 0) {
+    const hasDisallowedBuiltin = violations.some(
+      (v) => v.startsWith("Disallowed built-in module ")
+    );
+    if (hasDisallowedBuiltin && violations.length === 1) {
+      throw new Error(`Invalid bundle: ${violations[0]}`);
+    }
+    throw new Error(
+      `Invalid bundle: contains ${hasDisallowedBuiltin ? "disallowed" : "non-node:*"} import(s): ${violations.join(", ")}`
+    );
+  }
+}
+function joinPosix(baseDir, relPosix) {
+  return path13.join(baseDir, ...relPosix.split("/"));
+}
+async function statNoSymlink(baseDir, relPosix, label) {
+  const parts = relPosix.split("/").filter((part) => part.length > 0);
+  let current = path13.resolve(baseDir);
+  for (let i = 0; i < parts.length; i += 1) {
+    current = path13.join(current, parts[i]);
+    assertInsideDir(baseDir, current);
+    let st;
+    try {
+      st = await lstat8(current);
+    } catch (err) {
+      if (isEnoent(err)) return null;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink at ${label} path: ${relPosix}`);
+    }
+    if (i < parts.length - 1 && !st.isDirectory()) {
+      throw new Error(
+        `Expected directory parent at ${label} path: ${relPosix}`
+      );
+    }
+    if (i === parts.length - 1) {
+      return st;
+    }
+  }
+  return null;
+}
+async function readRegularFileWithStatNoSymlink(baseDir, relPosix, label, maxBytes) {
+  const parts = relPosix.split("/").filter((part) => part.length > 0);
+  if (parts.length === 0) {
+    throw new Error(`Invalid empty path at ${label}`);
+  }
+  let current = path13.resolve(baseDir);
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    current = path13.join(current, parts[i]);
+    assertInsideDir(baseDir, current);
+    let st;
+    try {
+      st = await lstat8(current);
+    } catch (err) {
+      if (isEnoent(err)) return null;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink at ${label} path: ${relPosix}`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(
+        `Expected directory parent at ${label} path: ${relPosix}`
+      );
+    }
+  }
+  const fullPath = path13.join(current, parts[parts.length - 1]);
+  assertInsideDir(baseDir, fullPath);
+  const noFollowFlag = fsConstants5.O_NOFOLLOW ?? 0;
+  if (noFollowFlag === 0) {
+    let leafStat;
+    try {
+      leafStat = await lstat8(fullPath);
+    } catch (err) {
+      if (isEnoent(err)) return null;
+      throw err;
+    }
+    if (leafStat.isSymbolicLink()) {
+      throw new Error(`Refusing symlink at ${label} path: ${relPosix}`);
+    }
+  }
+  let fh;
+  try {
+    fh = await open6(fullPath, fsConstants5.O_RDONLY | noFollowFlag);
+  } catch (err) {
+    if (isEnoent(err)) return null;
+    const code = err.code;
+    if (code === "ELOOP") {
+      throw new Error(`Refusing symlink at ${label} path: ${relPosix}`);
+    }
+    throw err;
+  }
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      throw new Error(`Expected regular file at ${label} path: ${relPosix}`);
+    }
+    if (maxBytes !== void 0 && st.size > maxBytes) {
+      throw new Error(
+        `File exceeds maximum allowed size (${maxBytes} bytes) at ${label} path: ${relPosix}`
+      );
+    }
+    const buf = await fh.readFile();
+    if (maxBytes !== void 0 && buf.byteLength > maxBytes) {
+      throw new Error(
+        `File exceeds maximum allowed size (${maxBytes} bytes) at ${label} path: ${relPosix}`
+      );
+    }
+    return { buf, st };
+  } finally {
+    await fh.close();
+  }
+}
+async function readRegularFileNoSymlink(baseDir, relPosix, label, maxBytes) {
+  const result = await readRegularFileWithStatNoSymlink(
+    baseDir,
+    relPosix,
+    label,
+    maxBytes
+  );
+  return result ? result.buf : null;
+}
+async function requireUpstreamFile(stageDir, relPosix, maxBytes) {
+  const buf = await readRegularFileNoSymlink(
+    stageDir,
+    relPosix,
+    "upstream",
+    maxBytes
+  );
+  if (!buf) {
+    throw new Error(`Missing required upstream file: ${relPosix}`);
+  }
+  return buf;
+}
+function parseUpstreamVersion(raw) {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`Invalid JSON in upstream ${VERSION_REL_PATH}`);
+  }
+  if (!isPlainObject(parsed) || parsed.name !== "perry-agent" || parsed.schema_ver !== 1 || typeof parsed.version !== "string" || parsed.version.trim().length === 0) {
+    throw new Error(
+      `Invalid upstream ${VERSION_REL_PATH}: expected name="perry-agent", non-empty version, schema_ver=1`
+    );
+  }
+  return parsed.version.trim();
+}
+function parseWorkspaceVersion(buf) {
+  if (!buf) return null;
+  try {
+    const parsed = JSON.parse(buf.toString("utf8"));
+    if (isPlainObject(parsed) && typeof parsed.version === "string" && parsed.version.trim().length > 0) {
+      return parsed.version.trim();
+    }
+  } catch {
+  }
+  return null;
+}
+function extractUpstreamRuleBody(raw, relPosix) {
+  const lines = raw.match(/[^\r\n]*\r?\n|[^\r\n]+/g) ?? [];
+  const starts = [];
+  const ends = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (trimmed === FENCE_START) starts.push(i);
+    if (trimmed === FENCE_END) ends.push(i);
+  }
+  if (starts.length !== 1 || ends.length !== 1 || ends[0] <= starts[0]) {
+    throw new Error(
+      `Malformed ${FENCE_START} / ${FENCE_END} markers in upstream ${relPosix}`
+    );
+  }
+  const body = lines.slice(starts[0] + 1, ends[0]).join("").replace(/\r\n/g, "\n").trimEnd();
+  if (body.trim().length === 0) {
+    throw new Error(`Empty managed rule body in upstream ${relPosix}`);
+  }
+  const canonical = `${FENCE_START}
+${body}
+${FENCE_END}
+`;
+  if (Buffer.byteLength(canonical, "utf8") >= MAX_RULE_BYTES) {
+    throw new Error(
+      `Upstream ${relPosix} fenced block must be strictly < ${MAX_RULE_BYTES} UTF-8 bytes`
+    );
+  }
+  return body;
+}
+async function collectSkillTree(baseDir, skillRelPosix, label) {
+  const files = /* @__PURE__ */ new Map();
+  const dirs = /* @__PURE__ */ new Set();
+  async function walk(relDir) {
+    const fullDir = joinPosix(baseDir, relDir);
+    assertInsideDir(baseDir, fullDir);
+    const entries = await readdir7(fullDir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const childRel = `${relDir}/${entry.name}`;
+      const childFull = joinPosix(baseDir, childRel);
+      assertInsideDir(baseDir, childFull);
+      const st = await lstat8(childFull);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing symlink in ${label} skill dir: ${childRel}`);
+      }
+      if (st.isDirectory()) {
+        dirs.add(childRel);
+        await walk(childRel);
+      } else if (st.isFile()) {
+        const buf = await readRegularFileNoSymlink(
+          baseDir,
+          childRel,
+          `${label} skill`
+        );
+        if (!buf) {
+          throw new Error(
+            `Missing file while reading ${label} skill dir: ${childRel}`
+          );
+        }
+        files.set(childRel, buf);
+      } else {
+        throw new Error(
+          `Refusing non-regular entry in ${label} skill dir: ${childRel}`
+        );
+      }
+    }
+  }
+  await walk(skillRelPosix);
+  return { files, dirs };
+}
+async function collectUpstreamSkills(stageDir, rootRelPosix) {
+  const rootStat = await statNoSymlink(stageDir, rootRelPosix, "upstream");
+  if (!rootStat || !rootStat.isDirectory()) {
+    throw new Error(`Missing required upstream skill root: ${rootRelPosix}`);
+  }
+  const result = /* @__PURE__ */ new Map();
+  const entries = await readdir7(joinPosix(stageDir, rootRelPosix), {
+    withFileTypes: true
+  });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (!PERRY_SKILL_DIR_REGEX.test(entry.name)) continue;
+    const skillRel = `${rootRelPosix}/${entry.name}`;
+    const st = await lstat8(joinPosix(stageDir, skillRel));
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink at upstream skill dir: ${skillRel}`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Expected directory at upstream skill entry: ${skillRel}`);
+    }
+    result.set(
+      entry.name,
+      await collectSkillTree(stageDir, skillRel, "upstream")
+    );
+  }
+  return result;
+}
+async function pruneEmptyParentDirs(workspaceDir, removedFilePath, stopDir) {
+  const resolvedStopDir = path13.resolve(stopDir);
+  let parentDir = path13.dirname(path13.resolve(removedFilePath));
+  while (parentDir !== resolvedStopDir && parentDir.startsWith(resolvedStopDir + path13.sep)) {
+    assertInsideDir(workspaceDir, parentDir);
+    try {
+      await rmdir2(parentDir);
+    } catch (err) {
+      if (isEnoent(err)) {
+        parentDir = path13.dirname(parentDir);
+        continue;
+      }
+      const code = err.code;
+      if (code === "ENOTEMPTY" || code === "EEXIST") {
+        break;
+      }
+      throw err;
+    }
+    parentDir = path13.dirname(parentDir);
+  }
+}
+async function cloneUpstreamRepo(sourceUrl, ref, stageDir) {
+  try {
+    await execFileAsync3(
+      "git",
+      [
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.symlinks=false",
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.fsmonitor=false",
+        "clone",
+        "--depth",
+        "1",
+        "--branch",
+        ref,
+        "--",
+        sourceUrl,
+        stageDir
+      ],
+      {
+        timeout: 6e4,
+        maxBuffer: 1024 * 1024,
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_LFS_SKIP_SMUDGE: "1"
+        }
+      }
+    );
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "unknown git clone error";
+    throw new Error(
+      redactUrlAndSecrets(`Failed to clone ${sourceUrl} (${ref}): ${detail}`)
+    );
+  }
+}
+async function runSelfUpdate(opts = {}) {
+  const workspaceDir = opts.workspaceDir ? path13.resolve(opts.workspaceDir) : process.cwd();
+  const ref = validateSelfUpdateRef(opts.ref ?? DEFAULT_SELF_UPDATE_REF);
+  const validatedSource = await validateSelfUpdateSource(
+    opts.source ?? DEFAULT_SELF_UPDATE_SOURCE
+  );
+  const dryRun = Boolean(opts.dryRun);
+  const skipWorkflows = Boolean(opts.skipWorkflows);
+  let tempStageDir;
+  try {
+    const stageDir = validatedSource.kind === "local_dir" ? validatedSource.value : await (async () => {
+      tempStageDir = await mkdtemp(
+        path13.join(os8.tmpdir(), "perry-self-update-")
+      );
+      await cloneUpstreamRepo(validatedSource.value, ref, tempStageDir);
+      return tempStageDir;
+    })();
+    const writes = [];
+    const removals = [];
+    const skippedWorkflows = [];
+    const upstreamBundleBuf = await requireUpstreamFile(
+      stageDir,
+      BUNDLE_REL_PATH,
+      MAX_BUNDLE_BYTES
+    );
+    const upstreamBundleText = upstreamBundleBuf.toString("utf8");
+    validateBundleText(upstreamBundleText, upstreamBundleBuf.byteLength);
+    const existingBundle = await readRegularFileWithStatNoSymlink(
+      workspaceDir,
+      BUNDLE_REL_PATH,
+      "workspace"
+    );
+    const existingBundleBuf = existingBundle?.buf ?? null;
+    const existingBundleStat = existingBundle?.st ?? null;
+    const needsBundleModeFix = process.platform !== "win32" && existingBundleStat !== null && (existingBundleStat.mode & 511) !== 493;
+    if (!existingBundleBuf || !existingBundleBuf.equals(upstreamBundleBuf) || needsBundleModeFix) {
+      writes.push({
+        relPosix: BUNDLE_REL_PATH,
+        content: upstreamBundleText,
+        mode: 493,
+        forceMode: true
+      });
+    }
+    const upstreamVersionBuf = await requireUpstreamFile(
+      stageDir,
+      VERSION_REL_PATH
+    );
+    const upstreamVersionText = upstreamVersionBuf.toString("utf8");
+    const toVersion = parseUpstreamVersion(upstreamVersionText);
+    const existingVersionBuf = await readRegularFileNoSymlink(
+      workspaceDir,
+      VERSION_REL_PATH,
+      "workspace"
+    );
+    const fromVersion = parseWorkspaceVersion(existingVersionBuf);
+    if (!existingVersionBuf || !existingVersionBuf.equals(upstreamVersionBuf)) {
+      writes.push({
+        relPosix: VERSION_REL_PATH,
+        content: upstreamVersionText,
+        mode: 420
+      });
+    }
+    for (const ruleFile of RULE_FILES) {
+      const upstreamRuleBuf = await requireUpstreamFile(stageDir, ruleFile);
+      const body = extractUpstreamRuleBody(
+        upstreamRuleBuf.toString("utf8"),
+        ruleFile
+      );
+      const existingRuleBuf = await readRegularFileNoSymlink(
+        workspaceDir,
+        ruleFile,
+        "workspace"
+      );
+      const existingRuleText = existingRuleBuf ? existingRuleBuf.toString("utf8") : "";
+      const nextRuleText = upsertFencedBlock(existingRuleText, body);
+      if (!existingRuleBuf || nextRuleText !== existingRuleText) {
+        writes.push({ relPosix: ruleFile, content: nextRuleText, mode: 420 });
+      }
+    }
+    for (const rootRel of SKILL_ROOTS) {
+      const upstreamSkills = await collectUpstreamSkills(stageDir, rootRel);
+      const existingRootStat = await statNoSymlink(
+        workspaceDir,
+        rootRel,
+        "workspace"
+      );
+      if (existingRootStat && !existingRootStat.isDirectory()) {
+        throw new Error(`Expected directory at workspace path: ${rootRel}`);
+      }
+      const existingSkillNames = /* @__PURE__ */ new Set();
+      if (existingRootStat) {
+        const entries = await readdir7(joinPosix(workspaceDir, rootRel), {
+          withFileTypes: true
+        });
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        for (const entry of entries) {
+          if (!PERRY_SKILL_DIR_REGEX.test(entry.name)) continue;
+          const skillRel = `${rootRel}/${entry.name}`;
+          const st = await lstat8(joinPosix(workspaceDir, skillRel));
+          if (st.isSymbolicLink()) {
+            throw new Error(
+              `Refusing symlink at workspace skill dir: ${skillRel}`
+            );
+          }
+          if (!st.isDirectory()) {
+            if (upstreamSkills.has(entry.name)) {
+              throw new Error(
+                `Expected directory at workspace skill entry: ${skillRel}`
+              );
+            }
+            continue;
+          }
+          if (!upstreamSkills.has(entry.name)) {
+            removals.push({ relPosix: skillRel, kind: "dir" });
+          } else {
+            existingSkillNames.add(entry.name);
+          }
+        }
+      }
+      for (const [skillName, upstreamTree] of upstreamSkills) {
+        const skillRel = `${rootRel}/${skillName}`;
+        const existingTree = existingSkillNames.has(skillName) ? await collectSkillTree(workspaceDir, skillRel, "workspace") : { files: /* @__PURE__ */ new Map(), dirs: /* @__PURE__ */ new Set() };
+        for (const fileRel of upstreamTree.files.keys()) {
+          if (existingTree.dirs.has(fileRel)) {
+            throw new Error(
+              `File/directory conflict at workspace skill path: ${fileRel}`
+            );
+          }
+        }
+        for (const dirRel of upstreamTree.dirs) {
+          if (existingTree.files.has(dirRel)) {
+            throw new Error(
+              `Directory/file conflict at workspace skill path: ${dirRel}`
+            );
+          }
+        }
+        for (const [fileRel, upstreamBuf] of upstreamTree.files) {
+          const existingBuf = existingTree.files.get(fileRel);
+          if (!existingBuf || !existingBuf.equals(upstreamBuf)) {
+            writes.push({
+              relPosix: fileRel,
+              content: upstreamBuf.toString("utf8"),
+              mode: 420
+            });
+          }
+        }
+        for (const existingFileRel of existingTree.files.keys()) {
+          if (!upstreamTree.files.has(existingFileRel)) {
+            removals.push({
+              relPosix: existingFileRel,
+              kind: "file",
+              stopDirRelPosix: skillRel
+            });
+          }
+        }
+      }
+    }
+    for (const filename of MANAGED_WORKFLOW_FILES) {
+      const wfRel = `.github/workflows/${filename}`;
+      const upstreamWfBuf = await requireUpstreamFile(stageDir, wfRel);
+      const existingWfBuf = await readRegularFileNoSymlink(
+        workspaceDir,
+        wfRel,
+        "workspace"
+      );
+      const differs = !existingWfBuf || !existingWfBuf.equals(upstreamWfBuf);
+      if (skipWorkflows) {
+        if (differs) skippedWorkflows.push(filename);
+      } else if (differs) {
+        writes.push({
+          relPosix: wfRel,
+          content: upstreamWfBuf.toString("utf8"),
+          mode: 420
+        });
+      }
+    }
+    const updated = [...new Set(writes.map((w) => w.relPosix))].sort();
+    const removed = [...new Set(removals.map((r) => r.relPosix))].sort();
+    skippedWorkflows.sort();
+    if (!dryRun) {
+      for (const removal of removals) {
+        const targetPath = joinPosix(workspaceDir, removal.relPosix);
+        assertInsideDir(workspaceDir, targetPath);
+        await rm4(targetPath, {
+          recursive: removal.kind === "dir",
+          force: true
+        });
+        if (removal.kind === "file" && removal.stopDirRelPosix) {
+          await pruneEmptyParentDirs(
+            workspaceDir,
+            targetPath,
+            joinPosix(workspaceDir, removal.stopDirRelPosix)
+          );
+        }
+      }
+      for (const write of writes) {
+        const targetPath = joinPosix(workspaceDir, write.relPosix);
+        assertInsideDir(workspaceDir, targetPath);
+        await writeFileAtomic(targetPath, write.content, write.mode);
+        if (write.forceMode && process.platform !== "win32") {
+          await chmod2(targetPath, write.mode);
+        }
+      }
+    }
+    return {
+      source: redactUrlAndSecrets(validatedSource.value),
+      ref,
+      dryRun,
+      skipWorkflows,
+      fromVersion,
+      toVersion,
+      changed: updated.length > 0 || removed.length > 0,
+      updated,
+      removed,
+      skippedWorkflows
+    };
+  } finally {
+    if (tempStageDir) {
+      await rm4(tempStageDir, { recursive: true, force: true });
+    }
+  }
+}
+
 // src/core/engine.ts
 import { randomUUID as randomUUID5 } from "node:crypto";
 
 // src/vault/git-sync.ts
-import { execFile as execFile4 } from "node:child_process";
+import { execFile as execFile5 } from "node:child_process";
 import { stat as stat2 } from "node:fs/promises";
-import path13 from "node:path";
-var SECRET_TOKEN_REGEX = /perry_v1_[A-Za-z0-9_-]{16,}/;
+import path14 from "node:path";
+var SECRET_TOKEN_REGEX2 = /perry_v1_[A-Za-z0-9_-]{16,}/;
 var COMMIT_MESSAGE_REGEX = /^perry: sync \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 var MAX_BLOB_BUFFER = 50 * 1024 * 1024;
 var GIT_TIMEOUT_MS = 3e4;
 function execGitBuffer(repoDir, args) {
   return new Promise((resolve, reject) => {
-    execFile4(
+    execFile5(
       "git",
       args,
       {
@@ -6913,7 +8390,7 @@ async function execGitText(repoDir, args) {
   return buf.toString("utf8");
 }
 function isForbiddenFilename(filePath) {
-  const base = path13.posix.basename(filePath).toLowerCase();
+  const base = path14.posix.basename(filePath).toLowerCase();
   return base === ".env" || base.startsWith(".env.") || base.endsWith(".key");
 }
 async function pathExists2(targetPath) {
@@ -6937,13 +8414,13 @@ async function assertNoSecretLeaks(repoDir) {
     if (isForbiddenFilename(filePath)) {
       throw new Error(`Refusing to commit forbidden secret file: ${filePath}`);
     }
-    if (SECRET_TOKEN_REGEX.test(filePath)) {
+    if (SECRET_TOKEN_REGEX2.test(filePath)) {
       throw new Error(
         "Refusing to commit staged path matching perry_v1_* secret token pattern"
       );
     }
     const blob = await execGitBuffer(repoDir, ["show", `:0:${filePath}`]);
-    if (SECRET_TOKEN_REGEX.test(blob.toString("latin1"))) {
+    if (SECRET_TOKEN_REGEX2.test(blob.toString("latin1"))) {
       throw new Error(
         `Refusing to commit secret token matching perry_v1_* in staged file: ${filePath}`
       );
@@ -6951,7 +8428,7 @@ async function assertNoSecretLeaks(repoDir) {
   }
 }
 async function commitVaultChanges(repoDir, now = /* @__PURE__ */ new Date()) {
-  const hasVaultDir = await pathExists2(path13.join(repoDir, "vault"));
+  const hasVaultDir = await pathExists2(path14.join(repoDir, "vault"));
   const trackedVault = hasVaultDir ? "" : await execGitText(repoDir, ["ls-files", "-z", "--", "vault/"]);
   if (hasVaultDir || trackedVault.length > 0) {
     await execGitBuffer(repoDir, ["add", "--", "vault/"]);
@@ -9439,16 +10916,16 @@ var StdioMcpServer = class {
 // src/portability/archive.ts
 import { createHash as createHash3, randomBytes as randomBytes6, scryptSync as scryptSync2 } from "node:crypto";
 import {
-  lstat as lstat8,
+  lstat as lstat9,
   mkdir as mkdir8,
-  open as open6,
-  readdir as readdir7,
+  open as open7,
+  readdir as readdir8,
   readFile as readFile3,
   realpath as realpath2,
   rename as rename5,
   unlink as unlink8
 } from "node:fs/promises";
-import path14 from "node:path";
+import path15 from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 var ARCHIVE_MAGIC = Buffer.from("PERRY1", "ascii");
 var ARCHIVE_VERSION = 1;
@@ -9486,9 +10963,9 @@ function assertSafeSegment2(value, label) {
   return value;
 }
 function assertInsideDir4(baseDir, targetPath) {
-  const resolvedBase = path14.resolve(baseDir);
-  const resolvedTarget = path14.resolve(targetPath);
-  const prefix = resolvedBase.endsWith(path14.sep) ? resolvedBase : resolvedBase + path14.sep;
+  const resolvedBase = path15.resolve(baseDir);
+  const resolvedTarget = path15.resolve(targetPath);
+  const prefix = resolvedBase.endsWith(path15.sep) ? resolvedBase : resolvedBase + path15.sep;
   if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(prefix)) {
     throw new VaultIntegrityError("Resolved path escapes vault directory");
   }
@@ -9690,7 +11167,7 @@ function isErrno4(err, code) {
   return typeof err === "object" && err !== null && "code" in err && err.code === code;
 }
 async function assertRealDir2(dirPath, baseReal) {
-  const st = await lstat8(dirPath);
+  const st = await lstat9(dirPath);
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new VaultIntegrityError(`Refusing symlink or non-directory in vault: ${dirPath}`);
   }
@@ -9710,7 +11187,7 @@ async function ensureSafeSubdir2(vaultDir, baseDir, segments) {
   const baseReal = await assertRealDir2(baseDir, vaultReal);
   let current = baseDir;
   for (const segment of segments) {
-    current = path14.join(current, segment);
+    current = path15.join(current, segment);
     assertInsideDir4(baseDir, current);
     try {
       await mkdir8(current);
@@ -9726,7 +11203,7 @@ async function writeFileAtomic4(targetPath, data) {
   const tmpPath = `${targetPath}.tmp.${process.pid}.${rand}`;
   let fh;
   try {
-    fh = await open6(tmpPath, "wx", 384);
+    fh = await open7(tmpPath, "wx", 384);
     await fh.writeFile(data);
     await fh.sync();
     await fh.close();
@@ -9743,20 +11220,20 @@ async function writeFileAtomic4(targetPath, data) {
   }
 }
 async function assertSourceVaultExists(vaultDir) {
-  const resolved = path14.resolve(vaultDir);
-  const manifestPath = path14.join(resolved, "manifest.json");
-  const keycheckPath = path14.join(resolved, "keycheck.enc");
+  const resolved = path15.resolve(vaultDir);
+  const manifestPath = path15.join(resolved, "manifest.json");
+  const keycheckPath = path15.join(resolved, "keycheck.enc");
   try {
     const vaultReal = await assertRealDir2(resolved);
     for (const filePath of [manifestPath, keycheckPath]) {
-      const st = await lstat8(filePath);
+      const st = await lstat9(filePath);
       if (st.isSymbolicLink() || !st.isFile()) {
         throw new VaultIntegrityError(
           `Refusing symlink or non-regular file in source vault: ${filePath}`
         );
       }
       const realFile = await realpath2(filePath);
-      if (path14.dirname(realFile) !== vaultReal) {
+      if (path15.dirname(realFile) !== vaultReal) {
         throw new VaultIntegrityError(
           `Source vault file escapes vault directory: ${filePath}`
         );
@@ -9775,7 +11252,7 @@ async function assertSourceVaultExists(vaultDir) {
 }
 async function hasAnyEntries2(dirPath) {
   try {
-    const entries = await readdir7(dirPath);
+    const entries = await readdir8(dirPath);
     return entries.length > 0;
   } catch (err) {
     if (isEnoent4(err)) return false;
@@ -9784,7 +11261,7 @@ async function hasAnyEntries2(dirPath) {
 }
 async function chooseAvailableFilename(dir, timestampMs, hashHex) {
   const primary = makeDeterministicFilename(timestampMs, hashHex);
-  const existingNames = new Set(await readdir7(dir));
+  const existingNames = new Set(await readdir8(dir));
   if (!existingNames.has(primary)) return primary;
   const ts = String(Math.max(0, Math.trunc(timestampMs))).padStart(13, "0");
   for (let i = 0; i < hashHex.length - 8; i += 1) {
@@ -9855,8 +11332,8 @@ async function exportEncryptedArchive(vaultDir, vaultKey, exportPassphrase, outP
   } finally {
     kek.fill(0);
   }
-  const resolvedOut = path14.resolve(outPath);
-  await mkdir8(path14.dirname(resolvedOut), { recursive: true });
+  const resolvedOut = path15.resolve(outPath);
+  await mkdir8(path15.dirname(resolvedOut), { recursive: true });
   await writeFileAtomic4(resolvedOut, archiveBytes);
   return {
     recordCount: records.length,
@@ -9925,9 +11402,9 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
     });
   }
   const bundle = parseBundle(decompressed);
-  const resolvedVaultDir = path14.resolve(targetVaultDir);
-  const eventsDir = path14.join(resolvedVaultDir, "events");
-  const transcriptsDir = path14.join(resolvedVaultDir, "transcripts");
+  const resolvedVaultDir = path15.resolve(targetVaultDir);
+  const eventsDir = path15.join(resolvedVaultDir, "events");
+  const transcriptsDir = path15.join(resolvedVaultDir, "transcripts");
   if (mode === "restore") {
     const [hasEvents, hasTranscripts] = await Promise.all([
       hasAnyEntries2(eventsDir),
@@ -9947,7 +11424,7 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
     const existingHashes = new Set(
       existingRevs.map((rev) => sha256Hex(canonicalJson(rev)))
     );
-    const recordDir = path14.join(eventsDir, record.kind, record.id);
+    const recordDir = path15.join(eventsDir, record.kind, record.id);
     assertInsideDir4(eventsDir, recordDir);
     let wroteAny = false;
     for (const rev of record.revisions) {
@@ -9962,7 +11439,7 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
         rev.timestamp_ms,
         hashHex
       );
-      const targetPath = path14.join(recordDir, filename);
+      const targetPath = path15.join(recordDir, filename);
       const revAad = `${record.id}|${record.kind}|${filename}|${SCHEMA_VER}`;
       const ciphertext = encryptEnvelope(
         targetVaultKey,
@@ -9997,7 +11474,7 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
     const parsedTs = Date.parse(transcript.started_at);
     const tsMs = Number.isFinite(parsedTs) && parsedTs >= 0 ? parsedTs : 0;
     const filename = await chooseAvailableFilename(sessionDir, tsMs, hashHex);
-    const targetPath = path14.join(sessionDir, filename);
+    const targetPath = path15.join(sessionDir, filename);
     const chunkAad = `${platform}/${opaqueSessionId}|transcript|${filename}|${SCHEMA_VER}`;
     const ciphertext = encryptEnvelope(
       targetVaultKey,
@@ -10013,13 +11490,13 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
 
 // src/portability/transcripts.ts
 import { createHash as createHash4 } from "node:crypto";
-import { constants as fsConstants5 } from "node:fs";
-import { lstat as lstat9, open as open7, readdir as readdir8, realpath as realpath3, unlink as unlink9 } from "node:fs/promises";
-import os8 from "node:os";
-import path16 from "node:path";
+import { constants as fsConstants6 } from "node:fs";
+import { lstat as lstat10, open as open8, readdir as readdir9, realpath as realpath3, unlink as unlink9 } from "node:fs/promises";
+import os9 from "node:os";
+import path17 from "node:path";
 
 // src/portability/parsers.ts
-import path15 from "node:path";
+import path16 from "node:path";
 var DATA_URL_BASE64_REGEX = /data:[a-zA-Z0-9.+/-]+;base64,[A-Za-z0-9+/=_-]+/g;
 var LONG_BASE64_REGEX = /(?<![A-Za-z0-9_/-])[A-Za-z0-9+/]{160,}={0,2}(?![A-Za-z0-9_/-])/g;
 var PERRY_TOOL_REGEX = /(?:^|[^a-z0-9_]|__)perry_[a-z0-9_]+/i;
@@ -10425,23 +11902,23 @@ function parseCodexTranscript(jsonl, sessionId) {
 function isPerrySession(transcript, approvedPersonalDirs) {
   const workspace = asNonEmptyString(transcript.workspace);
   if (workspace) {
-    const posixNormalized = path15.posix.normalize(workspace.replaceAll("\\", "/"));
-    const resolvedNormalized = path15.isAbsolute(posixNormalized) ? path15.resolve(posixNormalized).replaceAll("\\", "/") : posixNormalized;
+    const posixNormalized = path16.posix.normalize(workspace.replaceAll("\\", "/"));
+    const resolvedNormalized = path16.isAbsolute(posixNormalized) ? path16.resolve(posixNormalized).replaceAll("\\", "/") : posixNormalized;
     const segments = resolvedNormalized.split("/").filter((s) => s.length > 0);
     if (segments.includes("my-perry")) {
       return true;
     }
-    if (path15.isAbsolute(posixNormalized)) {
-      const resolvedWs = path15.resolve(posixNormalized);
+    if (path16.isAbsolute(posixNormalized)) {
+      const resolvedWs = path16.resolve(posixNormalized);
       for (const rawDir of approvedPersonalDirs) {
         const dir = asNonEmptyString(rawDir);
         if (!dir) continue;
-        const normalizedDir = path15.posix.normalize(dir.replaceAll("\\", "/"));
+        const normalizedDir = path16.posix.normalize(dir.replaceAll("\\", "/"));
         if (/^[A-Za-z]:\/?$/.test(normalizedDir) || normalizedDir === "/") continue;
-        if (!path15.isAbsolute(normalizedDir)) continue;
-        const resolvedDir = path15.resolve(normalizedDir);
-        if (resolvedDir === path15.parse(resolvedDir).root) continue;
-        const prefix = resolvedDir.endsWith(path15.sep) ? resolvedDir : resolvedDir + path15.sep;
+        if (!path16.isAbsolute(normalizedDir)) continue;
+        const resolvedDir = path16.resolve(normalizedDir);
+        if (resolvedDir === path16.parse(resolvedDir).root) continue;
+        const prefix = resolvedDir.endsWith(path16.sep) ? resolvedDir : resolvedDir + path16.sep;
         if (resolvedWs === resolvedDir || resolvedWs.startsWith(prefix)) {
           return true;
         }
@@ -10467,9 +11944,9 @@ function isEnoent5(err) {
   return typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT";
 }
 function isInsideRoot(rootDir, filePath) {
-  const resolvedRoot = path16.resolve(rootDir);
-  const resolvedFile = path16.resolve(filePath);
-  const prefix = resolvedRoot.endsWith(path16.sep) ? resolvedRoot : resolvedRoot + path16.sep;
+  const resolvedRoot = path17.resolve(rootDir);
+  const resolvedFile = path17.resolve(filePath);
+  const prefix = resolvedRoot.endsWith(path17.sep) ? resolvedRoot : resolvedRoot + path17.sep;
   return resolvedFile.startsWith(prefix);
 }
 function canonicalJson2(value) {
@@ -10506,7 +11983,7 @@ async function resolveRealRoot(rootDir) {
 async function verifyParentInsideRealRoot(rootReal, filePath) {
   let parentReal;
   try {
-    parentReal = await realpath3(path16.dirname(filePath));
+    parentReal = await realpath3(path17.dirname(filePath));
   } catch (err) {
     if (isEnoent5(err)) return null;
     throw err;
@@ -10518,7 +11995,7 @@ async function verifyParentInsideRealRoot(rootReal, filePath) {
 }
 async function isRealDirectory(dirPath) {
   try {
-    const st = await lstat9(dirPath);
+    const st = await lstat10(dirPath);
     return st.isDirectory() && !st.isSymbolicLink();
   } catch (err) {
     if (isEnoent5(err)) return false;
@@ -10528,7 +12005,7 @@ async function isRealDirectory(dirPath) {
 async function discoverAntigravity(rootDir) {
   let entries;
   try {
-    entries = await readdir8(rootDir, { withFileTypes: true });
+    entries = await readdir9(rootDir, { withFileTypes: true });
   } catch (err) {
     if (isEnoent5(err)) return [];
     throw err;
@@ -10536,14 +12013,14 @@ async function discoverAntigravity(rootDir) {
   const found = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-    const sysDir = path16.join(rootDir, entry.name, ".system_generated");
+    const sysDir = path17.join(rootDir, entry.name, ".system_generated");
     if (!isInsideRoot(rootDir, sysDir) || !await isRealDirectory(sysDir)) continue;
-    const logsDir = path16.join(sysDir, "logs");
+    const logsDir = path17.join(sysDir, "logs");
     if (!isInsideRoot(rootDir, logsDir) || !await isRealDirectory(logsDir)) continue;
-    const filePath = path16.join(logsDir, "transcript.jsonl");
+    const filePath = path17.join(logsDir, "transcript.jsonl");
     if (!isInsideRoot(rootDir, filePath)) continue;
     try {
-      const st = await lstat9(filePath);
+      const st = await lstat10(filePath);
       if (!st.isFile() || st.isSymbolicLink()) continue;
     } catch (err) {
       if (isEnoent5(err)) continue;
@@ -10553,7 +12030,7 @@ async function discoverAntigravity(rootDir) {
       platform: "antigravity",
       rootDir,
       filePath,
-      relPath: path16.relative(rootDir, filePath),
+      relPath: path17.relative(rootDir, filePath),
       rawSessionId: entry.name
     });
   }
@@ -10562,7 +12039,7 @@ async function discoverAntigravity(rootDir) {
 async function discoverClaude(rootDir) {
   let projectEntries;
   try {
-    projectEntries = await readdir8(rootDir, { withFileTypes: true });
+    projectEntries = await readdir9(rootDir, { withFileTypes: true });
   } catch (err) {
     if (isEnoent5(err)) return [];
     throw err;
@@ -10570,11 +12047,11 @@ async function discoverClaude(rootDir) {
   const found = [];
   for (const projectEntry of projectEntries) {
     if (!projectEntry.isDirectory() || projectEntry.isSymbolicLink()) continue;
-    const projectDir = path16.join(rootDir, projectEntry.name);
+    const projectDir = path17.join(rootDir, projectEntry.name);
     if (!isInsideRoot(rootDir, projectDir)) continue;
     let fileEntries;
     try {
-      fileEntries = await readdir8(projectDir, { withFileTypes: true });
+      fileEntries = await readdir9(projectDir, { withFileTypes: true });
     } catch (err) {
       if (isEnoent5(err)) continue;
       throw err;
@@ -10583,13 +12060,13 @@ async function discoverClaude(rootDir) {
       if (!fileEntry.isFile() || fileEntry.isSymbolicLink() || !fileEntry.name.endsWith(".jsonl")) {
         continue;
       }
-      const filePath = path16.join(projectDir, fileEntry.name);
+      const filePath = path17.join(projectDir, fileEntry.name);
       if (!isInsideRoot(rootDir, filePath)) continue;
       found.push({
         platform: "claude",
         rootDir,
         filePath,
-        relPath: path16.relative(rootDir, filePath),
+        relPath: path17.relative(rootDir, filePath),
         rawSessionId: fileEntry.name.slice(0, -".jsonl".length)
       });
     }
@@ -10602,14 +12079,14 @@ async function discoverCodex(rootDir) {
     if (depth > CODEX_MAX_DEPTH) return;
     let entries;
     try {
-      entries = await readdir8(currentDir, { withFileTypes: true });
+      entries = await readdir9(currentDir, { withFileTypes: true });
     } catch (err) {
       if (isEnoent5(err)) return;
       throw err;
     }
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
-      const fullPath = path16.join(currentDir, entry.name);
+      const fullPath = path17.join(currentDir, entry.name);
       if (!isInsideRoot(rootDir, fullPath)) continue;
       if (entry.isDirectory()) {
         await walk(fullPath, depth + 1);
@@ -10618,7 +12095,7 @@ async function discoverCodex(rootDir) {
           platform: "codex",
           rootDir,
           filePath: fullPath,
-          relPath: path16.relative(rootDir, fullPath),
+          relPath: path17.relative(rootDir, fullPath),
           rawSessionId: entry.name.slice(0, -".jsonl".length)
         });
       }
@@ -10652,11 +12129,11 @@ async function syncHostTranscripts(store, opts) {
   }
   const approvedPersonalDirs = opts?.approvedPersonalDirs ?? [];
   const shouldPurge = opts?.purgeSource === true && opts?.confirmedPurge === true;
-  const home = os8.homedir();
+  const home = os9.homedir();
   const roots = {
-    antigravityDir: opts?.roots?.antigravityDir ?? path16.join(home, ".gemini", "antigravity", "brain"),
-    claudeDir: opts?.roots?.claudeDir ?? path16.join(home, ".claude", "projects"),
-    codexDir: opts?.roots?.codexDir ?? path16.join(home, ".codex", "sessions")
+    antigravityDir: opts?.roots?.antigravityDir ?? path17.join(home, ".gemini", "antigravity", "brain"),
+    claudeDir: opts?.roots?.claudeDir ?? path17.join(home, ".claude", "projects"),
+    codexDir: opts?.roots?.codexDir ?? path17.join(home, ".codex", "sessions")
   };
   const discovered = [
     ...await discoverAntigravity(roots.antigravityDir),
@@ -10679,7 +12156,7 @@ async function syncHostTranscripts(store, opts) {
     );
     return existingHashes;
   };
-  const openFlags = fsConstants5.O_RDONLY | (fsConstants5.O_NOFOLLOW ?? 0);
+  const openFlags = fsConstants6.O_RDONLY | (fsConstants6.O_NOFOLLOW ?? 0);
   let synced = 0;
   let skippedWorkSessions = 0;
   let purged = 0;
@@ -10690,7 +12167,7 @@ async function syncHostTranscripts(store, opts) {
     if (!parentReal) continue;
     let leafStat;
     try {
-      leafStat = await lstat9(item.filePath);
+      leafStat = await lstat10(item.filePath);
     } catch (err) {
       if (isEnoent5(err)) continue;
       throw err;
@@ -10703,7 +12180,7 @@ async function syncHostTranscripts(store, opts) {
       if (isEnoent5(err)) continue;
       throw err;
     }
-    if (!isInsideRoot(rootReal, realFilePath) || path16.dirname(realFilePath) !== parentReal) {
+    if (!isInsideRoot(rootReal, realFilePath) || path17.dirname(realFilePath) !== parentReal) {
       continue;
     }
     let fh;
@@ -10712,7 +12189,7 @@ async function syncHostTranscripts(store, opts) {
     let openedIno;
     try {
       try {
-        fh = await open7(item.filePath, openFlags);
+        fh = await open8(item.filePath, openFlags);
       } catch (err) {
         if (isEnoent5(err)) continue;
         const code = err?.code;
@@ -10760,12 +12237,12 @@ async function syncHostTranscripts(store, opts) {
       const purgeParentReal = await verifyParentInsideRealRoot(rootReal, item.filePath);
       if (!purgeParentReal) continue;
       try {
-        const currentStat = await lstat9(item.filePath);
+        const currentStat = await lstat10(item.filePath);
         if (!currentStat.isFile() || currentStat.isSymbolicLink() || currentStat.dev !== openedDev || currentStat.ino !== openedIno) {
           continue;
         }
         const currentReal = await realpath3(item.filePath);
-        if (!isInsideRoot(rootReal, currentReal) || path16.dirname(currentReal) !== purgeParentReal) {
+        if (!isInsideRoot(rootReal, currentReal) || path17.dirname(currentReal) !== purgeParentReal) {
           continue;
         }
         await unlink9(item.filePath);
@@ -11365,7 +12842,19 @@ var BOOLEAN_FLAGS = /* @__PURE__ */ new Set([
   "watcher-mode",
   "enabled-only",
   "event-only",
-  "include-event-covered"
+  "include-event-covered",
+  "skip-workflows"
+]);
+var SELF_UPDATE_ALLOWED_FLAGS = /* @__PURE__ */ new Set([
+  "source",
+  "ref",
+  "dry-run",
+  "skip-workflows",
+  "json",
+  "workspace",
+  "home",
+  "help",
+  "h"
 ]);
 var VAULT_COMMANDS = /* @__PURE__ */ new Set([
   "mcp",
@@ -11462,7 +12951,7 @@ var OPTIONAL_BOOLEAN_FLAGS = /* @__PURE__ */ new Set([
   "fallback-used"
 ]);
 function redactSecrets2(message) {
-  return message.replace(/perry_v1_[A-Za-z0-9_-]+/g, "perry_v1_[REDACTED]");
+  return redactUrlAndSecrets(message);
 }
 function parseArgs(argv) {
   const positionals = [];
@@ -11841,7 +13330,7 @@ async function confirmOnTty(promptText, expectedPhrase, stdin, stderr) {
 }
 async function createWorkspaceEngine(opts) {
   const env = opts?.env ?? process.env;
-  const workspaceDir = path17.resolve(
+  const workspaceDir = path18.resolve(
     opts?.workspaceDir ?? env.PERRY_AGENT_HOME ?? process.cwd()
   );
   const { key, source } = await resolveMasterKey({
@@ -11849,7 +13338,7 @@ async function createWorkspaceEngine(opts) {
     socketPath: opts?.socketPath,
     keychain: opts?.keychain
   });
-  const store = new VaultStore(path17.join(workspaceDir, "vault"), key);
+  const store = new VaultStore(path18.join(workspaceDir, "vault"), key);
   key.fill(0);
   const trust = new TrustManager(store);
   const engine = new PerryEngine(store, trust, {
@@ -11916,6 +13405,7 @@ Runtime & admin commands:
   run-ritual <ritual>              Execute a proactive ritual with dedup
   hook <pre-tool-use|post-tool-use> [--platform claude|antigravity]
   upgrade                          Refresh vendored bundle, rules, and skills
+  self-update [--source <url|dir>] [--ref <ref>] [--dry-run] [--skip-workflows] [--json]  (alias: update)
   uninstall                        Remove platform adapters (keeps vault/)
 `;
 function formatHuman(command, result) {
@@ -11942,14 +13432,27 @@ ${bullets.map((line) => `- ${line}`).join("\n")}
       ""
     ].join("\n");
   }
+  if (command === "self_update" && result && typeof result === "object") {
+    const r = result;
+    const prefix = r.dryRun ? "[dry-run] " : "";
+    const versionRange = `${r.fromVersion ?? "unknown"} -> ${r.toVersion}`;
+    const lines = [
+      r.changed ? `${prefix}${r.dryRun ? "Would update" : "Updated"} workspace (${versionRange}): ${r.updated.length} updated, ${r.removed.length} removed` : `${prefix}Already up to date (${versionRange})`
+    ];
+    if (r.skippedWorkflows.length > 0) {
+      lines.push(`Skipped workflows: ${r.skippedWorkflows.join(", ")}`);
+    }
+    return `${redactSecrets2(lines.join("\n"))}
+`;
+  }
   return `${JSON.stringify(result, null, 2)}
 `;
 }
 async function isVaultInitialized(workspaceDir) {
-  const vaultDir = path17.join(workspaceDir, "vault");
+  const vaultDir = path18.join(workspaceDir, "vault");
   const [hasManifest, hasKeycheck] = await Promise.all([
-    pathExists(path17.join(vaultDir, "manifest.json")),
-    pathExists(path17.join(vaultDir, "keycheck.enc"))
+    pathExists(path18.join(vaultDir, "manifest.json")),
+    pathExists(path18.join(vaultDir, "keycheck.enc"))
   ]);
   return hasManifest && hasKeycheck;
 }
@@ -11989,13 +13492,16 @@ async function runCli(argv, runtime) {
   const wantJson = getBoolFlag(parsed, "json");
   const cmd = parsed.positionals[0]?.toLowerCase() ?? "";
   const canonicalCmd = normalizeAction(cmd);
-  const workspaceDir = path17.resolve(
+  const workspaceDir = path18.resolve(
     getStringFlag(parsed, "workspace") ?? getStringFlag(parsed, "home") ?? env.PERRY_AGENT_HOME ?? runtime?.cwd ?? process.cwd()
   );
   const emit = (label, result) => {
     if (wantJson) {
-      stdout.write(`${JSON.stringify(result, null, 2)}
-`);
+      const serialized = JSON.stringify(result, null, 2);
+      stdout.write(
+        `${label === "self_update" ? redactSecrets2(serialized) : serialized}
+`
+      );
     } else {
       stdout.write(formatHuman(label, result));
     }
@@ -12134,6 +13640,39 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
       emit("upgrade", res);
       return 0;
     }
+    if (canonicalCmd === "self_update" || canonicalCmd === "update") {
+      const readOptionalNonEmptyFlag = (name) => {
+        if (!parsed.flags.has(name)) return void 0;
+        const raw = parsed.flags.get(name);
+        if (typeof raw !== "string" || raw.trim().length === 0) {
+          throw new Error(`Invalid --${name} value: expected a non-empty string.`);
+        }
+        return raw;
+      };
+      readOptionalNonEmptyFlag("workspace");
+      readOptionalNonEmptyFlag("home");
+      const source = readOptionalNonEmptyFlag("source") ?? DEFAULT_SELF_UPDATE_SOURCE;
+      const ref = readOptionalNonEmptyFlag("ref") ?? DEFAULT_SELF_UPDATE_REF;
+      for (const flag of parsed.flags.keys()) {
+        if (!SELF_UPDATE_ALLOWED_FLAGS.has(flag)) {
+          throw new Error(`Unknown flag "--${flag}" for self-update.`);
+        }
+      }
+      if (parsed.positionals.length > 1) {
+        throw new Error(
+          `Unexpected positional argument "${parsed.positionals[1]}" for self-update.`
+        );
+      }
+      const res = await runSelfUpdate({
+        workspaceDir,
+        source,
+        ref,
+        dryRun: getBoolFlag(parsed, "dry-run"),
+        skipWorkflows: getBoolFlag(parsed, "skip-workflows")
+      });
+      emit("self_update", res);
+      return 0;
+    }
     if (canonicalCmd === "uninstall") {
       const deleteVault = getBoolFlag(parsed, "delete-vault");
       let confirmedDeleteVault = false;
@@ -12144,7 +13683,7 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
           );
         }
         confirmedDeleteVault = await confirmOnTty(
-          `Type "DELETE VAULT" to permanently delete ${path17.join(workspaceDir, "vault")}: `,
+          `Type "DELETE VAULT" to permanently delete ${path18.join(workspaceDir, "vault")}: `,
           "DELETE VAULT",
           stdin,
           stderr
@@ -12287,7 +13826,7 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
           label: "Master key (perry_v1_...)"
         });
       }
-      const keycheckPath = path17.join(workspaceDir, "vault", "keycheck.enc");
+      const keycheckPath = path18.join(workspaceDir, "vault", "keycheck.enc");
       const keyBuf = parseMasterKey(masterKey);
       try {
         let blob = null;
@@ -12341,7 +13880,7 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
           confirm: true
         });
         const res = await exportEncryptedArchive(
-          path17.join(workspaceDir, "vault"),
+          path18.join(workspaceDir, "vault"),
           key,
           passphrase,
           outPath
@@ -12377,7 +13916,7 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
         const res = await importEncryptedArchive(
           inPath,
           passphrase,
-          path17.join(workspaceDir, "vault"),
+          path18.join(workspaceDir, "vault"),
           key,
           { mode: modeRaw }
         );

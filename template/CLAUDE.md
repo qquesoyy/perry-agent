@@ -37,4 +37,5 @@ You are the user's personal proactive assistant (default name: Perry, or the nam
 - Before wrapping up a meaningful session, save a crisp summary via `perry_handoff` (`save`) so any AI platform or device can pick up seamlessly.
 - There is no Telegram bot and no 24/7 polling daemon in v1. Scheduled rituals run on an active host via Antigravity sidecar or OS schedulers with OS notifications; missed rituals are surfaced in-chat on the next session.
 - Universal watchers (`perry-watchers` / `perry_watchers`): obey Silence-on-Git (no vault write on repeated `ok_silent`), never enable `auto_act` without explicit user consent or for `payments`, and run sweeps via an isolated `perry mcp --watcher-mode` profile.
+- Self-update (`perry self-update` or the `Update Perry` GitHub Action): opens a human-reviewed PR (never auto-merged) and requires zero `PERRY_VAULT_KEY`.
 <!-- PERRY-AGENT:END -->

@@ -116,6 +116,11 @@ function extractUpdateWorkflowHelpers(yaml: string): {
     ref?: string;
     reason?: string;
   };
+  sanitizeVersion: (version: unknown) => string;
+  filterManagedWorkflows: (workflows: unknown) => string[];
+  redactErrorText: (text: unknown) => string;
+  isAllowedManagedPath: (relPath: unknown, allowWorkflows: boolean) => boolean;
+  encodePathSegments: (value: string) => string;
   buildCompareUrl: (input: {
     serverUrl: string;
     repoFullName: string;
@@ -132,12 +137,14 @@ function extractUpdateWorkflowHelpers(yaml: string): {
       skippedWorkflows: string[];
       ref?: string;
     };
+    ref?: string;
     baseBranch: string;
     headBranch: string;
     prUrl?: string;
     prAction?: string;
     compareUrl?: string;
     permissionDenied?: boolean;
+    hasUpdateToken?: boolean;
   }) => string;
 } {
   const match = yaml.match(
@@ -164,24 +171,24 @@ function extractUpdateWorkflowHelpers(yaml: string): {
     Number,
     Object,
     RegExp,
+    Set,
     String,
     Error,
     encodeURIComponent,
   });
   const script = new vm.Script(
-    `${source}\n({ validateUpdateRef, buildCompareUrl, formatUpdateSummary });`,
+    `${source}\n({ validateUpdateRef, sanitizeVersion, filterManagedWorkflows, redactErrorText, isAllowedManagedPath, encodePathSegments, buildCompareUrl, formatUpdateSummary });`,
     { filename: "perry-update-helper.js" }
   );
-  const helpers = script.runInContext(context) as {
-    validateUpdateRef: (ref: unknown) => {
-      ok: boolean;
-      ref?: string;
-      reason?: string;
-    };
-    buildCompareUrl: ReturnType<typeof extractUpdateWorkflowHelpers>["buildCompareUrl"];
-    formatUpdateSummary: ReturnType<typeof extractUpdateWorkflowHelpers>["formatUpdateSummary"];
-  };
+  const helpers = script.runInContext(context) as ReturnType<
+    typeof extractUpdateWorkflowHelpers
+  >;
   assert.equal(typeof helpers.validateUpdateRef, "function");
+  assert.equal(typeof helpers.sanitizeVersion, "function");
+  assert.equal(typeof helpers.filterManagedWorkflows, "function");
+  assert.equal(typeof helpers.redactErrorText, "function");
+  assert.equal(typeof helpers.isAllowedManagedPath, "function");
+  assert.equal(typeof helpers.encodePathSegments, "function");
   assert.equal(typeof helpers.buildCompareUrl, "function");
   assert.equal(typeof helpers.formatUpdateSummary, "function");
   return {
@@ -191,22 +198,33 @@ function extractUpdateWorkflowHelpers(yaml: string): {
         ? { ok: true, ref: String(res.ref) }
         : { ok: false, reason: String(res.reason) };
     },
+    sanitizeVersion: (version) => String(helpers.sanitizeVersion(version)),
+    filterManagedWorkflows: (workflows) =>
+      Array.from(helpers.filterManagedWorkflows(workflows), String),
+    redactErrorText: (text) => String(helpers.redactErrorText(text)),
+    isAllowedManagedPath: (relPath, allowWorkflows) =>
+      Boolean(helpers.isAllowedManagedPath(relPath, allowWorkflows)),
+    encodePathSegments: (value) => String(helpers.encodePathSegments(value)),
     buildCompareUrl: (input) => String(helpers.buildCompareUrl(input)),
     formatUpdateSummary: (input) => String(helpers.formatUpdateSummary(input)),
   };
 }
 
-function assertNoExpressionInRunBlocks(yaml: string): void {
+function assertNoExpressionInKeyBlocks(
+  yaml: string,
+  key: "run" | "script"
+): void {
   const lines = yaml.split(/\r?\n/);
+  const keyRe = new RegExp(`^([ \\t]*)(?:-\\s+)?${key}:\\s*(.*)$`);
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    const runMatch = line.match(/^([ \t]*)(?:-\s+)?run:\s*(.*)$/);
-    if (!runMatch) continue;
-    const baseIndent = runMatch[1].length + (line.trimStart().startsWith("-") ? 2 : 0);
-    const inlineValue = runMatch[2];
+    const match = line.match(keyRe);
+    if (!match) continue;
+    const baseIndent = match[1].length + (line.trimStart().startsWith("-") ? 2 : 0);
+    const inlineValue = match[2];
     assert.ok(
       !inlineValue.includes("${{"),
-      `Found \${{ ... }} interpolation in run: at line ${i + 1}: ${line}`
+      `Found \${{ ... }} interpolation in ${key}: at line ${i + 1}: ${line}`
     );
     if (/^[|>][+-]?\d*\s*$/.test(inlineValue.trim())) {
       for (let j = i + 1; j < lines.length; j += 1) {
@@ -216,7 +234,7 @@ function assertNoExpressionInRunBlocks(yaml: string): void {
         if (nextIndent <= baseIndent) break;
         assert.ok(
           !next.includes("${{"),
-          `Found \${{ ... }} interpolation in run: block at line ${j + 1}: ${next}`
+          `Found \${{ ... }} interpolation in ${key}: block at line ${j + 1}: ${next}`
         );
       }
     }
@@ -311,6 +329,31 @@ describe("template/.perry/bin/perry.mjs bundle", () => {
       [],
       `Found non-node:* imports in bundle: ${nonNodeImports.join(", ")}`
     );
+  });
+
+  it("runs self-update --help in an isolated dir without PERRY_VAULT_KEY", async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "perry-bundle-help-"));
+    try {
+      const isolatedBundle = path.join(tempDir, "perry.mjs");
+      await copyFile(BUNDLE_PATH, isolatedBundle);
+
+      const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+      delete cleanEnv.PERRY_VAULT_KEY;
+      delete cleanEnv.PERRY_AGENT_HOME;
+      delete cleanEnv.PERRY_AGENT_KEY_CMD;
+
+      const { stdout, stderr } = await execFileAsync(
+        process.execPath,
+        [isolatedBundle, "self-update", "--help"],
+        { cwd: tempDir, env: cleanEnv, timeout: 5000 }
+      );
+
+      assert.equal(stderr.trim(), "", `Unexpected stderr: ${stderr}`);
+      assert.match(stdout, /self-update/i);
+      await assert.rejects(() => stat(path.join(tempDir, "vault")));
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -807,7 +850,7 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
 });
 
 describe("template/.github/workflows/perry-update.yml", () => {
-  it("uses workflow_dispatch (never pull_request_target) with safe token and zero run interpolation", async () => {
+  it("uses workflow_dispatch (never pull_request_target) with safe token, zero run steps, and stripped child env", async () => {
     const yaml = await readFile(UPDATE_WORKFLOW_PATH, "utf8");
     assert.match(yaml, /^name:\s*Update Perry\s*$/m);
     assert.match(yaml, /^\s*workflow_dispatch\s*:/m);
@@ -822,11 +865,22 @@ describe("template/.github/workflows/perry-update.yml", () => {
     assert.match(yaml, /HAS_UPDATE_TOKEN\s*!==\s*["']true["']/);
     assert.match(yaml, /--skip-workflows/);
     assert.match(yaml, /perry-update\.json/);
-    assert.match(yaml, /--force-with-lease/);
+    assert.match(yaml, /\bls-remote\b/);
+    assert.match(yaml, /--force-with-lease=refs\/heads\//);
+    assert.match(yaml, /delete\s+childEnv\["INPUT_GITHUB-TOKEN"\]/);
+    assert.match(yaml, /delete\s+childEnv\.GITHUB_TOKEN/);
+    assert.match(yaml, /delete\s+childEnv\.GH_TOKEN/);
+    assert.match(yaml, /delete\s+childEnv\.PERRY_VAULT_KEY/);
+    assert.match(yaml, /status\s*===\s*422/);
     assert.match(yaml, /actions\/setup-node@v4/);
     assert.match(yaml, /\/\/ PERRY-UPDATE-HELPER:START/);
     assert.match(yaml, /\/\/ PERRY-UPDATE-HELPER:END/);
-    assertNoExpressionInRunBlocks(yaml);
+    assert.ok(
+      !/^\s*(?:-\s+)?run:\s*/m.test(yaml),
+      "Workflow should run pure actions/github-script without shell run: steps"
+    );
+    assertNoExpressionInKeyBlocks(yaml, "run");
+    assertNoExpressionInKeyBlocks(yaml, "script");
   });
 
   it("validates update refs strictly matching validateSelfUpdateRef rules", async () => {
@@ -858,9 +912,146 @@ describe("template/.github/workflows/perry-update.yml", () => {
     }
   });
 
-  it("builds safe compare URLs preserving slash-separated branch segments", async () => {
+  it("sanitizes versions, filters workflows, redacts secrets, and enforces managed path allowlist", async () => {
     const yaml = await readFile(UPDATE_WORKFLOW_PATH, "utf8");
-    const { buildCompareUrl } = extractUpdateWorkflowHelpers(yaml);
+    const {
+      sanitizeVersion,
+      filterManagedWorkflows,
+      redactErrorText,
+      isAllowedManagedPath,
+    } = extractUpdateWorkflowHelpers(yaml);
+
+    assert.equal(sanitizeVersion("0.2.0-beta.1+build"), "0.2.0-beta.1+build");
+    assert.equal(
+      sanitizeVersion("0.2.0`](https://evil.test)\n# h1"),
+      "0.2.0httpsevil.testh1"
+    );
+    for (const empty of ["", null, undefined, "`[]() \n\t"]) {
+      assert.equal(
+        sanitizeVersion(empty),
+        "unknown",
+        `Expected unknown for ${String(empty)}`
+      );
+    }
+
+    assert.deepEqual(
+      filterManagedWorkflows([
+        "perry-automerge.yml",
+        "perry-update.yml",
+        "custom.yml",
+        "evil`](https://x).yml",
+        42,
+        null,
+      ]),
+      ["perry-automerge.yml", "perry-update.yml"]
+    );
+    assert.deepEqual(filterManagedWorkflows("perry-update.yml"), []);
+
+    const ghp = "ghp_1234567890abcdef";
+    const pat = "github_pat_11ABCDEF_0123456789";
+    const ghs = "ghs_serverToken12345";
+    const gho = "gho_oauthToken12345";
+    const ghu = "ghu_userToken12345";
+    const perryKey = "perry_v1_secretKeyValue_123";
+    const redacted = redactErrorText(
+      [
+        "https://alice:supersecret@github.com/org/repo.git",
+        perryKey,
+        ghp,
+        pat,
+        ghs,
+        gho,
+        ghu,
+      ].join(" ")
+    );
+    for (const secret of [
+      "supersecret",
+      perryKey,
+      ghp,
+      pat,
+      ghs,
+      gho,
+      ghu,
+    ]) {
+      assert.ok(
+        !redacted.includes(secret),
+        `Expected secret to be redacted: ${secret}`
+      );
+    }
+    assert.match(redacted, /https:\/\/\[REDACTED\]@github\.com\/org\/repo\.git/);
+    assert.match(redacted, /perry_v1_\[REDACTED\]/);
+    assert.match(redacted, /ghp_\[REDACTED\]/);
+    assert.match(redacted, /github_pat_\[REDACTED\]/);
+    assert.match(redacted, /ghs_\[REDACTED\]/);
+    assert.match(redacted, /gho_\[REDACTED\]/);
+    assert.match(redacted, /ghu_\[REDACTED\]/);
+
+    for (const allowed of [
+      ".perry/bin/perry.mjs",
+      ".perry/version.json",
+      "AGENTS.md",
+      "CLAUDE.md",
+      ".agents/skills/perry-watchers",
+      ".agents/skills/perry-watchers/SKILL.md",
+      ".claude/skills/perry-briefing/SKILL.md",
+      ".codex/skills/perry-onboarding/SKILL.md",
+    ]) {
+      assert.equal(
+        isAllowedManagedPath(allowed, false),
+        true,
+        `Should allow managed path: ${allowed}`
+      );
+    }
+
+    for (const wf of [
+      ".github/workflows/perry-automerge.yml",
+      ".github/workflows/perry-update.yml",
+    ]) {
+      assert.equal(
+        isAllowedManagedPath(wf, false),
+        false,
+        `Should reject workflow when allowWorkflows=false: ${wf}`
+      );
+      assert.equal(
+        isAllowedManagedPath(wf, true),
+        true,
+        `Should allow managed workflow when allowWorkflows=true: ${wf}`
+      );
+    }
+
+    for (const rejected of [
+      ".github/workflows/custom.yml",
+      "vault/manifest.json",
+      "vault/events/task/t1/1734825600000-deadbeef.enc",
+      "../AGENTS.md",
+      ".agents/skills/perry-watchers/../evil",
+      "-AGENTS.md",
+      "/AGENTS.md",
+      ".agents/skills/my-custom/SKILL.md",
+      ".mcp.json",
+      "README.md",
+      "random/file.txt",
+      "AGENTS.md\0.txt",
+      "",
+      null,
+    ]) {
+      assert.equal(
+        isAllowedManagedPath(rejected, true),
+        false,
+        `Should reject non-allowlisted path: ${String(rejected)}`
+      );
+    }
+  });
+
+  it("builds safe compare URLs preserving slash-separated branch segments and encoding parens", async () => {
+    const yaml = await readFile(UPDATE_WORKFLOW_PATH, "utf8");
+    const { encodePathSegments, buildCompareUrl } =
+      extractUpdateWorkflowHelpers(yaml);
+
+    assert.equal(
+      encodePathSegments("release/v1(beta)"),
+      "release/v1%28beta%29"
+    );
 
     assert.equal(
       buildCompareUrl({
@@ -875,10 +1066,10 @@ describe("template/.github/workflows/perry-update.yml", () => {
       buildCompareUrl({
         serverUrl: "https://ghes.example.com",
         repoFullName: "team/my-perry",
-        baseBranch: "release/v1 beta",
+        baseBranch: "release/v1 (beta)",
         headBranch: "perry/update",
       }),
-      "https://ghes.example.com/team/my-perry/compare/release/v1%20beta...perry/update"
+      "https://ghes.example.com/team/my-perry/compare/release/v1%20%28beta%29...perry/update"
     );
     assert.throws(() =>
       buildCompareUrl({
@@ -898,7 +1089,7 @@ describe("template/.github/workflows/perry-update.yml", () => {
     );
   });
 
-  it("formats step summaries for up-to-date, PR created/updated, 403 fallback, and skippedWorkflows", async () => {
+  it("formats step summaries for up-to-date, PR created/updated, 403 fallback, sanitization, and skippedWorkflows", async () => {
     const yaml = await readFile(UPDATE_WORKFLOW_PATH, "utf8");
     const { formatUpdateSummary } = extractUpdateWorkflowHelpers(yaml);
 
@@ -910,13 +1101,37 @@ describe("template/.github/workflows/perry-update.yml", () => {
         updated: [],
         removed: [],
         skippedWorkflows: [],
-        ref: "main",
+        ref: "untrusted-result-ref",
       },
+      ref: "main",
       baseBranch: "main",
       headBranch: "perry/update",
     });
     assert.match(upToDate, /already up to date/i);
+    assert.match(upToDate, /- \*\*Ref:\*\* `main`/);
+    assert.doesNotMatch(upToDate, /untrusted-result-ref/);
     assert.doesNotMatch(upToDate, /PERRY_UPDATE_TOKEN/);
+
+    const sanitized = formatUpdateSummary({
+      result: {
+        fromVersion: "0.1.0`](https://evil.test)",
+        toVersion: "`***`",
+        changed: false,
+        updated: [],
+        removed: [],
+        skippedWorkflows: ["perry-automerge.yml", "evil](https://x).yml"],
+        ref: "evil`](https://bad.test)",
+      },
+      baseBranch: "main",
+      headBranch: "perry/update",
+    });
+    assert.doesNotMatch(sanitized, /\]\(https:\/\/evil\.test\)/);
+    assert.doesNotMatch(sanitized, /`0\.1\.0`/);
+    assert.match(sanitized, /-> `unknown`/);
+    assert.doesNotMatch(sanitized, /\*\*Ref:\*\*/);
+    assert.doesNotMatch(sanitized, /bad\.test/);
+    assert.match(sanitized, /perry-automerge\.yml/);
+    assert.doesNotMatch(sanitized, /evil\]\(https:\/\/x\)\.yml/);
 
     const upToDateWithSkipped = formatUpdateSummary({
       result: {
@@ -926,8 +1141,8 @@ describe("template/.github/workflows/perry-update.yml", () => {
         updated: [],
         removed: [],
         skippedWorkflows: ["perry-automerge.yml"],
-        ref: "main",
       },
+      ref: "main",
       baseBranch: "main",
       headBranch: "perry/update",
     });
@@ -945,6 +1160,7 @@ describe("template/.github/workflows/perry-update.yml", () => {
         removed: [".agents/skills/perry-old"],
         skippedWorkflows: [],
       },
+      ref: "v0.2.0",
       baseBranch: "main",
       headBranch: "perry/update",
       prUrl: "https://github.com/octocat/my-perry/pull/42",
@@ -967,6 +1183,7 @@ describe("template/.github/workflows/perry-update.yml", () => {
         removed: [],
         skippedWorkflows: ["perry-update.yml"],
       },
+      ref: "main",
       baseBranch: "main",
       headBranch: "perry/update",
       prUrl: "https://github.com/octocat/my-perry/pull/42",
@@ -980,7 +1197,7 @@ describe("template/.github/workflows/perry-update.yml", () => {
 
     const compareUrl =
       "https://github.com/octocat/my-perry/compare/main...perry/update";
-    const forbidden = formatUpdateSummary({
+    const forbiddenDefault = formatUpdateSummary({
       result: {
         fromVersion: "0.1.0",
         toVersion: "0.2.0",
@@ -989,21 +1206,48 @@ describe("template/.github/workflows/perry-update.yml", () => {
         removed: [],
         skippedWorkflows: ["perry-automerge.yml", "perry-update.yml"],
       },
+      ref: "main",
       baseBranch: "main",
       headBranch: "perry/update",
       compareUrl,
       permissionDenied: true,
+      hasUpdateToken: false,
     });
     assert.match(
-      forbidden,
+      forbiddenDefault,
       /GitHub Actions is not permitted to create or approve pull requests/i
     );
     assert.ok(
-      forbidden.includes(`](${compareUrl})`),
+      forbiddenDefault.includes(`](${compareUrl})`),
       "403 fallback summary must include clickable markdown compare URL"
     );
-    assert.match(forbidden, /perry-automerge\.yml/);
-    assert.match(forbidden, /perry-update\.yml/);
-    assert.match(forbidden, /PERRY_UPDATE_TOKEN/);
+    assert.match(forbiddenDefault, /perry-automerge\.yml/);
+    assert.match(forbiddenDefault, /perry-update\.yml/);
+    assert.match(forbiddenDefault, /PERRY_UPDATE_TOKEN/);
+    assert.doesNotMatch(forbiddenDefault, /pull-requests:\s*write/);
+
+    const forbiddenWithToken = formatUpdateSummary({
+      result: {
+        fromVersion: "0.1.0",
+        toVersion: "0.2.0",
+        changed: true,
+        updated: [".perry/bin/perry.mjs"],
+        removed: [],
+        skippedWorkflows: [],
+      },
+      ref: "main",
+      baseBranch: "main",
+      headBranch: "perry/update",
+      compareUrl,
+      permissionDenied: true,
+      hasUpdateToken: true,
+    });
+    assert.match(forbiddenWithToken, /PERRY_UPDATE_TOKEN/);
+    assert.match(forbiddenWithToken, /pull-requests:\s*write/);
+    assert.match(
+      forbiddenWithToken,
+      /Allow GitHub Actions to create and approve pull requests/i
+    );
+    assert.ok(forbiddenWithToken.includes(`](${compareUrl})`));
   });
 });

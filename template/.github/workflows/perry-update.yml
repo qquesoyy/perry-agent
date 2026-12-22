@@ -68,10 +68,74 @@ jobs:
               return { ok: true, ref };
             }
 
+            function sanitizeVersion(version) {
+              const cleaned = String(version ?? "").replace(
+                /[^A-Za-z0-9._+-]/g,
+                ""
+              );
+              return cleaned || "unknown";
+            }
+
+            const MANAGED_WORKFLOWS = new Set([
+              "perry-automerge.yml",
+              "perry-update.yml",
+            ]);
+
+            function filterManagedWorkflows(workflows) {
+              if (!Array.isArray(workflows)) return [];
+              return workflows.filter(
+                (wf) => typeof wf === "string" && MANAGED_WORKFLOWS.has(wf)
+              );
+            }
+
+            function redactErrorText(text) {
+              return String(text || "")
+                .replace(
+                  /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^\s/"']+@/g,
+                  "$1[REDACTED]@"
+                )
+                .replace(/perry_v1_[A-Za-z0-9_-]+/g, "perry_v1_[REDACTED]")
+                .replace(
+                  /\b(ghp_|github_pat_|ghs_|gho_|ghu_)[A-Za-z0-9_]+/g,
+                  "$1[REDACTED]"
+                );
+            }
+
+            function isAllowedManagedPath(relPath, allowWorkflows) {
+              if (
+                typeof relPath !== "string" ||
+                relPath.length === 0 ||
+                relPath.startsWith("-") ||
+                relPath.startsWith("/") ||
+                relPath.includes("\0") ||
+                relPath.split("/").some((segment) => segment === "..")
+              ) {
+                return false;
+              }
+              const fixed = new Set([
+                ".perry/bin/perry.mjs",
+                ".perry/version.json",
+                "AGENTS.md",
+                "CLAUDE.md",
+              ]);
+              if (allowWorkflows) {
+                fixed.add(".github/workflows/perry-automerge.yml");
+                fixed.add(".github/workflows/perry-update.yml");
+              }
+              if (fixed.has(relPath)) return true;
+              return /^\.(?:agents|claude|codex)\/skills\/perry-[A-Za-z0-9_-]+(?:\/.*)?$/.test(
+                relPath
+              );
+            }
+
             function encodePathSegments(value) {
               return String(value)
                 .split("/")
-                .map((segment) => encodeURIComponent(segment))
+                .map((segment) =>
+                  encodeURIComponent(segment)
+                    .replace(/\(/g, "%28")
+                    .replace(/\)/g, "%29")
+                )
                 .join("/");
             }
 
@@ -102,32 +166,45 @@ jobs:
 
             function formatUpdateSummary({
               result,
+              ref,
               baseBranch,
               headBranch,
               prUrl,
               prAction,
               compareUrl,
               permissionDenied,
+              hasUpdateToken,
             }) {
               const lines = ["## Perry Self-Update", ""];
-              const fromVersion = result?.fromVersion || "unknown";
-              const toVersion = result?.toVersion || "unknown";
+              const fromVersion = sanitizeVersion(result?.fromVersion);
+              const toVersion = sanitizeVersion(result?.toVersion);
               lines.push(`- **Version:** \`${fromVersion}\` -> \`${toVersion}\``);
-              if (result?.ref) {
-                lines.push(`- **Ref:** \`${result.ref}\``);
+              if (ref) {
+                lines.push(`- **Ref:** \`${ref}\``);
               }
 
               if (!result?.changed) {
                 lines.push("", "Already up to date.");
               } else if (permissionDenied) {
-                lines.push(
-                  "",
-                  `Branch \`${headBranch}\` is ready, but **GitHub Actions is not permitted to create or approve pull requests** (HTTP 403).`,
-                  "",
-                  `1. Tap [Open compare view and create PR](${compareUrl}) to review \`${baseBranch}...${headBranch}\`.`,
-                  `2. Create and merge the PR manually (never auto-merged).`,
-                  "3. Optional: enable **Settings -> Actions -> General -> Workflow permissions -> Allow GitHub Actions to create and approve pull requests** to let future runs open PRs automatically."
-                );
+                if (hasUpdateToken === true) {
+                  lines.push(
+                    "",
+                    `Branch \`${headBranch}\` is ready, but **\`PERRY_UPDATE_TOKEN\` or GitHub Actions is not permitted to create pull requests** (HTTP 403).`,
+                    "",
+                    `1. Tap [Open compare view and create PR](${compareUrl}) to review \`${baseBranch}...${headBranch}\`.`,
+                    "2. Create and merge the PR manually (never auto-merged).",
+                    "3. Verify that `PERRY_UPDATE_TOKEN` has `pull-requests: write` permission on this repository, and (if using `GITHUB_TOKEN`) enable **Settings -> Actions -> General -> Workflow permissions -> Allow GitHub Actions to create and approve pull requests**."
+                  );
+                } else {
+                  lines.push(
+                    "",
+                    `Branch \`${headBranch}\` is ready, but **GitHub Actions is not permitted to create or approve pull requests** (HTTP 403).`,
+                    "",
+                    `1. Tap [Open compare view and create PR](${compareUrl}) to review \`${baseBranch}...${headBranch}\`.`,
+                    "2. Create and merge the PR manually (never auto-merged).",
+                    "3. Optional: enable **Settings -> Actions -> General -> Workflow permissions -> Allow GitHub Actions to create and approve pull requests** to let future runs open PRs automatically."
+                  );
+                }
               } else {
                 const verb = prAction === "updated" ? "updated" : "created";
                 lines.push(
@@ -161,9 +238,9 @@ jobs:
                 }
               }
 
-              const skippedWorkflows = Array.isArray(result?.skippedWorkflows)
-                ? result.skippedWorkflows
-                : [];
+              const skippedWorkflows = filterManagedWorkflows(
+                result?.skippedWorkflows
+              );
               if (skippedWorkflows.length > 0) {
                 lines.push("", "### Skipped workflows");
                 for (const wf of skippedWorkflows) {
@@ -184,12 +261,6 @@ jobs:
             const os = require("node:os");
             const path = require("node:path");
 
-            function redactErrorText(text) {
-              return String(text || "")
-                .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^\s/"']+@/g, "$1[REDACTED]@")
-                .replace(/perry_v1_[A-Za-z0-9_-]+/g, "perry_v1_[REDACTED]");
-            }
-
             function appendSummary(markdown) {
               const summaryPath = process.env.GITHUB_STEP_SUMMARY;
               if (summaryPath) {
@@ -198,75 +269,70 @@ jobs:
               core.info(markdown);
             }
 
-            function isAllowedManagedPath(relPath, allowWorkflows) {
-              if (
-                typeof relPath !== "string" ||
-                relPath.length === 0 ||
-                relPath.startsWith("-") ||
-                relPath.startsWith("/") ||
-                relPath.includes("\0") ||
-                relPath.split("/").some((segment) => segment === "..")
-              ) {
-                return false;
-              }
-              const fixed = new Set([
-                ".perry/bin/perry.mjs",
-                ".perry/version.json",
-                "AGENTS.md",
-                "CLAUDE.md",
-              ]);
-              if (allowWorkflows) {
-                fixed.add(".github/workflows/perry-automerge.yml");
-                fixed.add(".github/workflows/perry-update.yml");
-              }
-              if (fixed.has(relPath)) return true;
-              return /^\.(?:agents|claude|codex)\/skills\/perry-[A-Za-z0-9_-]+(?:\/.*)?$/.test(
-                relPath
-              );
-            }
-
             const { owner, repo } = context.repo;
             const headBranch = process.env.HEAD_BRANCH || "perry/update";
             const allowWorkflows = process.env.HAS_UPDATE_TOKEN === "true";
 
+            let refCheck;
             core.startGroup("Validate update ref");
-            const refCheck = validateUpdateRef(process.env.PERRY_UPDATE_REF || "");
-            if (!refCheck.ok) {
-              core.endGroup();
-              core.setFailed(refCheck.reason);
-              return;
-            }
-            core.info(`Using validated ref: ${refCheck.ref}`);
-            core.endGroup();
-
-            core.startGroup("Run perry self-update");
-            const runnerTemp = process.env.RUNNER_TEMP || os.tmpdir();
-            const resultPath = path.join(runnerTemp, "perry-update.json");
-            const args = [
-              ".perry/bin/perry.mjs",
-              "self-update",
-              "--ref",
-              refCheck.ref,
-              "--json",
-            ];
-            if (process.env.HAS_UPDATE_TOKEN !== "true") {
-              args.push("--skip-workflows");
-            }
-            let rawResult;
             try {
-              rawResult = execFileSync("node", args, {
-                encoding: "utf8",
-                maxBuffer: 10 * 1024 * 1024,
-              });
-            } catch (err) {
+              refCheck = validateUpdateRef(process.env.PERRY_UPDATE_REF || "");
+              if (!refCheck.ok) {
+                core.setFailed(refCheck.reason);
+                return;
+              }
+              core.info(`Using validated ref: ${refCheck.ref}`);
+            } finally {
               core.endGroup();
-              const detail = redactErrorText(err?.stderr || err?.message || err);
-              core.setFailed(`perry self-update failed: ${detail}`);
-              return;
             }
-            fs.writeFileSync(resultPath, rawResult, "utf8");
-            const result = JSON.parse(fs.readFileSync(resultPath, "utf8"));
-            core.endGroup();
+
+            let result;
+            core.startGroup("Run perry self-update");
+            try {
+              const runnerTemp = process.env.RUNNER_TEMP || os.tmpdir();
+              const resultPath = path.join(runnerTemp, "perry-update.json");
+              const args = [
+                ".perry/bin/perry.mjs",
+                "self-update",
+                "--ref",
+                refCheck.ref,
+                "--json",
+              ];
+              if (process.env.HAS_UPDATE_TOKEN !== "true") {
+                args.push("--skip-workflows");
+              }
+              const childEnv = { ...process.env };
+              delete childEnv["INPUT_GITHUB-TOKEN"];
+              delete childEnv.GITHUB_TOKEN;
+              delete childEnv.GH_TOKEN;
+              delete childEnv.PERRY_VAULT_KEY;
+
+              let rawResult;
+              try {
+                rawResult = execFileSync("node", args, {
+                  encoding: "utf8",
+                  maxBuffer: 10 * 1024 * 1024,
+                  env: childEnv,
+                });
+              } catch (err) {
+                const detail = redactErrorText(err?.stderr || err?.message || err);
+                core.setFailed(`perry self-update failed: ${detail}`);
+                return;
+              }
+              fs.writeFileSync(resultPath, rawResult, "utf8");
+              try {
+                result = JSON.parse(fs.readFileSync(resultPath, "utf8"));
+                if (!result || typeof result !== "object" || Array.isArray(result)) {
+                  throw new Error("Expected a JSON object from perry self-update");
+                }
+              } catch (err) {
+                const detail = redactErrorText(err?.message || err);
+                core.setFailed(`Failed to parse perry self-update output: ${detail}`);
+                return;
+              }
+            } finally {
+              core.endGroup();
+            }
 
             if (!result.changed) {
               const baseBranch =
@@ -274,12 +340,14 @@ jobs:
               appendSummary(
                 formatUpdateSummary({
                   result,
+                  ref: refCheck.ref,
                   baseBranch,
                   headBranch,
                   prUrl: "",
                   prAction: "",
                   compareUrl: "",
                   permissionDenied: false,
+                  hasUpdateToken: allowWorkflows,
                 })
               );
               return;
@@ -288,182 +356,220 @@ jobs:
             const { data: repoInfo } = await github.rest.repos.get({ owner, repo });
             const baseBranch = repoInfo.default_branch;
 
-            core.startGroup(`Commit and push ${headBranch}`);
-            execFileSync("git", ["checkout", "-B", headBranch], { stdio: "inherit" });
-
-            const updatedPaths = Array.isArray(result.updated) ? result.updated : [];
-            const removedPaths = Array.isArray(result.removed) ? result.removed : [];
-            for (const relPath of [...updatedPaths, ...removedPaths]) {
-              if (!isAllowedManagedPath(relPath, allowWorkflows)) {
-                core.endGroup();
-                core.setFailed(`Refusing to stage non-allowlisted path: ${relPath}`);
-                return;
-              }
-            }
-
-            for (const relPath of updatedPaths) {
-              if (fs.existsSync(relPath)) {
-                execFileSync("git", ["add", "-A", "--", relPath], {
-                  stdio: "inherit",
-                });
-              }
-            }
-            for (const relPath of removedPaths) {
-              const tracked = execFileSync("git", ["ls-files", "--", relPath], {
-                encoding: "utf8",
-              }).trim();
-              if (tracked.length > 0) {
-                execFileSync("git", ["add", "-A", "--", relPath], {
-                  stdio: "inherit",
-                });
-              }
-            }
-
+            const safeFromVersion = sanitizeVersion(result.fromVersion);
+            const safeVersion = sanitizeVersion(result.toVersion);
             let hasStagedChanges = false;
+            core.startGroup(`Commit and push ${headBranch}`);
             try {
-              execFileSync("git", ["diff", "--cached", "--quiet"]);
-            } catch (err) {
-              if (err && err.status === 1) {
-                hasStagedChanges = true;
-              } else {
-                core.endGroup();
-                throw err;
+              execFileSync("git", ["checkout", "-B", headBranch], {
+                stdio: "inherit",
+              });
+
+              const updatedPaths = Array.isArray(result.updated)
+                ? result.updated
+                : [];
+              const removedPaths = Array.isArray(result.removed)
+                ? result.removed
+                : [];
+              for (const relPath of [...updatedPaths, ...removedPaths]) {
+                if (!isAllowedManagedPath(relPath, allowWorkflows)) {
+                  core.setFailed(`Refusing to stage non-allowlisted path: ${relPath}`);
+                  return;
+                }
               }
-            }
-            if (!hasStagedChanges) {
+
+              for (const relPath of updatedPaths) {
+                if (fs.existsSync(relPath)) {
+                  execFileSync("git", ["add", "-A", "--", relPath], {
+                    stdio: "inherit",
+                  });
+                }
+              }
+              for (const relPath of removedPaths) {
+                const tracked = execFileSync("git", ["ls-files", "--", relPath], {
+                  encoding: "utf8",
+                }).trim();
+                if (tracked.length > 0) {
+                  execFileSync("git", ["add", "-A", "--", relPath], {
+                    stdio: "inherit",
+                  });
+                }
+              }
+
+              try {
+                execFileSync("git", ["diff", "--cached", "--quiet"]);
+              } catch (err) {
+                if (err && err.status === 1) {
+                  hasStagedChanges = true;
+                } else {
+                  throw err;
+                }
+              }
+              if (hasStagedChanges) {
+                const date = new Date().toISOString().slice(0, 10);
+                const commitMessage = `perry: update to v${safeVersion} (${date})`;
+                execFileSync(
+                  "git",
+                  [
+                    "-c",
+                    "user.name=github-actions[bot]",
+                    "-c",
+                    "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                    "commit",
+                    "-m",
+                    commitMessage,
+                  ],
+                  { stdio: "inherit" }
+                );
+
+                const lsRemoteOut = execFileSync(
+                  "git",
+                  ["ls-remote", "--heads", "origin", `refs/heads/${headBranch}`],
+                  { encoding: "utf8" }
+                );
+                const remoteSha = lsRemoteOut.trim().split(/\s+/)[0] || "";
+                if (remoteSha && !/^[0-9a-f]{40,64}$/.test(remoteSha)) {
+                  throw new Error("Unexpected remote SHA from git ls-remote");
+                }
+                const leaseArg = `--force-with-lease=refs/heads/${headBranch}:${remoteSha}`;
+                execFileSync(
+                  "git",
+                  ["push", leaseArg, "origin", `HEAD:refs/heads/${headBranch}`],
+                  { stdio: "inherit" }
+                );
+              }
+            } finally {
               core.endGroup();
+            }
+
+            if (!hasStagedChanges) {
               appendSummary(
                 formatUpdateSummary({
                   result: { ...result, changed: false },
+                  ref: refCheck.ref,
                   baseBranch,
                   headBranch,
                   prUrl: "",
                   prAction: "",
                   compareUrl: "",
                   permissionDenied: false,
+                  hasUpdateToken: allowWorkflows,
                 })
               );
               return;
             }
 
-            const date = new Date().toISOString().slice(0, 10);
-            const safeVersion = String(result.toVersion || "unknown").replace(
-              /[^A-Za-z0-9._+-]/g,
-              ""
-            );
-            const commitMessage = `perry: update to v${safeVersion} (${date})`;
-            execFileSync(
-              "git",
-              [
-                "-c",
-                "user.name=github-actions[bot]",
-                "-c",
-                "user.email=41898282+github-actions[bot]@users.noreply.github.com",
-                "commit",
-                "-m",
-                commitMessage,
-              ],
-              { stdio: "inherit" }
-            );
-
-            const lsRemoteOut = execFileSync(
-              "git",
-              ["ls-remote", "--heads", "origin", `refs/heads/${headBranch}`],
-              { encoding: "utf8" }
-            );
-            const remoteSha = lsRemoteOut.trim().split(/\s+/)[0] || "";
-            if (remoteSha && !/^[0-9a-f]{40,64}$/.test(remoteSha)) {
-              core.endGroup();
-              throw new Error("Unexpected remote SHA from git ls-remote");
-            }
-            const leaseArg = `--force-with-lease=refs/heads/${headBranch}:${remoteSha}`;
-            execFileSync(
-              "git",
-              ["push", leaseArg, "origin", `HEAD:refs/heads/${headBranch}`],
-              { stdio: "inherit" }
-            );
-            core.endGroup();
-
-            core.startGroup("Open or update pull request");
-            const compareUrl = buildCompareUrl({
-              serverUrl:
-                context.serverUrl ||
-                process.env.GITHUB_SERVER_URL ||
-                "https://github.com",
-              repoFullName: `${owner}/${repo}`,
-              baseBranch,
-              headBranch,
-            });
-            const prTitle = `perry: update to v${safeVersion}`;
-            const skippedWfs = Array.isArray(result.skippedWorkflows)
-              ? result.skippedWorkflows
-              : [];
-            const prBody = [
-              `Automated Perry workspace update (\`${result.fromVersion || "unknown"}\` -> \`${result.toVersion || "unknown"}\`, ref \`${refCheck.ref}\`).`,
-              "",
-              `Review and merge manually (\`perry-automerge.yml\` never auto-merges updates).`,
-              ...(skippedWfs.length > 0
-                ? [
-                    "",
-                    "### Skipped workflows",
-                    ...skippedWfs.map((wf) => `- \`.github/workflows/${wf}\``),
-                    "",
-                    "Workflow files were left untouched because `PERRY_UPDATE_TOKEN` is not configured. Add an optional `PERRY_UPDATE_TOKEN` secret with workflow write access, or run `node .perry/bin/perry.mjs self-update` locally.",
-                  ]
-                : []),
-            ].join("\n");
-
+            let compareUrl = "";
             let prUrl = "";
             let prAction = "";
             let permissionDenied = false;
+            core.startGroup("Open or update pull request");
             try {
-              const { data: openPrs } = await github.rest.pulls.list({
-                owner,
-                repo,
-                state: "open",
-                head: `${owner}:${headBranch}`,
-                base: baseBranch,
+              compareUrl = buildCompareUrl({
+                serverUrl:
+                  context.serverUrl ||
+                  process.env.GITHUB_SERVER_URL ||
+                  "https://github.com",
+                repoFullName: `${owner}/${repo}`,
+                baseBranch,
+                headBranch,
               });
-              if (openPrs.length > 0) {
-                const { data: updatedPr } = await github.rest.pulls.update({
+              const prTitle = `perry: update to v${safeVersion}`;
+              const skippedWfs = filterManagedWorkflows(result.skippedWorkflows);
+              const prBody = [
+                `Automated Perry workspace update (\`${safeFromVersion}\` -> \`${safeVersion}\`, ref \`${refCheck.ref}\`).`,
+                "",
+                `Review and merge manually (\`perry-automerge.yml\` never auto-merges updates).`,
+                ...(skippedWfs.length > 0
+                  ? [
+                      "",
+                      "### Skipped workflows",
+                      ...skippedWfs.map((wf) => `- \`.github/workflows/${wf}\``),
+                      "",
+                      "Workflow files were left untouched because `PERRY_UPDATE_TOKEN` is not configured. Add an optional `PERRY_UPDATE_TOKEN` secret with workflow write access, or run `node .perry/bin/perry.mjs self-update` locally.",
+                    ]
+                  : []),
+              ].join("\n");
+
+              try {
+                const { data: openPrs } = await github.rest.pulls.list({
                   owner,
                   repo,
-                  pull_number: openPrs[0].number,
-                  title: prTitle,
-                  body: prBody,
-                });
-                prUrl = updatedPr.html_url;
-                prAction = "updated";
-              } else {
-                const { data: createdPr } = await github.rest.pulls.create({
-                  owner,
-                  repo,
-                  title: prTitle,
-                  head: headBranch,
+                  state: "open",
+                  head: `${owner}:${headBranch}`,
                   base: baseBranch,
-                  body: prBody,
                 });
-                prUrl = createdPr.html_url;
-                prAction = "created";
+                if (openPrs.length > 0) {
+                  const { data: updatedPr } = await github.rest.pulls.update({
+                    owner,
+                    repo,
+                    pull_number: openPrs[0].number,
+                    title: prTitle,
+                    body: prBody,
+                  });
+                  prUrl = updatedPr.html_url;
+                  prAction = "updated";
+                } else {
+                  try {
+                    const { data: createdPr } = await github.rest.pulls.create({
+                      owner,
+                      repo,
+                      title: prTitle,
+                      head: headBranch,
+                      base: baseBranch,
+                      body: prBody,
+                    });
+                    prUrl = createdPr.html_url;
+                    prAction = "created";
+                  } catch (createErr) {
+                    if (createErr && createErr.status === 422) {
+                      const { data: retryPrs } = await github.rest.pulls.list({
+                        owner,
+                        repo,
+                        state: "open",
+                        head: `${owner}:${headBranch}`,
+                        base: baseBranch,
+                      });
+                      if (retryPrs.length > 0) {
+                        const { data: updatedPr } =
+                          await github.rest.pulls.update({
+                            owner,
+                            repo,
+                            pull_number: retryPrs[0].number,
+                            title: prTitle,
+                            body: prBody,
+                          });
+                        prUrl = updatedPr.html_url;
+                        prAction = "updated";
+                      } else {
+                        throw createErr;
+                      }
+                    } else {
+                      throw createErr;
+                    }
+                  }
+                }
+              } catch (err) {
+                if (err && err.status === 403) {
+                  permissionDenied = true;
+                } else {
+                  throw err;
+                }
               }
-            } catch (err) {
-              if (err && err.status === 403) {
-                permissionDenied = true;
-              } else {
-                core.endGroup();
-                throw err;
-              }
+            } finally {
+              core.endGroup();
             }
-            core.endGroup();
 
             appendSummary(
               formatUpdateSummary({
                 result,
+                ref: refCheck.ref,
                 baseBranch,
                 headBranch,
                 prUrl,
                 prAction,
                 compareUrl,
                 permissionDenied,
+                hasUpdateToken: allowWorkflows,
               })
             );

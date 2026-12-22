@@ -74,6 +74,20 @@ perry-agent intentionally ships **no Telegram bot** and **no 24/7 background pol
   - **Claude Code & Codex:** generates native OS scheduler jobs (`launchd` on macOS, Task Scheduler artifacts on Windows, `systemd --user` timers on Linux) that run `perry run-ritual <morning|evening|weekly|reminders>` and deliver desktop OS notifications with quiet hours, rate limits, deduplication (`(ritual_type, local_date)`), a read-only allowlist, and a deterministic vault-only fallback if AI quota or network is unavailable.
   - Apply schedule changes synced from your phone on your desktop with `perry schedule apply`.
 
+## Universal Watchers (`perry_watchers` / `perry-watchers` skill)
+
+Monitor any source (calendar, email, web, GitHub, tasks, or custom) across Antigravity, Claude, and Codex — **no Google Apps Script**, no Telegram bot, and no 24/7 polling server.
+
+- **Two modes:** `notify_only` (default) and scoped `auto_act`. Enabling or widening `auto_act` requires explicit consent via a 4-line consent card (`confirmed_auto_act: true` in interactive MCP chat) or local desktop CLI: `perry watchers set-mode <id> auto_act --interactive --data '{"auto_action":{...}}'`.
+- **Hard bans:** `payments` is permanently forbidden in `auto_act`. Keep `allowed_tools` narrow and non-empty (exact tool names only; no wildcards `*`/`?`, no `perry_*`, no payment tools).
+- **Silence-on-Git:** repeated `ok_silent` checks write zero `.enc` files, zero git commits/PRs, and zero notifications.
+- **Quiet hours & `deferred_alerts`:** normal alerts wait in `deferred_alerts` / `deferred_watcher_alerts` until morning. Approved `auto_act` runs immediately even at night and defers its report (when `notify_on_action` is `true`). `urgency: "urgent"` bypasses quiet hours in `due().deferred_ready` and `flushDeferredWatcherAlerts` (rate limits still apply).
+- **Isolated `--watcher-mode`:** run scheduled sweeps via `perry mcp --watcher-mode`. It allows read-only tools plus `can_auto_act`, `record_check`, and `ack_deferred`, blocking watcher edits and memory/task/rule/trust mutations.
+- **Native triggers by platform:**
+  - **Antigravity:** `perry-agent-watchers/sidecar.json` (disabled by default until you review narrow `access_grants` and enable it).
+  - **Claude:** Cloud Routines hybrid (GitHub/HTTP API event triggers + one shared `/schedule` sweep) with Mobile Push enabled.
+  - **Codex:** separate event-triggered automation (native Gmail/GitHub) + single scheduled sweep. Speed tip: enable built-in email notifications to Gmail on calendars/trackers so Codex's native Gmail trigger catches events in seconds.
+
 ## Essential CLI Commands
 
 Run `perry <cmd> --json` or `node .perry/bin/perry.mjs <cmd> --json` inside any sandbox without `node_modules`.
@@ -84,6 +98,8 @@ Run `perry <cmd> --json` or `node .perry/bin/perry.mjs <cmd> --json` inside any 
 | `perry doctor [--json]` | Inspect vault manifest, key source/match, detected platforms, and local schedules |
 | `perry sync [--no-pull] [--no-push]` | Commit encrypted `vault/` changes with opaque messages, rebase-pull, and push |
 | `perry schedule apply [--dry-run]` | Apply synced schedule & quiet hours to OS schedulers / sidecar configs |
+| `perry watchers <subcommand>` | Manage watchers (`list`, `get`, `upsert`, `set-mode`, `pause`, `resume`, `delete`, `due`, `can-auto-act`, `record-check`, `ack-deferred`, `flush-deferred`, `render-setup`) |
+| `perry mcp [--read-only\|--watcher-mode]` | Start stdio MCP server (use `--watcher-mode` for isolated background sweeps) |
 | `perry upgrade [--dry-run]` | Refresh vendored `.perry/bin/perry.mjs`, rules, and skills (preserves `vault/`) |
 | `perry uninstall [--delete-vault]` | Remove only Perry adapters, MCP entries, skills, and fenced rule blocks (keeps `vault/` by default) |
 | `perry vault compact [--min-revisions <n>]` | Compact long revision histories (>= 20 revisions per record by default) |
@@ -91,11 +107,13 @@ Run `perry <cmd> --json` or `node .perry/bin/perry.mjs <cmd> --json` inside any 
 | `perry transcripts sync --scope perry-only` | Archive personal session transcripts without touching unrelated work repos |
 | `perry transcripts archive --purge-source` | Archive `perry-only` sessions and interactively confirm deleting local host logs |
 
-All 15 domain operations (`perry_session_briefing`, `perry_profile`, `perry_onboarding`, `perry_memory`, `perry_tasks`, `perry_life_tracker`, `perry_research`, `perry_files_index`, `perry_comms_snapshot`, `perry_trust`, `perry_approvals`, `perry_handoff`, `perry_transcripts`, `perry_notify`, `perry_schedule`) are exposed identically over stdio MCP (`perry mcp`) and CLI (`perry <cmd> --json`).
+All 16 domain operations (`perry_session_briefing`, `perry_profile`, `perry_onboarding`, `perry_memory`, `perry_tasks`, `perry_life_tracker`, `perry_research`, `perry_files_index`, `perry_comms_snapshot`, `perry_trust`, `perry_approvals`, `perry_handoff`, `perry_transcripts`, `perry_notify`, `perry_schedule`, `perry_watchers`) are exposed identically over stdio MCP (`perry mcp`) and CLI (`perry <cmd> --json`), paired with 9 modular skills (including `perry-watchers`).
 
 ## Hardening GitHub Auto-Merge (`perry-automerge.yml`)
 
-The template ships [`template/.github/workflows/perry-automerge.yml`](template/.github/workflows/perry-automerge.yml), which uses `pull_request` (never `pull_request_target`) and merges cloud sync PRs only when every changed entry is a newly added `blob` (`100644`) under `vault/events/**/*.enc`, `vault/transcripts/**/*.enc`, or initial bootstrap (`vault/manifest.json`, `vault/keycheck.enc`).
+The template ships [`template/.github/workflows/perry-automerge.yml`](template/.github/workflows/perry-automerge.yml), which uses `pull_request` (never `pull_request_target`) and merges cloud sync PRs only when every changed entry is a newly added `blob` (`100644`) under `vault/events/**/*.enc` (including `watcher` and `watcher_state`), `vault/transcripts/**/*.enc`, or initial bootstrap (`vault/manifest.json`, `vault/keycheck.enc`).
+
+**Existing `my-perry` repos:** open one manual PR to update `.github/workflows/perry-automerge.yml` and add `watcher|watcher_state` to `EVENT_RE` so watcher sync PRs auto-merge cleanly.
 
 To create a hard barrier preventing a same-repo PR from modifying the workflow or agent instructions, **enable GitHub Branch Protection or a Repository Ruleset + `CODEOWNERS`** requiring human review for:
 

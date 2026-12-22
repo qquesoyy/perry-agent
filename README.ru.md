@@ -74,6 +74,20 @@ perry unlock --ttl-hours 8
   - **Claude Code и Codex:** генерирует задания нативного планировщика ОС (`launchd` на macOS, артефакты Task Scheduler на Windows, таймеры `systemd --user` на Linux), запускающие `perry run-ritual <morning|evening|weekly|reminders>` с системными уведомлениями, тихими часами, лимитом частоты, дедупликацией `(ritual_type, local_date)`, read-only allowlist и детерминированным фолбэком из сейфа при отсутствии квоты или сети.
   - Чтобы применить изменения расписания, синхронизированные с телефона, выполните на ПК `perry schedule apply`.
 
+## Универсальные вотчеры (`perry_watchers` / скилл `perry-watchers`)
+
+Отслеживайте любые источники (календарь, почта, веб, GitHub, задачи и др.) в Antigravity, Claude и Codex — **без Google Apps Script**, без Telegram-бота и без 24/7-демона.
+
+- **Два режима:** `notify_only` (по умолчанию) и ограниченный `auto_act`. Включение или расширение `auto_act` требует явного согласия по 4-строчной карточке (`confirmed_auto_act: true` в интерактивном MCP-чате) или локально в CLI: `perry watchers set-mode <id> auto_act --interactive --data '{"auto_action":{...}}'`.
+- **Жёсткие запреты:** категория `payments` навсегда запрещена для `auto_act`. Список `allowed_tools` должен быть узким и непустым (только точные имена инструментов; без `*`/`?`, без `perry_*`, без платёжных инструментов).
+- **Silence-on-Git:** повторные проверки `ok_silent` не создают новых `.enc`-файлов, коммитов/PR и уведомлений.
+- **Тихие часы и `deferred_alerts`:** обычные оповещения откладываются в `deferred_alerts` / `deferred_watcher_alerts` до утра. Одобренный `auto_act` выполняется сразу даже ночью и откладывает отчёт (если `notify_on_action: true`). `urgency: "urgent"` обходит тихие часы в `due().deferred_ready` и `flushDeferredWatcherAlerts` (лимиты частоты сохраняются).
+- **Изолированный `--watcher-mode`:** запускайте фоновые проверки через `perry mcp --watcher-mode`. Доступны только read-only операции плюс `can_auto_act`, `record_check` и `ack_deferred` — правка правил, памяти, задач и политик доверия заблокирована.
+- **Нативные триггеры по площадкам:**
+  - **Antigravity:** единый `perry-agent-watchers/sidecar.json` (выключен по умолчанию до проверки узких `access_grants` и ручного включения).
+  - **Claude:** гибрид Cloud Routines (event-триггеры GitHub/HTTP API + один общий `/schedule`) с включённым Mobile Push.
+  - **Codex:** отдельно event-триггер (нативные Gmail/GitHub) и один плановый sweep. Совет для скорости: включите встроенные email-уведомления на Gmail в календаре или трекере — тогда нативный триггер Gmail в Codex поймает события за секунды.
+
 ## Основные команды CLI
 
 Внутри любой песочницы без `node_modules` можно запускать `perry <cmd> --json` или `node .perry/bin/perry.mjs <cmd> --json`.
@@ -84,6 +98,8 @@ perry unlock --ttl-hours 8
 | `perry doctor [--json]` | Проверка manifest, источника и совпадения ключа, найденных площадок и расписаний |
 | `perry sync [--no-pull] [--no-push]` | Обезличенный коммит `vault/`, `pull --rebase` и `push` |
 | `perry schedule apply [--dry-run]` | Применение синхронизированного расписания и тихих часов к планировщику ОС / sidecar |
+| `perry watchers <subcommand>` | Управление вотчерами (`list`, `get`, `upsert`, `set-mode`, `pause`, `resume`, `delete`, `due`, `can-auto-act`, `record-check`, `ack-deferred`, `flush-deferred`, `render-setup`) |
+| `perry mcp [--read-only\|--watcher-mode]` | Запуск stdio MCP-сервера (`--watcher-mode` для изолированных фоновых проверок) |
 | `perry upgrade [--dry-run]` | Обновление вендоренного `.perry/bin/perry.mjs`, правил и скиллов (`vault/` не трогается) |
 | `perry uninstall [--delete-vault]` | Удаление только адаптеров, MCP-записей, скиллов и маркерных блоков (`vault/` сохраняется по умолчанию) |
 | `perry vault compact [--min-revisions <n>]` | Компактификация длинных историй ревизий (>= 20 ревизий на запись по умолчанию) |
@@ -91,11 +107,13 @@ perry unlock --ttl-hours 8
 | `perry transcripts sync --scope perry-only` | Архивация личных чатов без затрагивания рабочих репозиториев |
 | `perry transcripts archive --purge-source` | Архивация `perry-only` сессий и очистка исходных логов хоста с явным подтверждением |
 
-Все 15 доменных операций (`perry_session_briefing`, `perry_profile`, `perry_onboarding`, `perry_memory`, `perry_tasks`, `perry_life_tracker`, `perry_research`, `perry_files_index`, `perry_comms_snapshot`, `perry_trust`, `perry_approvals`, `perry_handoff`, `perry_transcripts`, `perry_notify`, `perry_schedule`) доступны одинаково через stdio MCP (`perry mcp`) и CLI (`perry <cmd> --json`).
+Все 16 доменных операций (`perry_session_briefing`, `perry_profile`, `perry_onboarding`, `perry_memory`, `perry_tasks`, `perry_life_tracker`, `perry_research`, `perry_files_index`, `perry_comms_snapshot`, `perry_trust`, `perry_approvals`, `perry_handoff`, `perry_transcripts`, `perry_notify`, `perry_schedule`, `perry_watchers`) доступны одинаково через stdio MCP (`perry mcp`) и CLI (`perry <cmd> --json`), в паре с 9 модульными скиллами (включая `perry-watchers`).
 
 ## Защита авто-мержа на GitHub (`perry-automerge.yml`)
 
-В шаблон входит [`template/.github/workflows/perry-automerge.yml`](template/.github/workflows/perry-automerge.yml): он работает на `pull_request` (никогда не на `pull_request_target`) и автоматически вливает PR **только** если все изменения — добавление новых `blob` (`100644`) в `vault/events/**/*.enc`, `vault/transcripts/**/*.enc` или первичное создание `vault/manifest.json`/`vault/keycheck.enc`.
+В шаблон входит [`template/.github/workflows/perry-automerge.yml`](template/.github/workflows/perry-automerge.yml): он работает на `pull_request` (никогда не на `pull_request_target`) и автоматически вливает PR **только** если все изменения — добавление новых `blob` (`100644`) в `vault/events/**/*.enc` (включая `watcher` и `watcher_state`), `vault/transcripts/**/*.enc` или первичное создание `vault/manifest.json`/`vault/keycheck.enc`.
+
+**Для существующих `my-perry`:** откройте один ручной PR и добавьте `watcher|watcher_state` в `EVENT_RE` внутри `.github/workflows/perry-automerge.yml`, чтобы PR синхронизации вотчеров сливались автоматически.
 
 Чтобы создать жёсткий барьер от правки самого workflow или правил агента из той же ветки, **включите GitHub Branch Protection / Ruleset + `CODEOWNERS`** с обязательным ручным ревью для:
 

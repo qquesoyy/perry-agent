@@ -17,10 +17,13 @@ import { createInterface } from "node:readline";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { TrustManager } from "../../src/core/trust.js";
+import { hashWatcherItemKey } from "../../src/core/watchers.js";
 import {
   exportEncryptedArchive,
   importEncryptedArchive,
 } from "../../src/portability/archive.js";
+import { runRitual } from "../../src/proactive/runner.js";
 import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
 import { VaultKeyMismatchError, VaultStore } from "../../src/vault/store.js";
 
@@ -49,6 +52,7 @@ const EXPECTED_MCP_TOOLS = [
   "perry_transcripts",
   "perry_notify",
   "perry_schedule",
+  "perry_watchers",
 ];
 
 const DOC_FILES = [
@@ -74,6 +78,7 @@ function makeIsolatedEnv(homeDir: string, vaultKey?: string): NodeJS.ProcessEnv 
     USERPROFILE: homeDir,
     XDG_CONFIG_HOME: path.join(homeDir, ".config"),
     XDG_RUNTIME_DIR: path.join(homeDir, ".runtime"),
+    LOCALAPPDATA: path.join(homeDir, ".localappdata"),
     GIT_TERMINAL_PROMPT: "0",
     GIT_AUTHOR_NAME: "Perry Test",
     GIT_AUTHOR_EMAIL: "test@example.invalid",
@@ -123,6 +128,42 @@ async function runNodeCli(
   });
 }
 
+async function runNodeCliWithStdin(
+  entry: string,
+  args: string[],
+  stdinText: string,
+  opts: { cwd: string; env: NodeJS.ProcessEnv }
+): Promise<{ stdout: string; stderr: string; code: number | null }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [entry, ...args], {
+      cwd: opts.cwd,
+      env: opts.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`CLI process timed out: ${args.join(" ")} (${stderr})`));
+    }, 15_000);
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      resolve({ stdout, stderr, code });
+    });
+    child.stdin.end(stdinText);
+  });
+}
+
 async function pathExists(target: string): Promise<boolean> {
   try {
     await lstat(target);
@@ -148,8 +189,13 @@ class StdioMcpClient {
   private stderrBuf = "";
   private nextId = 1;
 
-  constructor(bundlePath: string, cwd: string, env: NodeJS.ProcessEnv) {
-    this.child = spawn(process.execPath, [bundlePath, "mcp"], {
+  constructor(
+    bundlePath: string,
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    extraArgs: string[] = []
+  ) {
+    this.child = spawn(process.execPath, [bundlePath, "mcp", ...extraArgs], {
       cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -441,7 +487,7 @@ describe("full E2E lifecycle", () => {
         const tools = ((listRpc.result as { tools: Array<{ name: string }> }).tools ?? []).map(
           (t) => t.name
         );
-        assert.equal(tools.length, 15);
+        assert.equal(tools.length, 16);
         assert.deepEqual([...tools].sort(), [...EXPECTED_MCP_TOOLS].sort());
 
         const briefRpc = await mcp.request("tools/call", {
@@ -1089,6 +1135,598 @@ describe("full E2E lifecycle", () => {
       // Vault itself stays intact when --delete-vault is omitted.
       assert.equal(await pathExists(path.join(myPerry, "vault", "manifest.json")), true);
     } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("runs full watcher E2E lifecycle via vendored bundle, git merge, compact, --watcher-mode, grants, and reminders flush", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "perry-watchers-e2e-"));
+    const prevXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
+    const prevLocalAppData = process.env.LOCALAPPDATA;
+    try {
+      const runtimeDir = path.join(tmpRoot, "runtime");
+      const localAppData = path.join(tmpRoot, "localappdata");
+      const fakeHome = path.join(tmpRoot, "home");
+      const bareOrigin = path.join(tmpRoot, "origin.git");
+      const myPerry = path.join(tmpRoot, "my-perry");
+      const phoneClone = path.join(tmpRoot, "clone-phone");
+      const laptopClone = path.join(tmpRoot, "clone-laptop");
+
+      await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
+      await mkdir(localAppData, { recursive: true, mode: 0o700 });
+      await mkdir(fakeHome, { recursive: true, mode: 0o700 });
+
+      process.env.XDG_RUNTIME_DIR = runtimeDir;
+      process.env.LOCALAPPDATA = localAppData;
+
+      const key = generateMasterKey();
+      const env = {
+        ...makeIsolatedEnv(fakeHome, key),
+        XDG_RUNTIME_DIR: runtimeDir,
+        LOCALAPPDATA: localAppData,
+      };
+
+      await runGit(tmpRoot, ["init", "--bare", "--initial-branch=main", bareOrigin], env);
+      await runGit(tmpRoot, ["clone", bareOrigin, myPerry], env);
+      await configureGitIdentity(myPerry, env);
+
+      const vendoredBundle = path.join(myPerry, ".perry", "bin", "perry.mjs");
+      await mkdir(path.dirname(vendoredBundle), { recursive: true });
+      await copyFile(BUNDLE_PATH, vendoredBundle);
+      await writeFile(
+        path.join(myPerry, ".gitignore"),
+        ".env\n.env.*\n*.key\nnode_modules/\n*.tmp.*\n",
+        "utf8"
+      );
+
+      // Bootstrap vault and schedule purely through the zero-node_modules vendored bundle.
+      assert.equal(await pathExists(path.join(myPerry, "node_modules")), false);
+      await runNodeCli(
+        vendoredBundle,
+        [
+          "profile",
+          "patch",
+          "--workspace",
+          myPerry,
+          "--timezone",
+          "UTC",
+          "--assistant-name",
+          "Perry",
+          "--json",
+        ],
+        { cwd: myPerry, env }
+      );
+      await runNodeCli(
+        vendoredBundle,
+        [
+          "schedule",
+          "update",
+          "--workspace",
+          myPerry,
+          "--timezone",
+          "UTC",
+          "--quiet-hours-start",
+          "23:00",
+          "--quiet-hours-end",
+          "07:00",
+          "--max-notifications-per-hour",
+          "10",
+          "--json",
+        ],
+        { cwd: myPerry, env }
+      );
+
+      // 1. Upsert watcher with seed_seen_keys; raw event keys must never appear in .enc bytes.
+      const watcherId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+      const seedKeyRaw = "SECRET_SEED_EVENT_KEY_9012_BOARD_CALL";
+      const seedHash = hashWatcherItemKey("calendar", seedKeyRaw);
+      const upsertRes = JSON.parse(
+        (
+          await runNodeCli(
+            vendoredBundle,
+            [
+              "watchers",
+              "upsert",
+              "--workspace",
+              myPerry,
+              "--data",
+              JSON.stringify({
+                id: watcherId,
+                title: "Calendar watcher",
+                source_kind: "calendar",
+                condition: "New important meetings",
+                interval_minutes: 15,
+                seed_seen_keys: [seedKeyRaw],
+              }),
+              "--json",
+            ],
+            { cwd: myPerry, env }
+          )
+        ).stdout
+      ) as { id: string; state: { seen_hashes: string[] } };
+      assert.equal(upsertRes.id, watcherId);
+      assert.deepEqual(upsertRes.state.seen_hashes, [seedHash]);
+
+      const encAfterSeed = await collectEncFiles(path.join(myPerry, "vault"));
+      assert.ok(encAfterSeed.length > 0);
+      for (const file of encAfterSeed) {
+        const raw = (await readFile(file)).toString("latin1");
+        assert.equal(raw.includes(seedKeyRaw), false, `Raw seed key leaked in ${file}`);
+        assert.equal(raw.includes("BOARD_CALL"), false, `Seed key fragment leaked in ${file}`);
+      }
+
+      // 2. Repeated ok_silent record_check writes 0 new .enc files (Silence-on-Git).
+      for (let i = 0; i < 2; i += 1) {
+        const silentRes = JSON.parse(
+          (
+            await runNodeCli(
+              vendoredBundle,
+              [
+                "watchers",
+                "record-check",
+                "--workspace",
+                myPerry,
+                "--data",
+                JSON.stringify({ id: watcherId, status: "ok_silent" }),
+                "--json",
+              ],
+              { cwd: myPerry, env }
+            )
+          ).stdout
+        ) as { written: boolean };
+        assert.equal(silentRes.written, false);
+      }
+      const encAfterSilent = await collectEncFiles(path.join(myPerry, "vault"));
+      assert.equal(encAfterSilent.length, encAfterSeed.length);
+
+      // 3. Concurrent record_check on phone & laptop clones -> git merge -> vault compact.
+      await runGit(myPerry, ["add", ".gitignore", ".perry"], env);
+      await runGit(myPerry, ["commit", "-m", "chore: bootstrap watcher workspace"], env);
+      await runNodeCli(
+        vendoredBundle,
+        ["sync", "--no-pull", "--no-push", "--workspace", myPerry, "--json"],
+        { cwd: myPerry, env }
+      );
+      await runGit(myPerry, ["push", "-u", "origin", "main"], env);
+
+      await runGit(tmpRoot, ["clone", bareOrigin, phoneClone], env);
+      await runGit(tmpRoot, ["clone", bareOrigin, laptopClone], env);
+      await configureGitIdentity(phoneClone, env);
+      await configureGitIdentity(laptopClone, env);
+      await runGit(phoneClone, ["checkout", "-b", "branch-phone"], env);
+      await runGit(laptopClone, ["checkout", "-b", "branch-laptop"], env);
+
+      const phoneKey = "PHONE_EVENT_1111";
+      const laptopKey = "LAPTOP_EVENT_4444";
+      const ackAlertKey = "ALERT_ACK_2222";
+      const keepPhoneAlertKey = "ALERT_KEEP_3333";
+      const keepLaptopAlertKey = "ALERT_LAPTOP_5555";
+      const ackAlertHash = hashWatcherItemKey("calendar", ackAlertKey);
+      const keepPhoneAlertHash = hashWatcherItemKey("calendar", keepPhoneAlertKey);
+      const keepLaptopAlertHash = hashWatcherItemKey("calendar", keepLaptopAlertKey);
+
+      await runNodeCli(
+        vendoredBundle,
+        [
+          "watchers",
+          "record-check",
+          "--workspace",
+          phoneClone,
+          "--data",
+          JSON.stringify({
+            id: watcherId,
+            status: "deferred_quiet",
+            new_seen_keys: [phoneKey],
+            checked_at: "2026-12-22T01:10:00Z",
+            deferred_alerts: [
+              {
+                item_key: ackAlertKey,
+                title: "Acked phone alert",
+                summary: "Should be excluded after merge and compact",
+                detected_at: "2026-12-22T01:05:00Z",
+              },
+              {
+                item_key: keepPhoneAlertKey,
+                title: "Phone alert to keep",
+                summary: "Should be flushed outside quiet hours",
+                detected_at: "2026-12-22T01:08:00Z",
+              },
+            ],
+          }),
+          "--json",
+        ],
+        { cwd: phoneClone, env }
+      );
+      await runNodeCli(
+        vendoredBundle,
+        [
+          "watchers",
+          "ack-deferred",
+          watcherId,
+          "--hashes",
+          ackAlertHash,
+          "--workspace",
+          phoneClone,
+          "--json",
+        ],
+        { cwd: phoneClone, env }
+      );
+      await runNodeCli(
+        vendoredBundle,
+        ["sync", "--no-pull", "--no-push", "--workspace", phoneClone, "--json"],
+        { cwd: phoneClone, env }
+      );
+      await runGit(phoneClone, ["push", "-u", "origin", "branch-phone"], env);
+
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      await runNodeCli(
+        vendoredBundle,
+        [
+          "watchers",
+          "record-check",
+          "--workspace",
+          laptopClone,
+          "--data",
+          JSON.stringify({
+            id: watcherId,
+            status: "deferred_quiet",
+            new_seen_keys: [laptopKey],
+            checked_at: "2026-12-22T01:20:00Z",
+            deferred_alerts: [
+              {
+                item_key: ackAlertKey,
+                title: "Stale laptop copy",
+                summary: "Must not resurrect after merge",
+                detected_at: "2026-12-22T01:15:00Z",
+              },
+              {
+                item_key: keepLaptopAlertKey,
+                title: "Laptop alert to keep",
+                summary: "Should also be flushed outside quiet hours",
+                detected_at: "2026-12-22T01:18:00Z",
+              },
+            ],
+          }),
+          "--json",
+        ],
+        { cwd: laptopClone, env }
+      );
+      await runNodeCli(
+        vendoredBundle,
+        ["sync", "--no-pull", "--no-push", "--workspace", laptopClone, "--json"],
+        { cwd: laptopClone, env }
+      );
+      await runGit(laptopClone, ["push", "-u", "origin", "branch-laptop"], env);
+
+      await runGit(myPerry, ["fetch", "origin"], env);
+      await runGit(myPerry, ["merge", "--no-edit", "origin/branch-phone"], env);
+      await runGit(myPerry, ["merge", "--no-edit", "origin/branch-laptop"], env);
+
+      const compactRes = JSON.parse(
+        (
+          await runNodeCli(
+            vendoredBundle,
+            ["vault", "compact", "--min-revisions", "2", "--workspace", myPerry, "--json"],
+            { cwd: myPerry, env }
+          )
+        ).stdout
+      ) as { compactedRecords: number; removedFiles: number };
+      assert.ok(compactRes.compactedRecords >= 1);
+      assert.ok(compactRes.removedFiles >= 1);
+
+      const mergedWatcher = JSON.parse(
+        (
+          await runNodeCli(
+            vendoredBundle,
+            ["watchers", "get", watcherId, "--workspace", myPerry, "--json"],
+            { cwd: myPerry, env }
+          )
+        ).stdout
+      ) as {
+        state: {
+          seen_hashes: string[];
+          acked_deferred_hashes: string[];
+          deferred_alerts: Array<{ item_hash: string }>;
+        };
+      };
+      for (const expectedHash of [
+        seedHash,
+        hashWatcherItemKey("calendar", phoneKey),
+        hashWatcherItemKey("calendar", laptopKey),
+      ]) {
+        assert.ok(mergedWatcher.state.seen_hashes.includes(expectedHash));
+      }
+      assert.ok(mergedWatcher.state.acked_deferred_hashes.includes(ackAlertHash));
+      const mergedAlertHashes = mergedWatcher.state.deferred_alerts.map((a) => a.item_hash);
+      assert.equal(mergedAlertHashes.includes(ackAlertHash), false);
+      assert.ok(mergedAlertHashes.includes(keepPhoneAlertHash));
+      assert.ok(mergedAlertHashes.includes(keepLaptopAlertHash));
+
+      for (const file of await collectEncFiles(path.join(myPerry, "vault"))) {
+        const raw = (await readFile(file)).toString("latin1");
+        for (const secretKey of [
+          seedKeyRaw,
+          phoneKey,
+          laptopKey,
+          ackAlertKey,
+          keepPhoneAlertKey,
+          keepLaptopAlertKey,
+        ]) {
+          assert.equal(raw.includes(secretKey), false, `Plaintext key leaked in ${file}`);
+        }
+      }
+
+      // 4. Isolated perry mcp --watcher-mode via vendored bundle stdio process.
+      const watcherMcp = new StdioMcpClient(vendoredBundle, myPerry, env, ["--watcher-mode"]);
+      try {
+        const initRpc = await watcherMcp.request("initialize", {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "watcher-e2e", version: "1.0.0" },
+        });
+        assert.equal(initRpc.error, undefined);
+        watcherMcp.notify("notifications/initialized");
+
+        for (const call of [
+          { name: "perry_watchers", arguments: { action: "list" } },
+          { name: "perry_watchers", arguments: { action: "get", id: watcherId } },
+          { name: "perry_watchers", arguments: { action: "due", platform: "codex" } },
+          { name: "perry_watchers", arguments: { action: "render_setup", platform: "codex" } },
+          { name: "perry_watchers", arguments: { action: "can_auto_act", id: watcherId } },
+          {
+            name: "perry_watchers",
+            arguments: { action: "record_check", id: watcherId, status: "ok_silent" },
+          },
+          {
+            name: "perry_watchers",
+            arguments: {
+              action: "ack_deferred",
+              id: watcherId,
+              item_hashes: [ackAlertHash],
+            },
+          },
+        ]) {
+          const res = await watcherMcp.request("tools/call", call);
+          assert.equal(
+            (res.result as { isError?: boolean }).isError,
+            false,
+            `Expected watcher-mode to allow ${call.name}(${String(call.arguments.action)})`
+          );
+        }
+
+        for (const blockedCall of [
+          {
+            name: "perry_watchers",
+            arguments: {
+              action: "upsert",
+              title: "Injected watcher",
+              source_kind: "web",
+              condition: "anything",
+            },
+          },
+          { name: "perry_watchers", arguments: { action: "delete", id: watcherId } },
+          {
+            name: "perry_memory",
+            arguments: {
+              action: "upsert",
+              topic: "injection",
+              content: "malicious fact",
+            },
+          },
+        ]) {
+          const res = await watcherMcp.request("tools/call", blockedCall);
+          assert.equal(
+            (res.result as { isError?: boolean }).isError,
+            true,
+            `Expected watcher-mode to block ${blockedCall.name}(${String(blockedCall.arguments.action)})`
+          );
+        }
+      } finally {
+        assert.equal(await watcherMcp.close(), 0);
+      }
+
+      // 5. auto_act approval, payments ban, single-use 120s grant, and immutable audit trail.
+      const autoWatcherId = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+      const mcp = new StdioMcpClient(vendoredBundle, myPerry, env);
+      try {
+        const initRpc = await mcp.request("initialize", {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "interactive-e2e", version: "1.0.0" },
+        });
+        assert.equal(initRpc.error, undefined);
+        mcp.notify("notifications/initialized");
+
+        const paymentsRpc = await mcp.request("tools/call", {
+          name: "perry_watchers",
+          arguments: {
+            action: "upsert",
+            title: "Forbidden payments auto-act",
+            source_kind: "email",
+            condition: "New invoice",
+            action_mode: "auto_act",
+            confirmed_auto_act: true,
+            auto_action: {
+              category: "payments",
+              instruction: "Pay invoice",
+              target_scope: "Primary account",
+              allowed_tools: ["stripe_charge"],
+            },
+          },
+        });
+        assert.equal((paymentsRpc.result as { isError?: boolean }).isError, true);
+
+        const autoUpsertRpc = await mcp.request("tools/call", {
+          name: "perry_watchers",
+          arguments: {
+            action: "upsert",
+            id: autoWatcherId,
+            title: "Calendar copy auto-act",
+            source_kind: "email",
+            condition: "Confirmed dentist booking email",
+            action_mode: "auto_act",
+            confirmed_auto_act: true,
+            auto_action: {
+              category: "calendar_write",
+              instruction: "Create calendar event from booking",
+              target_scope: "Personal Google Calendar",
+              allowed_tools: ["google_calendar_create_event"],
+              max_actions_per_hour: 3,
+              notify_on_action: true,
+            },
+          },
+        });
+        assert.equal((autoUpsertRpc.result as { isError?: boolean }).isError, false);
+
+        const canActRpc = await mcp.request("tools/call", {
+          name: "perry_watchers",
+          arguments: { action: "can_auto_act", id: autoWatcherId },
+        });
+        assert.equal((canActRpc.result as { isError?: boolean }).isError, false);
+        const canActPayload = JSON.parse(
+          (canActRpc.result as { content: Array<{ text: string }> }).content[0].text
+        ) as { allowed: boolean; category: string; grant_expires_at?: string };
+        assert.equal(canActPayload.allowed, true);
+        assert.equal(canActPayload.category, "calendar_write");
+        assert.ok(typeof canActPayload.grant_expires_at === "string");
+        const ttlDeltaMs = Date.parse(canActPayload.grant_expires_at) - Date.now();
+        assert.ok(ttlDeltaMs > 0 && ttlDeltaMs <= 125_000);
+
+        const hookPayload = JSON.stringify({ tool_name: "google_calendar_create_event" });
+        const hookFirst = await runNodeCliWithStdin(
+          vendoredBundle,
+          ["hook", "pre-tool-use", "--workspace", myPerry],
+          hookPayload,
+          { cwd: myPerry, env }
+        );
+        assert.equal(hookFirst.code, 0);
+        const firstDecision = JSON.parse(hookFirst.stdout) as {
+          hookSpecificOutput: {
+            permissionDecision: string;
+            permissionDecisionReason?: string;
+          };
+        };
+        assert.equal(firstDecision.hookSpecificOutput.permissionDecision, "allow");
+        assert.equal(
+          firstDecision.hookSpecificOutput.permissionDecisionReason,
+          `watcher_auto_act:${autoWatcherId}`
+        );
+
+        const hookSecond = await runNodeCliWithStdin(
+          vendoredBundle,
+          ["hook", "pre-tool-use", "--workspace", myPerry],
+          hookPayload,
+          { cwd: myPerry, env }
+        );
+        assert.equal(hookSecond.code, 0);
+        const secondDecision = JSON.parse(hookSecond.stdout) as {
+          hookSpecificOutput: { permissionDecision: string };
+        };
+        assert.equal(secondDecision.hookSpecificOutput.permissionDecision, "ask");
+
+        const executedRpc = await mcp.request("tools/call", {
+          name: "perry_watchers",
+          arguments: {
+            action: "record_check",
+            id: autoWatcherId,
+            status: "auto_acted",
+            executed_actions: [
+              {
+                status: "executed",
+                target: "Personal Google Calendar",
+                preview: "Created dentist appointment",
+                item_key: "CAL_ITEM_7777",
+              },
+            ],
+          },
+        });
+        assert.equal((executedRpc.result as { isError?: boolean }).isError, false);
+
+        const auditRpc = await mcp.request("tools/call", {
+          name: "perry_approvals",
+          arguments: { action: "audit_log", limit: 10 },
+        });
+        assert.equal((auditRpc.result as { isError?: boolean }).isError, false);
+        const auditEntries = JSON.parse(
+          (auditRpc.result as { content: Array<{ text: string }> }).content[0].text
+        ) as Array<{
+          status: string;
+          category: string;
+          action: string;
+          target?: string;
+          preview: string;
+        }>;
+        assert.ok(
+          auditEntries.some(
+            (entry) =>
+              entry.status === "executed" &&
+              entry.category === "calendar_write" &&
+              entry.action === `watcher_auto_act:${autoWatcherId}` &&
+              entry.target === "Personal Google Calendar" &&
+              entry.preview === "Created dentist appointment"
+          )
+        );
+      } finally {
+        assert.equal(await mcp.close(), 0);
+      }
+
+      // 6. runRitual("reminders") flushes deferred watcher alerts outside quiet hours using mock notify.
+      const keyBuf = parseMasterKey(key);
+      try {
+        const store = new VaultStore(path.join(myPerry, "vault"), keyBuf);
+        const trust = new TrustManager(store);
+        const delivered: Array<{ title: string; body: string }> = [];
+        const flushNow = new Date("2026-12-22T12:00:00Z");
+        const mockNotify = async (title: string, body: string) => {
+          delivered.push({ title, body });
+          return { sent: true };
+        };
+
+        const flushRun = await runRitual(store, trust, "reminders", {
+          now: flushNow,
+          notify: mockNotify,
+        });
+        assert.equal(flushRun.status, "sent");
+        assert.equal(delivered.length, 2);
+        assert.ok(delivered.some((m) => m.title.includes("Phone alert to keep")));
+        assert.ok(delivered.some((m) => m.title.includes("Laptop alert to keep")));
+        assert.equal(
+          delivered.some((m) => m.title.includes("Acked phone alert") || m.title.includes("Stale laptop")),
+          false
+        );
+
+        const secondRun = await runRitual(store, trust, "reminders", {
+          now: flushNow,
+          notify: mockNotify,
+        });
+        assert.equal(secondRun.status, "skipped_empty");
+        assert.equal(delivered.length, 2);
+      } finally {
+        keyBuf.fill(0);
+      }
+
+      const afterFlushWatcher = JSON.parse(
+        (
+          await runNodeCli(
+            vendoredBundle,
+            ["watchers", "get", watcherId, "--workspace", myPerry, "--json"],
+            { cwd: myPerry, env }
+          )
+        ).stdout
+      ) as { state: { deferred_alerts: unknown[] } };
+      assert.equal(afterFlushWatcher.state.deferred_alerts.length, 0);
+    } finally {
+      if (prevXdgRuntimeDir === undefined) {
+        delete process.env.XDG_RUNTIME_DIR;
+      } else {
+        process.env.XDG_RUNTIME_DIR = prevXdgRuntimeDir;
+      }
+      if (prevLocalAppData === undefined) {
+        delete process.env.LOCALAPPDATA;
+      } else {
+        process.env.LOCALAPPDATA = prevLocalAppData;
+      }
       await rm(tmpRoot, { recursive: true, force: true });
     }
   });

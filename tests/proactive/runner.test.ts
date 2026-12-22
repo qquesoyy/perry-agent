@@ -1,0 +1,432 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
+import { VaultStore } from "../../src/vault/store.js";
+import { TrustManager } from "../../src/core/trust.js";
+import { DEFAULT_SCHEDULE_CONFIG } from "../../src/core/briefing.js";
+import { isWithinQuietHours, sendOsNotification } from "../../src/proactive/notifier.js";
+import {
+  SAFE_READ_ONLY_PERRY_TOOLS,
+  buildHeadlessAllowlist,
+  runRitual,
+} from "../../src/proactive/runner.js";
+import type { RitualRunData, ScheduleConfig, TaskData } from "../../src/types.js";
+
+async function withTempVault(
+  fn: (ctx: { store: VaultStore; trust: TrustManager }) => Promise<void>
+): Promise<void> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "perry-proactive-test-"));
+  const key = parseMasterKey(generateMasterKey());
+  const store = new VaultStore(path.join(dir, "vault"), key);
+  const trust = new TrustManager(store);
+  try {
+    await fn({ store, trust });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function seedSchedule(store: VaultStore, patch: Partial<ScheduleConfig> = {}): Promise<ScheduleConfig> {
+  const schedule: ScheduleConfig = {
+    ...DEFAULT_SCHEDULE_CONFIG,
+    timezone: "UTC",
+    enabled_rituals: ["morning", "evening", "weekly", "reminders"],
+    approved_background_connectors: [],
+    ...patch,
+  };
+  await store.put("schedule", "default", schedule, { mergeFields: false });
+  return schedule;
+}
+
+test("isWithinQuietHours handles overnight, same-day, equal bounds, and timezones", () => {
+  // Overnight 22:00-08:00 UTC
+  assert.equal(isWithinQuietHours(new Date("2026-12-22T22:00:00Z"), "22:00", "08:00", "UTC"), true);
+  assert.equal(isWithinQuietHours(new Date("2026-12-22T23:30:00Z"), "22:00", "08:00", "UTC"), true);
+  assert.equal(isWithinQuietHours(new Date("2026-12-22T00:00:00Z"), "22:00", "08:00", "UTC"), true);
+  assert.equal(isWithinQuietHours(new Date("2026-12-22T07:59:00Z"), "22:00", "08:00", "UTC"), true);
+  assert.equal(isWithinQuietHours(new Date("2026-12-22T08:00:00Z"), "22:00", "08:00", "UTC"), false);
+  assert.equal(isWithinQuietHours(new Date("2026-12-22T14:00:00Z"), "22:00", "08:00", "UTC"), false);
+  assert.equal(isWithinQuietHours(new Date("2026-12-22T21:59:00Z"), "22:00", "08:00", "UTC"), false);
+
+  // Same-day 13:00-15:00 UTC
+  assert.equal(isWithinQuietHours(new Date("2026-12-22T12:59:00Z"), "13:00", "15:00", "UTC"), false);
+  assert.equal(isWithinQuietHours(new Date("2026-12-22T13:00:00Z"), "13:00", "15:00", "UTC"), true);
+  assert.equal(isWithinQuietHours(new Date("2026-12-22T14:59:00Z"), "13:00", "15:00", "UTC"), true);
+  assert.equal(isWithinQuietHours(new Date("2026-12-22T15:00:00Z"), "13:00", "15:00", "UTC"), false);
+
+  // Equal window disables quiet hours
+  assert.equal(isWithinQuietHours(new Date("2026-12-22T00:00:00Z"), "00:00", "00:00", "UTC"), false);
+
+  // Explicit timezone conversion: 14:00Z is 23:00 in Asia/Tokyo (UTC+9)
+  assert.equal(isWithinQuietHours(new Date("2026-12-22T14:00:00Z"), "22:00", "08:00", "Asia/Tokyo"), true);
+  assert.equal(isWithinQuietHours(new Date("2026-12-22T14:00:00Z"), "22:00", "08:00", "UTC"), false);
+});
+
+test("sendOsNotification enforces quiet hours, rate limit, and sanitization", async () => {
+  const schedule: ScheduleConfig = {
+    ...DEFAULT_SCHEDULE_CONFIG,
+    timezone: "UTC",
+    quiet_hours_start: "22:00",
+    quiet_hours_end: "08:00",
+    max_notifications_per_hour: 2,
+  };
+
+  const delivered: Array<{ title: string; body: string }> = [];
+  const transport = async (title: string, body: string): Promise<void> => {
+    delivered.push({ title, body });
+  };
+
+  // Quiet hours blocks push
+  const quietRes = await sendOsNotification("Morning", "Plan ready", {
+    schedule,
+    now: new Date("2026-12-22T23:15:00Z"),
+    transport,
+  });
+  assert.deepEqual(quietRes, { sent: false, reason: "quiet_hours" });
+  assert.equal(delivered.length, 0);
+
+  // Rate limit blocks push when recentSentTimestampsMs hits cap within 1h
+  const now = new Date("2026-12-22T10:00:00Z");
+  const recentFull = [now.getTime() - 10 * 60_000, now.getTime() - 59 * 60_000];
+  const rateRes = await sendOsNotification("Morning", "Plan ready", {
+    schedule,
+    now,
+    transport,
+    recentSentTimestampsMs: recentFull,
+  });
+  assert.deepEqual(rateRes, { sent: false, reason: "rate_limited" });
+  assert.equal(delivered.length, 0);
+  assert.equal(recentFull.length, 2);
+
+  // Entries older than 1h and future entries do not count toward limit
+  const recentAllowed = [now.getTime() - 61 * 60_000, now.getTime() - 5 * 60_000, now.getTime() + 60_000];
+  const dirtyTitle = `Perry\u0000\n\tPlan ${"A".repeat(200)}`;
+  const dirtyBody = `Line1\u0007\nLine2 ${"B".repeat(700)}`;
+  const okRes = await sendOsNotification(dirtyTitle, dirtyBody, {
+    schedule,
+    now,
+    transport,
+    recentSentTimestampsMs: recentAllowed,
+  });
+  assert.deepEqual(okRes, { sent: true });
+  assert.equal(delivered.length, 1);
+  assert.equal(recentAllowed.length, 3);
+  assert.equal(/[\u0000-\u001F\u007F]/.test(delivered[0].title), false);
+  assert.ok(delivered[0].title.length <= 120);
+  assert.equal(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(delivered[0].body), false);
+  assert.ok(delivered[0].body.length <= 500);
+
+  // max_notifications_per_hour === 0 blocks immediately
+  const zeroCapRes = await sendOsNotification("Hi", "Body", {
+    schedule: { ...schedule, max_notifications_per_hour: 0 },
+    now,
+    transport,
+  });
+  assert.deepEqual(zeroCapRes, { sent: false, reason: "rate_limited" });
+  assert.equal(delivered.length, 1);
+});
+
+test("buildHeadlessAllowlist filters wildcards and unsafe write/send/delete/pay tools", () => {
+  const allowlist = buildHeadlessAllowlist([
+    "*",
+    "mcp(*)",
+    "gmail_list_messages",
+    "mcp__google_calendar__get_events",
+    "gmail_send",
+    "gmailSendMessage",
+    "calendar_write",
+    "calendar_create_event",
+    "files_delete",
+    "stripe_pay",
+    "cmd_execute",
+    "web_submit",
+    "trust_loosen",
+    "perry_notify",
+    "perry_transcripts",
+    "perry_custom_unknown",
+    "mail:remove",
+    "gmail_list_messages",
+    "bad tool name",
+  ]);
+
+  for (const safe of SAFE_READ_ONLY_PERRY_TOOLS) {
+    assert.ok(allowlist.includes(safe), `Expected safe tool ${safe}`);
+  }
+  assert.ok(allowlist.includes("gmail_list_messages"));
+  assert.ok(allowlist.includes("mcp__google_calendar__get_events"));
+  assert.equal(
+    allowlist.filter((t) => t === "gmail_list_messages").length,
+    1
+  );
+
+  for (const forbidden of [
+    "*",
+    "mcp(*)",
+    "gmail_send",
+    "gmailSendMessage",
+    "calendar_write",
+    "calendar_create_event",
+    "files_delete",
+    "stripe_pay",
+    "cmd_execute",
+    "web_submit",
+    "trust_loosen",
+    "perry_notify",
+    "perry_transcripts",
+    "perry_custom_unknown",
+    "mail:remove",
+    "bad tool name",
+  ]) {
+    assert.equal(allowlist.includes(forbidden), false, `Forbidden tool leaked: ${forbidden}`);
+  }
+});
+
+test("runRitual deduplicates per (ritual_type, local_date), including sidecar and deadline/reminders alias", async () => {
+  await withTempVault(async ({ store, trust }) => {
+    await seedSchedule(store);
+    const now = new Date("2026-12-22T09:00:00Z");
+    const sentMessages: Array<{ title: string; body: string }> = [];
+    const notify = async (title: string, body: string) => {
+      sentMessages.push({ title, body });
+      return { sent: true };
+    };
+
+    const first = await runRitual(store, trust, "morning", { now, notify });
+    assert.equal(first.status, "sent");
+    assert.ok(first.summary && first.summary.length > 0);
+    assert.equal(sentMessages.length, 1);
+
+    const second = await runRitual(store, trust, "morning", { now, notify });
+    assert.equal(second.status, "skipped_duplicate");
+    assert.equal(sentMessages.length, 1);
+
+    // Pre-existing sidecar ritual_run for evening blocks duplicate evening push
+    await store.put<RitualRunData>(
+      "ritual_run",
+      "sidecar-evening-1",
+      {
+        ritual_type: "evening",
+        local_date: "2026-12-22",
+        status: "completed",
+        summary: "Sidecar ran evening check-in",
+        delivered_via: "antigravity_sidecar",
+        ran_at: "2026-12-22T20:30:00Z",
+      },
+      { mergeFields: false }
+    );
+    const eveningDup = await runRitual(store, trust, "evening", {
+      now: new Date("2026-12-22T20:35:00Z"),
+      notify,
+    });
+    assert.equal(eveningDup.status, "skipped_duplicate");
+    assert.equal(sentMessages.length, 1);
+
+    // Failed run does NOT block retry
+    await store.put<RitualRunData>(
+      "ritual_run",
+      "failed-weekly-1",
+      {
+        ritual_type: "weekly",
+        local_date: "2026-12-22",
+        status: "failed",
+        ran_at: "2026-12-22T18:00:00Z",
+      },
+      { mergeFields: false }
+    );
+    const weeklyRetry = await runRitual(store, trust, "weekly", {
+      now: new Date("2026-12-22T18:05:00Z"),
+      notify,
+    });
+    assert.equal(weeklyRetry.status, "sent");
+    assert.equal(sentMessages.length, 2);
+
+    // Next local date runs cleanly again
+    const nextDay = await runRitual(store, trust, "morning", {
+      now: new Date("2026-12-23T09:00:00Z"),
+      notify,
+    });
+    assert.equal(nextDay.status, "sent");
+    assert.equal(sentMessages.length, 3);
+
+    // reminders/deadline deduplicate consistently against each other
+    await store.put<TaskData>(
+      "task",
+      "task-due-1",
+      {
+        title: "Pay taxes",
+        status: "open",
+        priority: "urgent",
+        due_at: "2026-12-22T12:00:00Z",
+      },
+      { mergeFields: false }
+    );
+    const deadlineRun = await runRitual(store, trust, "deadline", { now, notify });
+    assert.equal(deadlineRun.status, "sent");
+    const remindersDup = await runRitual(store, trust, "reminders", { now, notify });
+    assert.equal(remindersDup.status, "skipped_duplicate");
+  });
+});
+
+test("runRitual enforces silence rule for empty reminders and fires when due items or approvals appear", async () => {
+  await withTempVault(async ({ store, trust }) => {
+    await seedSchedule(store);
+    // Add a non-urgent future task and a completed task — neither should trigger reminders
+    await store.put<TaskData>(
+      "task",
+      "task-future",
+      {
+        title: "Buy summer tickets",
+        status: "open",
+        priority: "normal",
+        due_at: "2027-06-01T10:00:00Z",
+      },
+      { mergeFields: false }
+    );
+    await store.put<TaskData>(
+      "task",
+      "task-done",
+      {
+        title: "Old urgent task",
+        status: "completed",
+        priority: "urgent",
+        due_at: "2026-12-20T10:00:00Z",
+        completed_at: "2026-12-20T11:00:00Z",
+      },
+      { mergeFields: false }
+    );
+
+    const sent: string[] = [];
+    let headlessCalled = false;
+    const now = new Date("2026-12-22T11:00:00Z");
+
+    const emptyRes = await runRitual(store, trust, "reminders", {
+      now,
+      activeEngine: "claude",
+      invokeHeadless: async () => {
+        headlessCalled = true;
+        return "should not run";
+      },
+      notify: async (_t, body) => {
+        sent.push(body);
+        return { sent: true };
+      },
+    });
+    assert.deepEqual(emptyRes, { status: "skipped_empty" });
+    assert.equal(sent.length, 0);
+    assert.equal(headlessCalled, false);
+
+    // Adding a pending approval later the same day triggers reminders
+    await trust.requestApproval({
+      category: "comms_send",
+      action: "send_email",
+      preview: "Send status update to Alice",
+    });
+
+    const reminderRes = await runRitual(store, trust, "reminders", {
+      now: new Date("2026-12-22T12:00:00Z"),
+      notify: async (_t, body) => {
+        sent.push(body);
+        return { sent: true };
+      },
+    });
+    assert.equal(reminderRes.status, "sent");
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /pending approval/i);
+  });
+});
+
+test("runRitual passes only read-only allowlist to invokeHeadless and falls back deterministically on quota error", async () => {
+  await withTempVault(async ({ store, trust }) => {
+    await seedSchedule(store, {
+      approved_background_connectors: [
+        "mcp(*)",
+        "gmail_send",
+        "calendar_list_events",
+      ],
+    });
+    await store.put<TaskData>(
+      "task",
+      "task-urgent-1",
+      {
+        title: "Renew passport",
+        status: "open",
+        priority: "urgent",
+        due_at: "2026-12-22T10:00:00Z",
+      },
+      { mergeFields: false }
+    );
+
+    const now = new Date("2026-12-22T09:00:00Z");
+    let receivedAllowlist: string[] = [];
+    const sent: Array<{ title: string; body: string }> = [];
+
+    // Fallback on quota exceeded
+    const fallbackRes = await runRitual(store, trust, "morning", {
+      now,
+      activeEngine: "claude",
+      invokeHeadless: async ({ allowlist }) => {
+        receivedAllowlist = allowlist;
+        throw new Error("quota exceeded");
+      },
+      notify: async (title, body) => {
+        sent.push({ title, body });
+        return { sent: true };
+      },
+    });
+
+    assert.equal(fallbackRes.status, "fallback_sent");
+    assert.ok(fallbackRes.summary);
+    assert.match(fallbackRes.summary, /Renew passport/);
+    assert.match(fallbackRes.summary, /Antigravity|Codex|Claude/i);
+    assert.equal(sent.length, 1);
+    assert.equal(receivedAllowlist.includes("calendar_list_events"), true);
+    assert.equal(receivedAllowlist.includes("mcp(*)"), false);
+    assert.equal(receivedAllowlist.includes("gmail_send"), false);
+    assert.equal(receivedAllowlist.includes("perry_notify"), false);
+    for (const safe of SAFE_READ_ONLY_PERRY_TOOLS) {
+      assert.equal(receivedAllowlist.includes(safe), true);
+    }
+
+    const runs = await store.list<RitualRunData>("ritual_run");
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].data.fallback_used, true);
+    assert.equal(runs[0].data.status, "completed");
+
+    // Successful headless invocation next day
+    const okRes = await runRitual(store, trust, "morning", {
+      now: new Date("2026-12-23T09:00:00Z"),
+      activeEngine: "codex",
+      approvedReadOnlyTools: ["*", "outlook_read_inbox", "outlook_delete_mail"],
+      invokeHeadless: async ({ allowlist }) => {
+        receivedAllowlist = allowlist;
+        return "Morning AI plan: focus on Renew passport.";
+      },
+      notify: async (title, body) => {
+        sent.push({ title, body });
+        return { sent: true };
+      },
+    });
+    assert.equal(okRes.status, "sent");
+    assert.equal(okRes.summary, "Morning AI plan: focus on Renew passport.");
+    assert.equal(receivedAllowlist.includes("outlook_read_inbox"), true);
+    assert.equal(receivedAllowlist.includes("*"), false);
+    assert.equal(receivedAllowlist.includes("outlook_delete_mail"), false);
+
+    // activeEngine: "deterministic" skips invokeHeadless even if passed
+    let skippedCall = false;
+    const detRes = await runRitual(store, trust, "evening", {
+      now: new Date("2026-12-23T20:30:00Z"),
+      activeEngine: "deterministic",
+      invokeHeadless: async () => {
+        skippedCall = true;
+        return "never";
+      },
+      notify: async () => ({ sent: true }),
+    });
+    assert.equal(detRes.status, "sent");
+    assert.equal(skippedCall, false);
+  });
+});

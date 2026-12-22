@@ -1,0 +1,430 @@
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import type { RitualType, ScheduleConfig } from "../types.js";
+import type { VaultStore } from "../vault/store.js";
+import {
+  buildHeadlessAllowlist,
+  canonicalRitualType,
+  readScheduleConfig,
+  type CanonicalRitualType,
+} from "./runner.js";
+
+const execFileAsync = promisify(execFile);
+
+const HH_MM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
+const SAFE_TIMEZONE_REGEX = /^[A-Za-z0-9_+\-/]+$/;
+const WEEKDAYS_SYSTEMD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const WEEKDAYS_WIN = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"] as const;
+
+interface ParsedTime {
+  hour: number;
+  minute: number;
+  text: string;
+}
+
+function parseTime(value: string, label: string): ParsedTime {
+  if (typeof value !== "string" || !HH_MM_REGEX.test(value)) {
+    throw new Error(`Invalid ${label}: "${String(value)}" (expected HH:MM)`);
+  }
+  const [hourStr, minStr] = value.split(":");
+  return { hour: Number(hourStr), minute: Number(minStr), text: value };
+}
+
+function assertValidWeeklyDay(day: number): number {
+  if (!Number.isInteger(day) || day < 0 || day > 6) {
+    throw new Error(`Invalid weekly_day: "${String(day)}" (expected integer 0..6)`);
+  }
+  return day;
+}
+
+function assertValidTimezone(timezone: string): string {
+  if (
+    typeof timezone !== "string" ||
+    timezone.length === 0 ||
+    !SAFE_TIMEZONE_REGEX.test(timezone)
+  ) {
+    throw new Error(`Invalid timezone: "${String(timezone)}"`);
+  }
+  // Reject unknown zone identifiers using Intl.
+  new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+  return timezone;
+}
+
+function assertSafePerryBin(perryBin: string): string {
+  if (
+    typeof perryBin !== "string" ||
+    perryBin.trim().length === 0 ||
+    /[\0\r\n]/.test(perryBin)
+  ) {
+    throw new Error("Invalid perryBin: must be non-empty without control characters");
+  }
+  return perryBin;
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function escapeSystemdArg(value: string): string {
+  return value
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/%/g, "%%")
+    .replace(/\$/g, () => "$$");
+}
+
+function assertInsideDir(baseDir: string, targetPath: string): void {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+  if (
+    resolvedTarget !== resolvedBase &&
+    !resolvedTarget.startsWith(resolvedBase + path.sep)
+  ) {
+    throw new Error("Scheduled artifact path escapes configRoot");
+  }
+}
+
+async function writeFileAtomic(targetPath: string, content: string): Promise<void> {
+  await mkdir(path.dirname(targetPath), { recursive: true });
+  const rand = randomBytes(4).toString("hex");
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${rand}`;
+  let fh: FileHandle | undefined;
+  try {
+    fh = await open(tmpPath, "w", 0o644);
+    await fh.writeFile(content, "utf8");
+    await fh.sync();
+    await fh.close();
+    fh = undefined;
+    await rename(tmpPath, targetPath);
+  } catch (err) {
+    if (fh) {
+      await fh.close().catch(() => {});
+    }
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+function resolveRitualTime(
+  ritual: CanonicalRitualType,
+  schedule: ScheduleConfig
+): { kind: "daily"; time: ParsedTime } | { kind: "weekly"; weekday: number; time: ParsedTime } | { kind: "hourly" } {
+  switch (ritual) {
+    case "morning":
+      return { kind: "daily", time: parseTime(schedule.morning_time, "morning_time") };
+    case "evening":
+      return { kind: "daily", time: parseTime(schedule.evening_time, "evening_time") };
+    case "weekly":
+      return {
+        kind: "weekly",
+        weekday: assertValidWeeklyDay(schedule.weekly_day),
+        time: parseTime(schedule.weekly_time, "weekly_time"),
+      };
+    case "reminders":
+      return { kind: "hourly" };
+  }
+}
+
+export function generateLaunchdPlist(
+  ritual: RitualType,
+  schedule: ScheduleConfig,
+  perryBin: string
+): string {
+  const canonical = canonicalRitualType(ritual);
+  const bin = assertSafePerryBin(perryBin);
+  const spec = resolveRitualTime(canonical, schedule);
+
+  const calendarLines: string[] = [];
+  if (spec.kind === "daily") {
+    calendarLines.push(
+      `    <key>Hour</key>`,
+      `    <integer>${spec.time.hour}</integer>`,
+      `    <key>Minute</key>`,
+      `    <integer>${spec.time.minute}</integer>`
+    );
+  } else if (spec.kind === "weekly") {
+    calendarLines.push(
+      `    <key>Weekday</key>`,
+      `    <integer>${spec.weekday}</integer>`,
+      `    <key>Hour</key>`,
+      `    <integer>${spec.time.hour}</integer>`,
+      `    <key>Minute</key>`,
+      `    <integer>${spec.time.minute}</integer>`
+    );
+  } else {
+    calendarLines.push(`    <key>Minute</key>`, `    <integer>0</integer>`);
+  }
+
+  return [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">`,
+    `<plist version="1.0">`,
+    `<dict>`,
+    `  <key>Label</key>`,
+    `  <string>io.perry-agent.${escapeXml(canonical)}</string>`,
+    `  <key>ProgramArguments</key>`,
+    `  <array>`,
+    `    <string>${escapeXml(bin)}</string>`,
+    `    <string>run-ritual</string>`,
+    `    <string>${escapeXml(canonical)}</string>`,
+    `  </array>`,
+    `  <key>StartCalendarInterval</key>`,
+    `  <dict>`,
+    ...calendarLines,
+    `  </dict>`,
+    `  <key>RunAtLoad</key>`,
+    `  <false/>`,
+    `  <key>ProcessType</key>`,
+    `  <string>Background</string>`,
+    `</dict>`,
+    `</plist>`,
+    "",
+  ].join("\n");
+}
+
+export function generateSystemdUnits(
+  ritual: RitualType,
+  schedule: ScheduleConfig,
+  perryBin: string
+): { service: string; timer: string } {
+  const canonical = canonicalRitualType(ritual);
+  const bin = assertSafePerryBin(perryBin);
+  const spec = resolveRitualTime(canonical, schedule);
+
+  let onCalendar: string;
+  if (spec.kind === "daily") {
+    onCalendar = `*-*-* ${spec.time.text}:00`;
+  } else if (spec.kind === "weekly") {
+    onCalendar = `${WEEKDAYS_SYSTEMD[spec.weekday]} *-*-* ${spec.time.text}:00`;
+  } else {
+    onCalendar = "hourly";
+  }
+
+  const service = [
+    "[Unit]",
+    `Description=Perry Agent ${canonical} ritual`,
+    "",
+    "[Service]",
+    "Type=oneshot",
+    `ExecStart="${escapeSystemdArg(bin)}" run-ritual ${canonical}`,
+    "",
+  ].join("\n");
+
+  const timer = [
+    "[Unit]",
+    `Description=Perry Agent ${canonical} ritual timer`,
+    "",
+    "[Timer]",
+    `OnCalendar=${onCalendar}`,
+    "Persistent=true",
+    "",
+    "[Install]",
+    "WantedBy=timers.target",
+    "",
+  ].join("\n");
+
+  return { service, timer };
+}
+
+export function generateWindowsSchtasksArgs(
+  ritual: RitualType,
+  schedule: ScheduleConfig,
+  perryBin: string
+): string[] {
+  const canonical = canonicalRitualType(ritual);
+  const bin = assertSafePerryBin(perryBin);
+  if (bin.includes('"')) {
+    throw new Error("Invalid perryBin for Windows schtasks: double quotes are forbidden");
+  }
+  const spec = resolveRitualTime(canonical, schedule);
+
+  const base = [
+    "/Create",
+    "/F",
+    "/TN",
+    `PerryAgent\\${canonical}`,
+    "/TR",
+    `"${bin}" run-ritual ${canonical}`,
+  ];
+
+  if (spec.kind === "daily") {
+    return [...base, "/SC", "DAILY", "/ST", spec.time.text];
+  }
+  if (spec.kind === "weekly") {
+    return [...base, "/SC", "WEEKLY", "/D", WEEKDAYS_WIN[spec.weekday], "/ST", spec.time.text];
+  }
+  return [...base, "/SC", "HOURLY", "/MO", "1"];
+}
+
+export function generateAntigravitySidecar(
+  ritual: RitualType,
+  schedule: ScheduleConfig,
+  timezone: string
+): Record<string, unknown> {
+  const canonical = canonicalRitualType(ritual);
+  const tz = assertValidTimezone(timezone);
+  const spec = resolveRitualTime(canonical, schedule);
+
+  let cronExpr: string;
+  if (spec.kind === "daily") {
+    cronExpr = `${spec.time.minute} ${spec.time.hour} * * *`;
+  } else if (spec.kind === "weekly") {
+    cronExpr = `${spec.time.minute} ${spec.time.hour} * * ${spec.weekday}`;
+  } else {
+    cronExpr = "0 * * * *";
+  }
+
+  const accessGrants = buildHeadlessAllowlist(schedule.approved_background_connectors);
+  const prompt = [
+    `Run the Perry "${canonical}" ritual.`,
+    `First check perry_schedule (list_runs) for today's local date in ${tz} to avoid duplicate runs.`,
+    "Use read-only tools only, produce a concise mobile-first summary, and record completion via perry_schedule (record_run).",
+  ].join(" ");
+
+  return {
+    builtin: "schedule",
+    restart_policy: "always",
+    args: [`CRON_TZ=${tz} ${cronExpr}`, "agentapi", "new-conversation", "--", prompt],
+    agent_permissions: {
+      access_grants: accessGrants,
+    },
+  };
+}
+
+function validateScheduleConfig(schedule: ScheduleConfig): string {
+  const tz = assertValidTimezone(schedule.timezone);
+  parseTime(schedule.morning_time, "morning_time");
+  parseTime(schedule.evening_time, "evening_time");
+  parseTime(schedule.weekly_time, "weekly_time");
+  parseTime(schedule.quiet_hours_start, "quiet_hours_start");
+  parseTime(schedule.quiet_hours_end, "quiet_hours_end");
+  assertValidWeeklyDay(schedule.weekly_day);
+  return tz;
+}
+
+export async function applyLocalSchedules(
+  store: VaultStore,
+  opts: {
+    platform: NodeJS.Platform;
+    dryRun?: boolean;
+    configRoot?: string;
+    perryBin?: string;
+  }
+): Promise<{ applied: string[] }> {
+  const { platform } = opts;
+  if (platform !== "darwin" && platform !== "linux" && platform !== "win32") {
+    throw new Error(`Unsupported scheduler platform: ${platform}`);
+  }
+
+  const perryBin = assertSafePerryBin(opts.perryBin ?? "perry");
+  if (platform === "win32" && perryBin.includes('"')) {
+    throw new Error("Invalid perryBin for Windows schtasks: double quotes are forbidden");
+  }
+
+  const schedule = await readScheduleConfig(store);
+  const timezone = validateScheduleConfig(schedule);
+
+  const uniqueRituals: CanonicalRitualType[] = [];
+  const seen = new Set<CanonicalRitualType>();
+  for (const rawRitual of schedule.enabled_rituals) {
+    const canonical = canonicalRitualType(rawRitual);
+    if (!seen.has(canonical)) {
+      seen.add(canonical);
+      uniqueRituals.push(canonical);
+    }
+  }
+
+  const root = opts.configRoot ? path.resolve(opts.configRoot) : os.homedir();
+  const artifacts: Array<{ targetPath: string; content: string }> = [];
+  const schtasksArgsList: string[][] = [];
+
+  for (const ritual of uniqueRituals) {
+    if (platform === "darwin") {
+      artifacts.push({
+        targetPath: path.join(root, "Library", "LaunchAgents", `io.perry-agent.${ritual}.plist`),
+        content: generateLaunchdPlist(ritual, schedule, perryBin),
+      });
+    } else if (platform === "linux") {
+      const units = generateSystemdUnits(ritual, schedule, perryBin);
+      const systemdDir = path.join(root, ".config", "systemd", "user");
+      artifacts.push(
+        {
+          targetPath: path.join(systemdDir, `perry-agent-${ritual}.service`),
+          content: units.service,
+        },
+        {
+          targetPath: path.join(systemdDir, `perry-agent-${ritual}.timer`),
+          content: units.timer,
+        }
+      );
+    } else {
+      const args = generateWindowsSchtasksArgs(ritual, schedule, perryBin);
+      schtasksArgsList.push(args);
+      artifacts.push({
+        targetPath: path.join(root, ".perry-agent", "schedules", `perry-agent-${ritual}.schtasks.json`),
+        content: `${JSON.stringify({ args }, null, 2)}\n`,
+      });
+    }
+
+    // Generate disabled-by-default Antigravity sidecar templates.
+    // NEVER read, create, or modify Antigravity user_config.json.
+    const sidecar = generateAntigravitySidecar(ritual, schedule, timezone);
+    artifacts.push({
+      targetPath: path.join(root, ".gemini", "config", "sidecars", `perry-agent-${ritual}`, "sidecar.json"),
+      content: `${JSON.stringify(sidecar, null, 2)}\n`,
+    });
+  }
+
+  for (const artifact of artifacts) {
+    assertInsideDir(root, artifact.targetPath);
+  }
+
+  const applied = artifacts.map((artifact) => artifact.targetPath);
+  if (opts.dryRun) {
+    return { applied };
+  }
+
+  for (const artifact of artifacts) {
+    await writeFileAtomic(artifact.targetPath, artifact.content);
+  }
+
+  // Only register with the live OS scheduler when writing to the real home dir.
+  if (!opts.configRoot && platform === process.platform) {
+    if (platform === "darwin") {
+      for (const ritual of uniqueRituals) {
+        const plistPath = path.join(
+          root,
+          "Library",
+          "LaunchAgents",
+          `io.perry-agent.${ritual}.plist`
+        );
+        await execFileAsync("launchctl", ["load", "-w", plistPath]);
+      }
+    } else if (platform === "linux") {
+      await execFileAsync("systemctl", ["--user", "daemon-reload"]);
+      for (const ritual of uniqueRituals) {
+        await execFileAsync("systemctl", [
+          "--user",
+          "enable",
+          "--now",
+          `perry-agent-${ritual}.timer`,
+        ]);
+      }
+    } else {
+      for (const args of schtasksArgsList) {
+        await execFileAsync("schtasks", args);
+      }
+    }
+  }
+
+  return { applied };
+}

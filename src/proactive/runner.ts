@@ -1,0 +1,366 @@
+import { randomUUID } from "node:crypto";
+import {
+  DEFAULT_SCHEDULE_CONFIG,
+  buildSessionBriefing,
+  getLocalDateAndTime,
+} from "../core/briefing.js";
+import type { TrustManager } from "../core/trust.js";
+import type {
+  ProfileData,
+  RitualRunData,
+  RitualType,
+  ScheduleConfig,
+  SessionBriefing,
+} from "../types.js";
+import type { VaultStore } from "../vault/store.js";
+import { sendOsNotification, type NotificationResult } from "./notifier.js";
+
+export type CanonicalRitualType = "morning" | "evening" | "weekly" | "reminders";
+
+const VALID_RITUAL_TYPES = new Set<RitualType>([
+  "morning",
+  "evening",
+  "weekly",
+  "reminders",
+  "deadline",
+]);
+
+export const SAFE_READ_ONLY_PERRY_TOOLS: readonly string[] = Object.freeze([
+  "perry_session_briefing",
+  "perry_tasks",
+  "perry_life_tracker",
+  "perry_research",
+  "perry_memory",
+  "perry_comms_snapshot",
+  "perry_approvals",
+  "perry_handoff",
+  "perry_schedule",
+]);
+
+const SAFE_READ_ONLY_PERRY_SET = new Set<string>(SAFE_READ_ONLY_PERRY_TOOLS);
+const SAFE_TOOL_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+
+const FORBIDDEN_TOOL_TOKENS = new Set<string>([
+  "write",
+  "send",
+  "delete",
+  "del",
+  "remove",
+  "rm",
+  "unlink",
+  "purge",
+  "erase",
+  "trash",
+  "destroy",
+  "drop",
+  "pay",
+  "payment",
+  "payments",
+  "charge",
+  "purchase",
+  "buy",
+  "transfer",
+  "refund",
+  "exec",
+  "execute",
+  "shell",
+  "bash",
+  "cmd",
+  "powershell",
+  "terminal",
+  "submit",
+  "post",
+  "put",
+  "patch",
+  "update",
+  "upsert",
+  "create",
+  "insert",
+  "add",
+  "append",
+  "modify",
+  "edit",
+  "set",
+  "reply",
+  "forward",
+  "compose",
+  "loosen",
+  "escalate",
+  "approve",
+  "grant",
+  "revoke",
+  "archive",
+  "forget",
+  "clear",
+  "reset",
+  "sync",
+  "notify",
+  "call",
+  "run",
+  "install",
+  "uninstall",
+  "upload",
+  "move",
+  "rename",
+  "copy",
+  "chmod",
+  "chown",
+]);
+
+const RITUAL_TITLES: Record<CanonicalRitualType, string> = {
+  morning: "Morning plan",
+  evening: "Evening check-in",
+  weekly: "Weekly review",
+  reminders: "Reminders",
+};
+
+export type HeadlessInvoker = (input: {
+  ritual: CanonicalRitualType;
+  prompt: string;
+  allowlist: string[];
+  activeEngine: "claude" | "codex";
+  localDate: string;
+}) => Promise<string>;
+
+export type NotifyFn = (
+  title: string,
+  body: string,
+  opts?: { schedule?: ScheduleConfig; now?: Date }
+) => Promise<NotificationResult>;
+
+export function canonicalRitualType(ritual: RitualType): CanonicalRitualType {
+  if (!VALID_RITUAL_TYPES.has(ritual)) {
+    throw new Error(`Invalid ritual type: ${String(ritual)}`);
+  }
+  return ritual === "deadline" ? "reminders" : ritual;
+}
+
+function splitIdentifierTokens(name: string): string[] {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function isSafeApprovedTool(rawName: string): boolean {
+  if (typeof rawName !== "string") return false;
+  const name = rawName.trim();
+  if (name.length === 0 || name.includes("*") || name.includes("?")) {
+    return false;
+  }
+  if (!SAFE_TOOL_NAME_REGEX.test(name)) {
+    return false;
+  }
+
+  // Only curated SAFE_READ_ONLY_PERRY_TOOLS are permitted from the perry_* namespace.
+  const segments = name.split(/[:/.]|__/).filter(Boolean);
+  const lastSegment = segments[segments.length - 1] ?? name;
+  if (
+    /^perry_/i.test(name) ||
+    /^perry_/i.test(lastSegment)
+  ) {
+    return SAFE_READ_ONLY_PERRY_SET.has(name);
+  }
+
+  const tokens = splitIdentifierTokens(name);
+  if (tokens.length === 0) return false;
+  return !tokens.some((tok) => FORBIDDEN_TOOL_TOKENS.has(tok));
+}
+
+export function buildHeadlessAllowlist(approvedReadOnlyTools?: string[]): string[] {
+  const result = new Set<string>(SAFE_READ_ONLY_PERRY_TOOLS);
+  if (!approvedReadOnlyTools) {
+    return [...result];
+  }
+  for (const raw of approvedReadOnlyTools) {
+    if (isSafeApprovedTool(raw)) {
+      result.add(raw.trim());
+    }
+  }
+  return [...result];
+}
+
+export async function readScheduleConfig(store: VaultStore): Promise<ScheduleConfig> {
+  const byDefault = await store.get<ScheduleConfig>("schedule", "default");
+  const stored = byDefault?.data ?? (await store.list<ScheduleConfig>("schedule"))[0]?.data;
+  return {
+    ...DEFAULT_SCHEDULE_CONFIG,
+    ...(stored ?? {}),
+    enabled_rituals: [
+      ...(stored?.enabled_rituals ?? DEFAULT_SCHEDULE_CONFIG.enabled_rituals),
+    ],
+    approved_background_connectors: [
+      ...(stored?.approved_background_connectors ??
+        DEFAULT_SCHEDULE_CONFIG.approved_background_connectors ??
+        []),
+    ],
+  };
+}
+
+async function readProfileTimezone(store: VaultStore): Promise<string | undefined> {
+  const byDefault = await store.get<ProfileData>("profile", "default");
+  if (byDefault) return byDefault.data.timezone;
+  const list = await store.list<ProfileData>("profile");
+  return list[0]?.data.timezone;
+}
+
+function buildHeadlessPrompt(ritual: CanonicalRitualType, localDate: string): string {
+  return [
+    `Run the ${ritual} ritual for ${localDate} using read-only tools only.`,
+    "Summarize concisely for mobile (short bullets, no wide tables).",
+    "Never send messages, modify external systems, delete files, or loosen trust policies.",
+  ].join(" ");
+}
+
+function formatDeterministicSummary(
+  ritual: CanonicalRitualType,
+  briefing: SessionBriefing,
+  localDate: string,
+  fallbackFrom?: "claude" | "codex"
+): string {
+  const lines: string[] = [];
+
+  if (ritual === "reminders") {
+    if (briefing.pending_approvals.length > 0) {
+      const count = briefing.pending_approvals.length;
+      lines.push(
+        `- ${count} pending approval${count === 1 ? "" : "s"} awaiting confirmation.`
+      );
+    }
+    for (const task of briefing.urgent_tasks) {
+      const tag =
+        task.status === "waiting"
+          ? task.waiting_on
+            ? `waiting on ${task.waiting_on}`
+            : "waiting"
+          : task.priority ?? "due";
+      lines.push(`- ${task.title} (${tag})`);
+    }
+  } else if (briefing.bullets.length > 0) {
+    for (const bullet of briefing.bullets) {
+      lines.push(`- ${bullet}`);
+    }
+  } else {
+    lines.push(`- No urgent items or pending approvals for ${localDate}.`);
+  }
+
+  if (fallbackFrom) {
+    lines.push(
+      `Fallback (${fallbackFrom} unavailable): switch engine between Antigravity, Claude, or Codex.`
+    );
+  }
+
+  return lines.join("\n");
+}
+
+export async function runRitual(
+  store: VaultStore,
+  trust: TrustManager,
+  ritual: RitualType,
+  opts?: {
+    now?: Date;
+    activeEngine?: "claude" | "codex" | "deterministic";
+    approvedReadOnlyTools?: string[];
+    invokeHeadless?: HeadlessInvoker;
+    notify?: NotifyFn;
+  }
+): Promise<{
+  status: "sent" | "skipped_duplicate" | "skipped_empty" | "fallback_sent";
+  summary?: string;
+}> {
+  const canonicalRitual = canonicalRitualType(ritual);
+  const now = opts?.now ?? new Date();
+
+  const [schedule, profileTz, existingRuns] = await Promise.all([
+    readScheduleConfig(store),
+    readProfileTimezone(store),
+    store.list<RitualRunData>("ritual_run"),
+  ]);
+
+  const effectiveTz = profileTz ?? schedule.timezone;
+  const { localDate, timeZone } = getLocalDateAndTime(now, effectiveTz);
+
+  const alreadyRan = existingRuns.some(
+    (env) =>
+      canonicalRitualType(env.data.ritual_type) === canonicalRitual &&
+      env.data.local_date === localDate &&
+      env.data.status !== "failed"
+  );
+  if (alreadyRan) {
+    return { status: "skipped_duplicate" };
+  }
+
+  const briefing = await buildSessionBriefing(store, trust, now);
+
+  if (
+    canonicalRitual === "reminders" &&
+    briefing.urgent_tasks.length === 0 &&
+    briefing.pending_approvals.length === 0
+  ) {
+    return { status: "skipped_empty" };
+  }
+
+  const activeEngine = opts?.activeEngine ?? "deterministic";
+  const allowlist = buildHeadlessAllowlist(
+    opts?.approvedReadOnlyTools ?? schedule.approved_background_connectors
+  );
+
+  let summary: string;
+  let fallbackUsed = false;
+  let resultStatus: "sent" | "fallback_sent" = "sent";
+
+  if (opts?.invokeHeadless && activeEngine !== "deterministic") {
+    try {
+      const response = await opts.invokeHeadless({
+        ritual: canonicalRitual,
+        prompt: buildHeadlessPrompt(canonicalRitual, localDate),
+        allowlist,
+        activeEngine,
+        localDate,
+      });
+      const trimmed = typeof response === "string" ? response.trim() : "";
+      if (trimmed.length === 0) {
+        throw new Error("Empty headless response");
+      }
+      summary = trimmed;
+    } catch {
+      fallbackUsed = true;
+      resultStatus = "fallback_sent";
+      summary = formatDeterministicSummary(
+        canonicalRitual,
+        briefing,
+        localDate,
+        activeEngine
+      );
+    }
+  } else {
+    summary = formatDeterministicSummary(canonicalRitual, briefing, localDate);
+  }
+
+  const title = `${briefing.assistant_name} — ${RITUAL_TITLES[canonicalRitual]} (${localDate})`;
+  const notifyFn = opts?.notify ?? sendOsNotification;
+  const notifyResult = await notifyFn(title, summary, {
+    schedule: { ...schedule, timezone: timeZone },
+    now,
+  });
+
+  const runRecord: RitualRunData = {
+    ritual_type: canonicalRitual,
+    local_date: localDate,
+    status: notifyResult.sent ? "completed" : "skipped",
+    summary,
+    delivered_via: notifyResult.sent
+      ? "os_notification"
+      : (notifyResult.reason ?? "suppressed"),
+    fallback_used: fallbackUsed,
+    ran_at: now.toISOString(),
+  };
+
+  await store.put<RitualRunData>("ritual_run", randomUUID(), runRecord, {
+    mergeFields: false,
+  });
+
+  return { status: resultStatus, summary };
+}

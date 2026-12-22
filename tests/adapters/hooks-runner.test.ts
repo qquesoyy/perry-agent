@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -423,6 +423,8 @@ test("evaluateGuardHook classifies perry_watchers actions strictly", async () =>
         { action, action_mode: " AUTO_ACT " },
         { action, auto_action: { category: "calendar_write" } },
         { action, auto_action: null },
+        { action, confirmed_auto_act: true },
+        { action, confirmed_auto_act: false },
       ]) {
         assert.equal(
           classifyToolCategory("perry_watchers", dangerousInput),
@@ -556,6 +558,113 @@ test("evaluateGuardHook consumes single-use 120s local grant on ask, never overr
       { grantsDir }
     );
     assert.equal(payDeny.decision, "deny");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("evaluateGuardHook never uses grants for perry_* tools, respects allowWatcherGrants: false, category mismatch, auto mode, and I/O errors", async () => {
+  const { dir, trust, cleanup } = await setupTrust();
+  const grantsDir = path.join(dir, "grants");
+  const watcherId = randomUUID();
+  try {
+    // 1. drafts_and_vault grant without allowed_tools must NOT unlock perry_* tools
+    await trust.setPolicyOutOfBand("drafts_and_vault", "ask");
+    const vaultGrant = await issueWatcherGrant({
+      watcherId,
+      category: "drafts_and_vault",
+      grantsDir,
+    });
+    if (process.platform !== "win32") {
+      await chmod(grantsDir, 0o700);
+    }
+
+    for (const [toolName, toolInput] of [
+      ["perry_watchers", { action: "pause" }],
+      ["perry_watchers", { action: "record_check" }],
+      ["perry_memory", { action: "upsert" }],
+      ["perry_trust", { action: "tighten" }],
+      ["mcp__perry-agent__perry_memory", { action: "upsert" }],
+    ] as const) {
+      const res = await evaluateGuardHook(
+        { tool_name: toolName, tool_input: toolInput },
+        trust,
+        { grantsDir }
+      );
+      assert.equal(res.decision, "ask", `expected grant blocked for ${toolName}.${toolInput.action}`);
+    }
+    const afterPerryCalls = await readdir(grantsDir);
+    assert.ok(
+      afterPerryCalls.includes(`grant-${vaultGrant.grant_id}.json`),
+      "drafts_and_vault grant must remain unconsumed after perry_* calls"
+    );
+
+    // 2. allowWatcherGrants: false skips grant consumption
+    const calGrant = await issueWatcherGrant({
+      watcherId,
+      category: "calendar_write",
+      allowedTools: ["create_event"],
+      grantsDir,
+    });
+    const disabledRes = await evaluateGuardHook(
+      { tool_name: "create_event" },
+      trust,
+      { grantsDir, allowWatcherGrants: false }
+    );
+    assert.equal(disabledRes.decision, "ask");
+
+    // 3. Category mismatch leaves grant unconsumed
+    const mismatchRes = await evaluateGuardHook(
+      { tool_name: "send_email" },
+      trust,
+      { grantsDir }
+    );
+    assert.equal(mismatchRes.decision, "ask");
+
+    // 4. Global "auto" returns allow without consuming the grant
+    await trust.setPolicyOutOfBand("calendar_write", "auto");
+    const autoRes = await evaluateGuardHook(
+      { tool_name: "create_event" },
+      trust,
+      { grantsDir }
+    );
+    assert.equal(autoRes.decision, "allow");
+    assert.doesNotMatch(autoRes.reason ?? "", /^watcher_auto_act:/);
+
+    await trust.setPolicyOutOfBand("calendar_write", "ask");
+    const consumedAfterChecks = await evaluateGuardHook(
+      { tool_name: "create_event" },
+      trust,
+      { grantsDir }
+    );
+    assert.equal(consumedAfterChecks.decision, "allow");
+    assert.equal(consumedAfterChecks.reason, `watcher_auto_act:${watcherId}`);
+    assert.equal(
+      (await readdir(grantsDir)).includes(`grant-${calGrant.grant_id}.json`),
+      false
+    );
+
+    // 5. Unexpected I/O error while reading grant file fails closed to "ask" without throwing
+    if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+      const unreadableGrant = await issueWatcherGrant({
+        watcherId,
+        category: "calendar_write",
+        allowedTools: ["create_event"],
+        grantsDir,
+      });
+      const unreadablePath = path.join(grantsDir, `grant-${unreadableGrant.grant_id}.json`);
+      await chmod(unreadablePath, 0o000);
+      try {
+        const ioErrRes = await evaluateGuardHook(
+          { tool_name: "create_event" },
+          trust,
+          { grantsDir }
+        );
+        assert.equal(ioErrRes.decision, "ask");
+      } finally {
+        await chmod(unreadablePath, 0o600);
+      }
+    }
   } finally {
     await cleanup();
   }

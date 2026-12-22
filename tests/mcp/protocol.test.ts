@@ -1031,6 +1031,92 @@ test("StdioMcpServer perry_watchers enforces confirmed_auto_act, bans payments, 
     assert.equal(setNotify.isError, false);
     assert.equal(JSON.parse(setNotify.content[0].text).watcher.action_mode, "notify_only");
 
+    // set_mode rejects auto_act without confirmed_auto_act: true
+    const setModeNoConfirm = await callRaw("perry_watchers", {
+      action: "set_mode",
+      id,
+      action_mode: "auto_act",
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Copy booking to Stability calendar",
+        target_scope: "Stability calendar only",
+      },
+    });
+    assert.equal(setModeNoConfirm.isError, true);
+    assert.match(setModeNoConfirm.content[0].text, /confirmed_auto_act/i);
+
+    // set_mode rejects payments before calling engine even with confirmed_auto_act: true
+    let setModeCalls = 0;
+    const origSetMode = engine.watchers.set_mode;
+    engine.watchers.set_mode = async (...a) => {
+      setModeCalls += 1;
+      return origSetMode(...a);
+    };
+    const setModePayments = await callRaw("perry_watchers", {
+      action: "set_mode",
+      id,
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      auto_action: {
+        category: "payments",
+        instruction: "Pay invoices",
+        target_scope: "All invoices",
+      },
+    });
+    assert.equal(setModePayments.isError, true);
+    assert.match(setModePayments.content[0].text, /payments/i);
+    assert.equal(setModeCalls, 0);
+
+    // Negative tests for invalid nested fields in record_check and item_hashes
+    for (const badArgs of [
+      {
+        action: "record_check",
+        id,
+        status: "auto_acted",
+        executed_actions: [
+          { status: "executed", target: "Stability", preview: "ok", extra: true },
+        ],
+      },
+      {
+        action: "record_check",
+        id,
+        status: "auto_acted",
+        executed_actions: [{ status: "unknown", target: "Stability", preview: "ok" }],
+      },
+      {
+        action: "record_check",
+        id,
+        status: "deferred_quiet",
+        deferred_alerts: [
+          { item_key: "k1", title: "T", summary: "S", unexpected: 1 },
+        ],
+      },
+      {
+        action: "record_check",
+        id,
+        status: "deferred_quiet",
+        deferred_alerts: [{ title: "T", summary: "S" }],
+      },
+      {
+        action: "ack_deferred",
+        id,
+        item_hashes: "not-an-array",
+      },
+      {
+        action: "ack_deferred",
+        id,
+        item_hashes: [123],
+      },
+      {
+        action: "ack_deferred",
+        id,
+        item_hashes: ["not-a-sha256"],
+      },
+    ]) {
+      const res = await callRaw("perry_watchers", badArgs);
+      assert.equal(res.isError, true, `Expected error for ${JSON.stringify(badArgs)}`);
+    }
+
     const paused = await callRaw("perry_watchers", { action: "pause", id });
     assert.equal(paused.isError, false);
     assert.equal(JSON.parse(paused.content[0].text).enabled, false);
@@ -1212,6 +1298,17 @@ test("StdioMcpServer watcherMode isolates writes to watcher state only and yield
       readOnly: true,
       watcherMode: true,
     });
+    const bothListRaw = await bothServer.handleMessage(
+      JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" })
+    );
+    assert.ok(bothListRaw);
+    const bothListedNames = (
+      JSON.parse(bothListRaw).result.tools as Array<{ name: string }>
+    ).map((t) => t.name);
+    assert.deepEqual(
+      [...bothListedNames].sort(),
+      Object.keys(READ_ONLY_MCP_ACTIONS).sort()
+    );
     for (const action of ["can_auto_act", "record_check", "ack_deferred"] as const) {
       const res = await call(
         bothServer,
@@ -1221,6 +1318,7 @@ test("StdioMcpServer watcherMode isolates writes to watcher state only and yield
           : { action, id }
       );
       assert.equal(res.isError, true, `Expected readOnly to override watcherMode for ${action}`);
+      assert.match(res.content[0].text, /read-only MCP mode/i);
     }
   });
 });

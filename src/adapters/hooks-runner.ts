@@ -222,9 +222,16 @@ function classifyPerryTool(
       inputObj !== undefined &&
       Object.prototype.hasOwnProperty.call(inputObj, "auto_action") &&
       inputObj.auto_action !== undefined;
+    const hasConfirmedAutoAct =
+      inputObj !== undefined &&
+      Object.prototype.hasOwnProperty.call(inputObj, "confirmed_auto_act") &&
+      inputObj.confirmed_auto_act !== undefined;
     return {
       matched: true,
-      category: hasAutoActMode || hasAutoAction ? null : "drafts_and_vault",
+      category:
+        hasAutoActMode || hasAutoAction || hasConfirmedAutoAct
+          ? null
+          : "drafts_and_vault",
     };
   }
   const category = Object.prototype.hasOwnProperty.call(actionMap, action)
@@ -322,7 +329,7 @@ function modeToDecision(mode: TrustMode): "allow" | "ask" | "deny" {
 export async function evaluateGuardHook(
   payload: HookInput,
   trust: Pick<TrustManager, "check">,
-  opts?: { grantsDir?: string }
+  opts?: { grantsDir?: string; allowWatcherGrants?: boolean }
 ): Promise<GuardHookDecision> {
   const toolName = getToolName(payload);
   if (toolName.length === 0) {
@@ -343,10 +350,21 @@ export async function evaluateGuardHook(
 
   const policy = await trust.check(category);
   const decision = modeToDecision(policy.mode);
-  if (decision === "ask" && category !== "payments") {
-    const grant = await consumeMatchingWatcherGrant(category, toolName, {
-      grantsDir: opts?.grantsDir,
-    });
+  const isPerryTool = /^(?:mcp__perry[-_]agent__)?perry_/i.test(toolName);
+  if (
+    decision === "ask" &&
+    category !== "payments" &&
+    !isPerryTool &&
+    opts?.allowWatcherGrants !== false
+  ) {
+    let grant = null;
+    try {
+      grant = await consumeMatchingWatcherGrant(category, toolName, {
+        grantsDir: opts?.grantsDir,
+      });
+    } catch {
+      grant = null;
+    }
     if (grant) {
       return {
         decision: "allow",

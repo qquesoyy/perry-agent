@@ -22,8 +22,8 @@ All three paths avoid unsigned standalone executables, so you never hit macOS Ga
 
 Best if you primarily use Antigravity Mobile, Claude Mobile/Web, or Codex Cloud — no laptop required to start.
 
-1. Open the `perry-agent-workspace-template` repository on GitHub and click **Use this template** to create your own **private** repository named `my-perry`.
-2. Generate a random 256-bit vault key (`perry_v1_...`) using our offline single-file Web Crypto generator ([`assets/keygen/index.html`](assets/keygen/index.html) — zero network requests, hostable on GitHub Pages or opened locally in any browser).
+1. Open the [`perry-agent-workspace-template`](https://github.com/soicybeetz1/perry-agent-workspace-template) repository on GitHub and click **Use this template** to create your own **private** repository named `my-perry`.
+2. Generate a random 256-bit vault key (`perry_v1_...`) using our offline single-file Web Crypto generator ([GitHub Pages](https://soicybeetz1.github.io/perry-agent/) · local [`assets/keygen/index.html`](assets/keygen/index.html) — zero network requests).
 3. Save that key in your password manager (iCloud Keychain, 1Password, or Bitwarden — **it is also your only recovery key**).
 4. Paste it as an environment secret named `PERRY_VAULT_KEY` in your cloud project settings on Antigravity, Claude, and/or Codex (never paste it into chat).
 5. Open a chat inside `my-perry` on your phone. The first run initializes `vault/manifest.json` and `vault/keycheck.enc` and starts adaptive onboarding (*"Tell me briefly about yourself"*).
@@ -114,7 +114,7 @@ See [`docs/PRIVACY.md`](docs/PRIVACY.md) for the full defense-in-depth trust mod
 - [Model Selection Guide (Dec 2026)](docs/MODELS.md) · [RU](docs/ru/MODELS.md)
 - [Email & Calendar Connectors Guide](docs/CONNECTORS.md) · [RU](docs/ru/CONNECTORS.md)
 - [Privacy, Encryption & Threat Model](docs/PRIVACY.md) · [RU](docs/ru/PRIVACY.md)
-- [Offline Vault Key Generator](assets/keygen/index.html)
+- [Offline Vault Key Generator](https://soicybeetz1.github.io/perry-agent/) ([local `assets/keygen/index.html`](assets/keygen/index.html))
 - [Contributing](CONTRIBUTING.md)
 - [Security Policy](SECURITY.md)
 - [License (MIT)](LICENSE)

@@ -45,7 +45,7 @@ graph TD
 
 **Tech Stack:** TypeScript 5.x (strict ESM, `NodeNext`), Node.js `>= 22.0.0` (built-ins only at runtime: `node:crypto`, `node:fs/promises`, `node:zlib`, `node:http`, `node:net`, `node:child_process`, `node:readline/promises`, `node:test`), `esbuild` (devDependency for zero-dep `.perry/bin/perry.mjs` bundle), `tsx` (devDependency for running TS tests).
 
-**Spec:** [2026-12-22-perry-agent-design.md](file:///Users/kirillbabkin/Desktop/perry-agent/docs/superpowers/specs/2026-12-22-perry-agent-design.md)
+**Spec:** [2026-12-22-perry-agent-design.md](../specs/2026-12-22-perry-agent-design.md)
 
 ## Global Constraints
 

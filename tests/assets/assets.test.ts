@@ -23,6 +23,7 @@ const EXPECTED_SKILLS = [
   "perry-research-web",
   "perry-files-docs",
   "perry-migrate",
+  "perry-watchers",
 ] as const;
 
 const KNOWN_MCP_TOOLS = new Set(MCP_TOOL_DEFINITIONS.map((tool) => tool.name));
@@ -157,7 +158,7 @@ describe("PERRY_CORE.md", () => {
 });
 
 describe("modular skills (assets/skills)", () => {
-  it("contains exactly the 8 expected skill folders with valid YAML frontmatter", async () => {
+  it("contains exactly the 9 expected skill folders with valid YAML frontmatter", async () => {
     const entries = await readdir(SKILLS_DIR, { withFileTypes: true });
     const dirs = entries
       .filter((entry) => entry.isDirectory())
@@ -198,7 +199,7 @@ describe("modular skills (assets/skills)", () => {
       );
     }
 
-    // All 15 canonical MCP tools are covered across the 8 skills
+    // All 16 canonical MCP tools are covered across the 9 skills
     for (const toolName of KNOWN_MCP_TOOLS) {
       assert.ok(seenTools.has(toolName), `Expected at least one skill to document ${toolName}`);
     }
@@ -214,6 +215,7 @@ describe("modular skills (assets/skills)", () => {
       "perry-research-web": ["perry_research"],
       "perry-files-docs": ["perry_files_index", "perry_trust"],
       "perry-migrate": ["perry_handoff", "perry_transcripts"],
+      "perry-watchers": ["perry_watchers"],
     };
 
     for (const skillName of EXPECTED_SKILLS) {
@@ -283,6 +285,18 @@ describe("modular skills (assets/skills)", () => {
     assert.match(content, /\.perry/);
     assert.match(content, /passphrase/i);
     assert.match(content, /never.*chat/i);
+  });
+
+  it("implements perry-watchers baseline seeding, auto_act consent, payments ban, and setup contracts", async () => {
+    const content = await readFile(path.join(SKILLS_DIR, "perry-watchers", "SKILL.md"), "utf8");
+
+    assert.match(content, /\bperry_watchers\b/);
+    assert.match(content, /\bseed_seen_keys\b/);
+    assert.match(content, /\bcan_auto_act\b/);
+    assert.match(content, /\bconfirmed_auto_act\b/);
+    assert.match(content, /\bpayments\b/);
+    assert.match(content, /\brender_setup\b/);
+    assert.doesNotMatch(content, /\/Users\//);
   });
 });
 

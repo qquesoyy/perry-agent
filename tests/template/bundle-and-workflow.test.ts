@@ -44,6 +44,7 @@ const EXPECTED_SKILLS = [
   "perry-onboarding",
   "perry-research-web",
   "perry-tasks-followups",
+  "perry-watchers",
 ] as const;
 const TRANSCRIPT_PLATFORMS: readonly TranscriptPlatform[] = [
   "antigravity",
@@ -212,7 +213,7 @@ describe("template/ rules, skills, and static files", () => {
     }
   });
 
-  it("syncs identical 8 SKILL.md directories to .agents, .claude, and .codex", async () => {
+  it("syncs identical 9 SKILL.md directories to .agents, .claude, and .codex", async () => {
     const targetRoots = [
       path.join(TEMPLATE_DIR, ".agents", "skills"),
       path.join(TEMPLATE_DIR, ".claude", "skills"),
@@ -224,7 +225,7 @@ describe("template/ rules, skills, and static files", () => {
       assert.deepEqual(
         dirs,
         [...EXPECTED_SKILLS].sort(),
-        `${targetRoot} must contain exact 8 perry-* skill directories`
+        `${targetRoot} must contain exact 9 perry-* skill directories`
       );
       for (const skill of EXPECTED_SKILLS) {
         const srcSkill = await readFile(
@@ -411,6 +412,27 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
       }),
       { ok: true }
     );
+
+    const watcherUuid = "550e8400-e29b-41d4-a716-446655440000";
+    for (const watcherKind of ["watcher", "watcher_state"] as const) {
+      const files = [
+        {
+          filename: `vault/events/${watcherKind}/${watcherUuid}/1734825600003-cafebabe.enc`,
+          status: "added",
+        },
+      ];
+      assert.deepEqual(
+        validate({
+          files,
+          baseExistingFiles: [],
+          changedFilesCount: 1,
+          headTreeEntries: toBlobEntries(files),
+          headTreeTruncated: false,
+        }),
+        { ok: true },
+        `Should allow added ${watcherKind} UUID event`
+      );
+    }
   });
 
   it("rejects empty, truncated, modified/deleted/renamed, duplicate bootstrap, traversal, and non-vault PRs", async () => {
@@ -549,6 +571,8 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
       "/vault/events/task/abc/1734825600000-deadbeef.enc",
       "vault/events/task/-bad/1734825600000-deadbeef.enc",
       `vault/events/task/${"a".repeat(129)}/1734825600000-deadbeef.enc`,
+      "vault/events/watcher/../evil/1734825600000-deadbeef.enc",
+      "vault/events/watcher_state/550e8400-e29b-41d4-a716-446655440000/../1734825600000-deadbeef.enc",
     ];
 
     for (const filename of forbiddenPaths) {
@@ -563,6 +587,28 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
         false,
         `Should reject forbidden path: ${filename}`
       );
+    }
+
+    for (const watcherKind of ["watcher", "watcher_state"] as const) {
+      for (const status of ["modified", "removed"]) {
+        const files = [
+          {
+            filename: `vault/events/${watcherKind}/550e8400-e29b-41d4-a716-446655440000/1734825600003-cafebabe.enc`,
+            status,
+          },
+        ];
+        assert.equal(
+          validate({
+            files,
+            baseExistingFiles: [],
+            changedFilesCount: 1,
+            headTreeEntries: toBlobEntries(files),
+            headTreeTruncated: false,
+          }).ok,
+          false,
+          `Should reject status="${status}" on ${watcherKind} event`
+        );
+      }
     }
 
     const mixedFiles = [

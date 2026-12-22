@@ -36,7 +36,7 @@ jobs:
               headTreeTruncated,
             }) {
               const EVENT_RE =
-                /^vault\/events\/(profile|onboarding|memory|task|goal|habit|life_log|research|file_ref|comms_snapshot|trust_policy|approval|handoff|ritual_run|schedule)\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\/\d{13}-[0-9a-f]{8}\.enc$/;
+                /^vault\/events\/(profile|onboarding|memory|task|goal|habit|life_log|research|file_ref|comms_snapshot|trust_policy|approval|handoff|ritual_run|schedule|watcher|watcher_state)\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\/\d{13}-[0-9a-f]{8}\.enc$/;
               const TRANSCRIPT_RE =
                 /^vault\/transcripts\/(antigravity|claude|codex)\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\/\d{13}-[0-9a-f]{8}\.enc$/;
               const BOOTSTRAP_RE = /^vault\/(manifest\.json|keycheck\.enc)$/;

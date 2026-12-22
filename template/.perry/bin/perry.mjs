@@ -2,7 +2,7 @@
 
 // src/cli/commands.ts
 import { readFile as readFile4 } from "node:fs/promises";
-import path15 from "node:path";
+import path17 from "node:path";
 import { createInterface as createInterface2 } from "node:readline/promises";
 
 // src/adapters/detect.ts
@@ -293,6 +293,342 @@ function formatPerryHookCommand(event, platform, perryBin, workspaceDir) {
   return `${prefix} hook ${event} --platform ${platform}${wsPart} --source perry-agent`;
 }
 
+// src/security/watcher-grants.ts
+import { randomBytes as randomBytes2, randomUUID } from "node:crypto";
+import { constants as fsConstants2 } from "node:fs";
+import {
+  lstat as lstat2,
+  mkdir as mkdir2,
+  open as open2,
+  readdir as readdir2,
+  rename as rename2,
+  unlink as unlink2
+} from "node:fs/promises";
+import os2 from "node:os";
+import path2 from "node:path";
+
+// src/types.ts
+var RECORD_KINDS = [
+  "profile",
+  "onboarding",
+  "memory",
+  "task",
+  "goal",
+  "habit",
+  "life_log",
+  "research",
+  "file_ref",
+  "comms_snapshot",
+  "trust_policy",
+  "approval",
+  "handoff",
+  "ritual_run",
+  "schedule",
+  "watcher",
+  "watcher_state"
+];
+var TRUST_CATEGORIES = [
+  "read_only",
+  "drafts_and_vault",
+  "file_organize",
+  "comms_send",
+  "calendar_write",
+  "file_delete",
+  "web_submit",
+  "payments"
+];
+
+// src/security/watcher-grants.ts
+var WATCHER_GRANT_TTL_MS = 12e4;
+var VALID_CATEGORIES = new Set(TRUST_CATEGORIES);
+var SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+var SAFE_TOOL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+var GRANT_FILE_RE = /^grant-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/i;
+function isSafeSegment(value) {
+  return typeof value === "string" && value.length > 0 && value !== "." && !value.includes("..") && !value.includes("/") && !value.includes("\\") && !value.includes("\0") && SAFE_SEGMENT_RE.test(value);
+}
+function isSafeExactToolName(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed === value && !trimmed.includes("*") && !trimmed.includes("?") && SAFE_TOOL_NAME_RE.test(trimmed);
+}
+function isEnoent2(err) {
+  return typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT";
+}
+function isErrno(err, code) {
+  return typeof err === "object" && err !== null && "code" in err && err.code === code;
+}
+function resolveWatcherGrantsDir(env = process.env) {
+  if (process.platform === "win32") {
+    const localAppData = env.LOCALAPPDATA || path2.join(os2.homedir(), "AppData", "Local");
+    return path2.join(localAppData, "perry-agent", "grants");
+  }
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  if (env.XDG_RUNTIME_DIR && env.XDG_RUNTIME_DIR.length > 0 && path2.isAbsolute(env.XDG_RUNTIME_DIR)) {
+    return path2.join(env.XDG_RUNTIME_DIR, "perry-agent", "grants");
+  }
+  return path2.join(os2.tmpdir(), `perry-agent-${uid}`, "grants");
+}
+async function assertSafeOwnedDir(dirPath) {
+  const dirStat = await lstat2(dirPath);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(
+      `Watcher grants directory is not a real directory: ${dirPath}`
+    );
+  }
+  if (process.platform !== "win32") {
+    if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) {
+      throw new Error(
+        `Watcher grants directory is not owned by current user: ${dirPath}`
+      );
+    }
+    if ((dirStat.mode & 63) !== 0) {
+      throw new Error(
+        `Watcher grants directory must not be accessible to group/others: ${dirPath}`
+      );
+    }
+  }
+}
+async function ensureSafeGrantsDir(overrideDir) {
+  const dir = overrideDir ?? resolveWatcherGrantsDir();
+  if (!overrideDir) {
+    const parent = path2.dirname(dir);
+    await mkdir2(parent, { recursive: true, mode: 448 });
+    await assertSafeOwnedDir(parent);
+  }
+  await mkdir2(dir, { recursive: true, mode: 448 });
+  await assertSafeOwnedDir(dir);
+  return dir;
+}
+async function readGrantFile(filePath) {
+  let st;
+  try {
+    st = await lstat2(filePath);
+  } catch (err) {
+    if (isEnoent2(err)) return null;
+    throw err;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return null;
+  }
+  const openFlags = fsConstants2.O_RDONLY | (fsConstants2.O_NOFOLLOW ?? 0);
+  let fh;
+  let raw;
+  try {
+    try {
+      fh = await open2(filePath, openFlags);
+    } catch (err) {
+      if (isEnoent2(err) || isErrno(err, "ELOOP")) return null;
+      throw err;
+    }
+    const fstat = await fh.stat();
+    if (!fstat.isFile() || fstat.dev !== st.dev || fstat.ino !== st.ino) {
+      return null;
+    }
+    raw = (await fh.readFile()).toString("utf8");
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => {
+      });
+    }
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const rec = parsed;
+  if (!isSafeSegment(rec.grant_id) || !isSafeSegment(rec.watcher_id)) {
+    return null;
+  }
+  if (typeof rec.category !== "string" || !VALID_CATEGORIES.has(rec.category) || rec.category === "payments") {
+    return null;
+  }
+  if (typeof rec.issued_at_ms !== "number" || !Number.isFinite(rec.issued_at_ms) || typeof rec.expires_at_ms !== "number" || !Number.isFinite(rec.expires_at_ms) || rec.expires_at_ms <= rec.issued_at_ms || rec.expires_at_ms - rec.issued_at_ms > WATCHER_GRANT_TTL_MS) {
+    return null;
+  }
+  let allowedTools;
+  if (rec.allowed_tools !== void 0) {
+    if (!Array.isArray(rec.allowed_tools)) return null;
+    for (const tool of rec.allowed_tools) {
+      if (!isSafeExactToolName(tool)) return null;
+    }
+    if (rec.allowed_tools.length > 0) {
+      allowedTools = [...rec.allowed_tools];
+    }
+  }
+  return {
+    grant_id: rec.grant_id,
+    watcher_id: rec.watcher_id,
+    category: rec.category,
+    ...allowedTools ? { allowed_tools: allowedTools } : {},
+    issued_at_ms: rec.issued_at_ms,
+    expires_at_ms: rec.expires_at_ms
+  };
+}
+async function issueWatcherGrant(input) {
+  if (!isSafeSegment(input.watcherId)) {
+    throw new Error("Invalid watcherId for watcher grant");
+  }
+  if (typeof input.category !== "string" || !VALID_CATEGORIES.has(input.category)) {
+    throw new Error(`Invalid trust category for watcher grant: ${String(input.category)}`);
+  }
+  if (input.category === "payments") {
+    throw new Error("Watcher auto_act grants are permanently forbidden for payments");
+  }
+  const nowMs = input.nowMs ?? Date.now();
+  const ttlMs = input.ttlMs ?? WATCHER_GRANT_TTL_MS;
+  if (!Number.isFinite(nowMs)) {
+    throw new Error("Invalid nowMs for watcher grant");
+  }
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > WATCHER_GRANT_TTL_MS) {
+    throw new Error(
+      `Invalid ttlMs for watcher grant: expected 1..${WATCHER_GRANT_TTL_MS}`
+    );
+  }
+  let normalizedTools;
+  if (input.allowedTools !== void 0) {
+    if (!Array.isArray(input.allowedTools)) {
+      throw new Error("Invalid allowedTools: expected array");
+    }
+    const seen = /* @__PURE__ */ new Set();
+    const list = [];
+    for (const rawTool of input.allowedTools) {
+      if (!isSafeExactToolName(rawTool)) {
+        throw new Error(
+          `Invalid or wildcard tool name in allowedTools: "${String(rawTool)}"`
+        );
+      }
+      if (!seen.has(rawTool)) {
+        seen.add(rawTool);
+        list.push(rawTool);
+      }
+    }
+    if (list.length > 0) {
+      normalizedTools = list;
+    }
+  }
+  const dir = await ensureSafeGrantsDir(input.grantsDir);
+  const grantId = randomUUID();
+  const record = {
+    grant_id: grantId,
+    watcher_id: input.watcherId,
+    category: input.category,
+    ...normalizedTools ? { allowed_tools: normalizedTools } : {},
+    issued_at_ms: nowMs,
+    expires_at_ms: nowMs + ttlMs
+  };
+  const targetPath = path2.join(dir, `grant-${grantId}.json`);
+  let fh;
+  try {
+    fh = await open2(targetPath, "wx", 384);
+    await fh.writeFile(JSON.stringify(record), "utf8");
+    await fh.sync();
+    await fh.close();
+    fh = void 0;
+  } catch (err) {
+    if (fh) {
+      await fh.close().catch(() => {
+      });
+    }
+    await unlink2(targetPath).catch(() => {
+    });
+    throw err;
+  }
+  return record;
+}
+function isGrantActiveAt(record, nowMs) {
+  return record.issued_at_ms <= nowMs && record.expires_at_ms > nowMs && record.expires_at_ms - nowMs <= WATCHER_GRANT_TTL_MS;
+}
+async function consumeMatchingWatcherGrant(category, toolName, opts) {
+  if (typeof category !== "string" || !VALID_CATEGORIES.has(category) || category === "payments") {
+    return null;
+  }
+  if (typeof toolName !== "string") {
+    return null;
+  }
+  const normalizedTool = toolName.trim();
+  if (normalizedTool.length === 0 || normalizedTool.includes("*") || normalizedTool.includes("?")) {
+    return null;
+  }
+  const nowMs = opts?.nowMs ?? Date.now();
+  if (!Number.isFinite(nowMs)) {
+    return null;
+  }
+  const dir = opts?.grantsDir ?? resolveWatcherGrantsDir();
+  try {
+    if (!opts?.grantsDir) {
+      await assertSafeOwnedDir(path2.dirname(dir));
+    }
+    await assertSafeOwnedDir(dir);
+  } catch {
+    return null;
+  }
+  let names;
+  try {
+    names = await readdir2(dir);
+  } catch (err) {
+    if (isEnoent2(err)) return null;
+    return null;
+  }
+  const candidates = [];
+  for (const name of names) {
+    if (!GRANT_FILE_RE.test(name)) continue;
+    const filePath = path2.join(dir, name);
+    const record = await readGrantFile(filePath);
+    if (!record) continue;
+    if (record.expires_at_ms <= nowMs) {
+      await unlink2(filePath).catch(() => {
+      });
+      continue;
+    }
+    if (!isGrantActiveAt(record, nowMs)) {
+      continue;
+    }
+    candidates.push({ name, filePath, record });
+  }
+  candidates.sort((a, b) => {
+    if (a.record.issued_at_ms !== b.record.issued_at_ms) {
+      return a.record.issued_at_ms - b.record.issued_at_ms;
+    }
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  });
+  for (const candidate of candidates) {
+    const rec = candidate.record;
+    if (rec.category !== category) continue;
+    if (rec.allowed_tools && rec.allowed_tools.length > 0 && !rec.allowed_tools.includes(normalizedTool)) {
+      continue;
+    }
+    const claimedPath = path2.join(
+      dir,
+      `${candidate.name}.claimed.${process.pid}.${randomBytes2(4).toString("hex")}`
+    );
+    try {
+      await rename2(candidate.filePath, claimedPath);
+    } catch (err) {
+      const errCode = err.code;
+      if (errCode === "ENOENT" || process.platform === "win32" && (errCode === "EPERM" || errCode === "EBUSY" || errCode === "EACCES")) {
+        continue;
+      }
+      throw err;
+    }
+    try {
+      const claimed = await readGrantFile(claimedPath);
+      if (claimed && isGrantActiveAt(claimed, nowMs) && claimed.category === category && (!claimed.allowed_tools || claimed.allowed_tools.length === 0 || claimed.allowed_tools.includes(normalizedTool))) {
+        return claimed;
+      }
+    } finally {
+      await unlink2(claimedPath).catch(() => {
+      });
+    }
+  }
+  return null;
+}
+
 // src/adapters/hooks-runner.ts
 var PAYMENT_TOKENS = /* @__PURE__ */ new Set([
   "pay",
@@ -382,6 +718,17 @@ var PERRY_TOOL_ACTIONS = {
     get: "read_only",
     list_runs: "read_only",
     record_run: "drafts_and_vault"
+  },
+  perry_watchers: {
+    list: "read_only",
+    get: "read_only",
+    due: "read_only",
+    render_setup: "read_only",
+    can_auto_act: "read_only",
+    record_check: "drafts_and_vault",
+    ack_deferred: "drafts_and_vault",
+    pause: "drafts_and_vault",
+    resume: "drafts_and_vault"
   }
 };
 var COMMS_PHRASES = [
@@ -438,6 +785,16 @@ function classifyPerryTool(normalized, toolInput) {
   }
   const actionMap = PERRY_TOOL_ACTIONS[tool];
   const action = typeof toolInput?.action === "string" ? toolInput.action.trim().toLowerCase() : "";
+  if (tool === "perry_watchers" && (action === "upsert" || action === "set_mode")) {
+    const inputObj = toolInput !== null && typeof toolInput === "object" && !Array.isArray(toolInput) ? toolInput : void 0;
+    const hasAutoActMode = inputObj !== void 0 && Object.prototype.hasOwnProperty.call(inputObj, "action_mode") && inputObj.action_mode !== void 0 && inputObj.action_mode !== "notify_only";
+    const hasAutoAction = inputObj !== void 0 && Object.prototype.hasOwnProperty.call(inputObj, "auto_action") && inputObj.auto_action !== void 0;
+    const hasConfirmedAutoAct = inputObj !== void 0 && Object.prototype.hasOwnProperty.call(inputObj, "confirmed_auto_act") && inputObj.confirmed_auto_act !== void 0;
+    return {
+      matched: true,
+      category: hasAutoActMode || hasAutoAction || hasConfirmedAutoAct ? null : "drafts_and_vault"
+    };
+  }
   const category = Object.prototype.hasOwnProperty.call(actionMap, action) ? actionMap[action] : null;
   return { matched: true, category };
 }
@@ -492,7 +849,7 @@ function modeToDecision(mode) {
   if (mode === "deny") return "deny";
   return "ask";
 }
-async function evaluateGuardHook(payload, trust) {
+async function evaluateGuardHook(payload, trust, opts) {
   const toolName = getToolName(payload);
   if (toolName.length === 0) {
     return {
@@ -510,6 +867,23 @@ async function evaluateGuardHook(payload, trust) {
   }
   const policy = await trust.check(category);
   const decision = modeToDecision(policy.mode);
+  const isPerryTool = /^(?:mcp__perry[-_]agent__)?perry_/i.test(toolName);
+  if (decision === "ask" && category !== "payments" && !isPerryTool && opts?.allowWatcherGrants !== false) {
+    let grant = null;
+    try {
+      grant = await consumeMatchingWatcherGrant(category, toolName, {
+        grantsDir: opts?.grantsDir
+      });
+    } catch {
+      grant = null;
+    }
+    if (grant) {
+      return {
+        decision: "allow",
+        reason: `watcher_auto_act:${grant.watcher_id}`
+      };
+    }
+  }
   return {
     decision,
     reason: `Trust policy for "${category}" is "${policy.mode}" (tool: ${toolName}).`
@@ -579,16 +953,16 @@ async function handlePostToolUseHook(payload, trust) {
 }
 
 // src/adapters/installer.ts
-import { copyFile as copyFile2, mkdir as mkdir6, readdir as readdir5, readFile as readFile2, rm as rm3 } from "node:fs/promises";
-import os6 from "node:os";
-import path10 from "node:path";
+import { copyFile as copyFile2, mkdir as mkdir7, readdir as readdir6, readFile as readFile2, rm as rm3 } from "node:fs/promises";
+import os7 from "node:os";
+import path12 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/proactive/runner.ts
-import { createHash } from "node:crypto";
-import { lstat as lstat2, mkdir as mkdir2, open as open2, unlink as unlink2 } from "node:fs/promises";
-import os2 from "node:os";
-import path2 from "node:path";
+import { createHash as createHash2 } from "node:crypto";
+import { lstat as lstat3, mkdir as mkdir3, open as open3, unlink as unlink3 } from "node:fs/promises";
+import os3 from "node:os";
+import path4 from "node:path";
 
 // src/core/briefing.ts
 var MAX_BRIEFING_BULLETS = 7;
@@ -709,7 +1083,18 @@ async function getSingletonOrLatest(store, kind) {
   return list[0]?.data ?? null;
 }
 async function buildSessionBriefing(store, trust, now = /* @__PURE__ */ new Date()) {
-  const [profile, onboarding, schedule, taskEnvs, pendingApprovals, commsEnvs, handoffEnvs, ritualRuns] = await Promise.all([
+  const [
+    profile,
+    onboarding,
+    schedule,
+    taskEnvs,
+    pendingApprovals,
+    commsEnvs,
+    handoffEnvs,
+    ritualRuns,
+    watcherEnvs,
+    watcherStateEnvs
+  ] = await Promise.all([
     getSingletonOrLatest(store, "profile"),
     getSingletonOrLatest(store, "onboarding"),
     getSingletonOrLatest(store, "schedule"),
@@ -717,7 +1102,9 @@ async function buildSessionBriefing(store, trust, now = /* @__PURE__ */ new Date
     trust.listPending(),
     store.list("comms_snapshot"),
     store.list("handoff"),
-    store.list("ritual_run")
+    store.list("ritual_run"),
+    store.list("watcher"),
+    store.list("watcher_state")
   ]);
   const effectiveTz = profile?.timezone ?? schedule?.timezone;
   const { localDate, localTime, timeZone } = getLocalDateAndTime(now, effectiveTz);
@@ -755,6 +1142,40 @@ async function buildSessionBriefing(store, trust, now = /* @__PURE__ */ new Date
   const comms_snapshot = snapshotFreshness.fresh ? rawSnapshot : null;
   const latest_handoff = handoffEnvs[0]?.data ?? null;
   const onboarding_state = onboarding?.state ?? "not_started";
+  const activeWatchers = watcherEnvs.filter((env) => env.data.enabled === true);
+  const active_watchers_count = activeWatchers.length;
+  const stateByWatcherId = /* @__PURE__ */ new Map();
+  for (const env of watcherStateEnvs) {
+    stateByWatcherId.set(env.id, env.data);
+  }
+  const deferred_watcher_alerts = [];
+  for (const env of activeWatchers) {
+    const state = stateByWatcherId.get(env.id);
+    if (!state || !Array.isArray(state.deferred_alerts)) continue;
+    const acked = new Set(state.acked_deferred_hashes ?? []);
+    for (const alert of state.deferred_alerts) {
+      if (acked.has(alert.item_hash)) continue;
+      deferred_watcher_alerts.push({
+        watcher_id: env.id,
+        watcher_title: env.data.title,
+        item_hash: alert.item_hash,
+        title: alert.title,
+        summary: alert.summary,
+        detected_at: alert.detected_at,
+        ...alert.suggested_action !== void 0 ? { suggested_action: alert.suggested_action } : {},
+        ...alert.urgency !== void 0 ? { urgency: alert.urgency } : {}
+      });
+    }
+  }
+  deferred_watcher_alerts.sort((a, b) => {
+    const aMs = Date.parse(a.detected_at);
+    const bMs = Date.parse(b.detected_at);
+    const aFinite = Number.isFinite(aMs);
+    const bFinite = Number.isFinite(bMs);
+    if (aFinite !== bFinite) return aFinite ? 1 : -1;
+    if (aFinite && aMs !== bMs) return aMs - bMs;
+    return a.item_hash < b.item_hash ? -1 : a.item_hash > b.item_hash ? 1 : 0;
+  });
   const bullets = [];
   const pushBullet = (text) => {
     if (bullets.length < MAX_BRIEFING_BULLETS) {
@@ -770,6 +1191,14 @@ async function buildSessionBriefing(store, trust, now = /* @__PURE__ */ new Date
   if (pendingApprovals.length > 0) {
     pushBullet(
       `${pendingApprovals.length} pending approval${pendingApprovals.length === 1 ? "" : "s"} awaiting confirmation.`
+    );
+  }
+  if (deferred_watcher_alerts.length > 0) {
+    const titles = [...new Set(deferred_watcher_alerts.map((a) => a.watcher_title))];
+    const count = deferred_watcher_alerts.length;
+    const scopeLabel = titles.length === 1 ? truncate(titles[0], 30) : `${titles.length} watchers`;
+    pushBullet(
+      `${count} deferred watcher alert${count === 1 ? "" : "s"} (${scopeLabel}) \u2014 ask for details.`
     );
   }
   if (comms_snapshot) {
@@ -799,10 +1228,17 @@ async function buildSessionBriefing(store, trust, now = /* @__PURE__ */ new Date
     latest_handoff,
     missed_rituals,
     missedMorningRitual,
+    active_watchers_count,
+    deferred_watcher_alerts,
     bullets: bullets.slice(0, MAX_BRIEFING_BULLETS),
     generated_at: now.toISOString()
   };
 }
+
+// src/core/watchers.ts
+import { createHash, randomUUID as randomUUID2 } from "node:crypto";
+import path3 from "node:path";
+import { pathToFileURL } from "node:url";
 
 // src/proactive/notifier.ts
 import { execFile } from "node:child_process";
@@ -908,13 +1344,13 @@ async function sendOsNotification(title, body, opts) {
     }
     if (opts?.recentSentTimestampsMs && opts.recentSentTimestampsMs.length > 0) {
       const nowMs = now.getTime();
-      let countInLastHour = 0;
+      let countInLastHour2 = 0;
       for (const ts of opts.recentSentTimestampsMs) {
         if (Number.isFinite(ts) && ts <= nowMs && nowMs - ts < ONE_HOUR_MS) {
-          countInLastHour += 1;
+          countInLastHour2 += 1;
         }
       }
-      if (countInLastHour >= maxPerHour) {
+      if (countInLastHour2 >= maxPerHour) {
         return { sent: false, reason: "rate_limited" };
       }
     }
@@ -926,14 +1362,7 @@ async function sendOsNotification(title, body, opts) {
   return { sent: true };
 }
 
-// src/proactive/runner.ts
-var VALID_RITUAL_TYPES = /* @__PURE__ */ new Set([
-  "morning",
-  "evening",
-  "weekly",
-  "reminders",
-  "deadline"
-]);
+// src/proactive/allowlist.ts
 var SAFE_READ_ONLY_PERRY_TOOLS = Object.freeze([
   "perry_session_briefing",
   "perry_tasks",
@@ -947,11 +1376,6 @@ var SAFE_READ_ONLY_PERRY_TOOLS = Object.freeze([
 ]);
 var SAFE_READ_ONLY_PERRY_SET = new Set(SAFE_READ_ONLY_PERRY_TOOLS);
 var SAFE_TOOL_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
-var ONE_HOUR_MS2 = 60 * 60 * 1e3;
-var STALE_LOCK_MS = 60 * 1e3;
-var LOCK_WAIT_MS = 15;
-var LOCK_MAX_WAIT_MS = 10 * 1e3;
-var inProcessVaultLocks = /* @__PURE__ */ new Map();
 var ALLOWED_READ_ONLY_VERBS = /* @__PURE__ */ new Set([
   "list",
   "get",
@@ -1114,18 +1538,6 @@ var FORBIDDEN_TOOL_SUBSTRINGS = [
   "destroy",
   "unlink"
 ];
-var RITUAL_TITLES = {
-  morning: "Morning plan",
-  evening: "Evening check-in",
-  weekly: "Weekly review",
-  reminders: "Reminders"
-};
-function canonicalRitualType(ritual) {
-  if (!VALID_RITUAL_TYPES.has(ritual)) {
-    throw new Error(`Invalid ritual type: ${String(ritual)}`);
-  }
-  return ritual === "deadline" ? "reminders" : ritual;
-}
 function splitIdentifierTokens2(name) {
   return name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 }
@@ -1168,6 +1580,1204 @@ function buildHeadlessAllowlist(approvedReadOnlyTools) {
   }
   return [...result];
 }
+
+// src/core/watchers.ts
+var WATCHER_DEFAULT_INTERVAL_MINUTES = 15;
+var WATCHER_MIN_INTERVAL_MINUTES = 5;
+var WATCHER_MAX_INTERVAL_MINUTES = 1440;
+var WATCHER_HASH_LIMIT = 500;
+var WATCHER_DEFERRED_ALERT_LIMIT = 50;
+var WATCHER_DEFAULT_MAX_ACTIONS_PER_HOUR = 5;
+var WATCHER_MIN_MAX_ACTIONS_PER_HOUR = 1;
+var WATCHER_MAX_MAX_ACTIONS_PER_HOUR = 20;
+var WATCHER_MAX_ERROR_LENGTH = 300;
+var HOUR_MS = 60 * 60 * 1e3;
+var DAY_MS = 24 * HOUR_MS;
+var MIN_PLATFORM_INTERVAL_MINUTES = 15;
+var MAX_NOTIFIED_COUNT_PER_CHECK = 100;
+var UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var HH_MM_REGEX2 = /^([01]\d|2[0-3]):[0-5]\d$/;
+var SAFE_TIMEZONE_REGEX = /^[A-Za-z0-9_+\-/]+$/;
+var SAFE_TOOL_NAME_RE2 = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+var SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+var SECRET_TOKEN_RE = /perry_v1_[A-Za-z0-9_-]+/g;
+var VALID_SOURCE_KINDS = /* @__PURE__ */ new Set([
+  "calendar",
+  "email",
+  "web",
+  "github",
+  "tasks",
+  "custom"
+]);
+var VALID_TRIGGER_MODES = /* @__PURE__ */ new Set([
+  "auto",
+  "event",
+  "schedule"
+]);
+var VALID_URGENCIES = /* @__PURE__ */ new Set(["normal", "urgent"]);
+var VALID_ACTION_MODES = /* @__PURE__ */ new Set([
+  "notify_only",
+  "auto_act"
+]);
+var VALID_STATUSES = /* @__PURE__ */ new Set([
+  "ok_silent",
+  "notified",
+  "auto_acted",
+  "deferred_quiet",
+  "rate_limited",
+  "error"
+]);
+var VALID_CATEGORIES2 = new Set(TRUST_CATEGORIES);
+var VALID_PLATFORMS = /* @__PURE__ */ new Set([
+  "antigravity",
+  "claude",
+  "codex"
+]);
+function compareLex(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+function compareDetectedAt(a, b) {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  const aFinite = Number.isFinite(aMs);
+  const bFinite = Number.isFinite(bMs);
+  if (aFinite !== bFinite) return aFinite ? 1 : -1;
+  if (aFinite && aMs !== bMs) return aMs - bMs;
+  return compareLex(a, b);
+}
+function assertEnum(value, allowed, label) {
+  if (typeof value !== "string" || !allowed.has(value)) {
+    throw new Error(
+      `Invalid ${label}: "${String(value)}". Expected one of: ${[...allowed].join(", ")}`
+    );
+  }
+  return value;
+}
+function assertUuid(value, label = "watcher id") {
+  if (typeof value !== "string" || !UUID_REGEX.test(value)) {
+    throw new Error(`Invalid ${label}: must be a valid UUID`);
+  }
+  return value;
+}
+function assertNonEmpty(value, label) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  return value.trim();
+}
+function parseHhMmToMinutes2(value, label) {
+  if (typeof value !== "string" || !HH_MM_REGEX2.test(value)) {
+    throw new Error(`Invalid ${label}: expected HH:MM (24-hour)`);
+  }
+  const [hourStr, minStr] = value.split(":");
+  return Number(hourStr) * 60 + Number(minStr);
+}
+function validateActiveHours(hours) {
+  if (typeof hours !== "object" || hours === null || Array.isArray(hours)) {
+    throw new Error("Invalid active_hours: expected { start, end }");
+  }
+  parseHhMmToMinutes2(hours.start, "active_hours.start");
+  parseHhMmToMinutes2(hours.end, "active_hours.end");
+  return { start: hours.start, end: hours.end };
+}
+function isWithinActiveHours(now, activeHours, timezone) {
+  const startMin = parseHhMmToMinutes2(activeHours.start, "active_hours.start");
+  const endMin = parseHhMmToMinutes2(activeHours.end, "active_hours.end");
+  if (startMin === endMin) return true;
+  const { localTime } = getLocalDateAndTime(now, timezone);
+  const currentMin = parseHhMmToMinutes2(localTime, "localTime");
+  if (startMin < endMin) {
+    return currentMin >= startMin && currentMin < endMin;
+  }
+  return currentMin >= startMin || currentMin < endMin;
+}
+var PAYMENT_TOOL_TOKENS = /* @__PURE__ */ new Set([
+  "pay",
+  "payment",
+  "payments",
+  "invoice",
+  "checkout",
+  "wire",
+  "charge",
+  "purchase",
+  "refund",
+  "transfer",
+  "withdraw"
+]);
+function hasPaymentToken(name) {
+  const tokens = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return tokens.some((tok) => PAYMENT_TOOL_TOKENS.has(tok));
+}
+function parseExactToolList(raw) {
+  if (raw === void 0) return void 0;
+  if (!Array.isArray(raw)) {
+    throw new Error("Invalid allowed_tools: expected array of exact tool names");
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      throw new Error("Invalid allowed_tools entry: expected string");
+    }
+    const trimmed = item.trim();
+    if (trimmed.length === 0 || trimmed !== item || trimmed.includes("*") || trimmed.includes("?") || !SAFE_TOOL_NAME_RE2.test(trimmed)) {
+      throw new Error(
+        `Invalid or wildcard tool name in allowed_tools: "${item}"`
+      );
+    }
+    if (trimmed.toLowerCase().startsWith("perry_")) {
+      throw new Error(
+        `Perry control tool is forbidden in auto_action.allowed_tools: "${trimmed}"`
+      );
+    }
+    if (hasPaymentToken(trimmed)) {
+      throw new Error(
+        `Payment tool is forbidden in auto_action.allowed_tools: "${trimmed}"`
+      );
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+function sameStringSet(a, b) {
+  const setA = new Set(a ?? []);
+  const setB = new Set(b ?? []);
+  if (setA.size !== setB.size) return false;
+  for (const item of setA) {
+    if (!setB.has(item)) return false;
+  }
+  return true;
+}
+function assertBoundedInt(value, min, max, label) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`Invalid ${label}: expected integer ${min}..${max}`);
+  }
+  return value;
+}
+function sanitizeLastError(raw) {
+  const cleaned = raw.replace(SECRET_TOKEN_RE, "[REDACTED]").trim().slice(0, WATCHER_MAX_ERROR_LENGTH);
+  return cleaned.length > 0 ? cleaned : void 0;
+}
+function hashWatcherItemKey(sourceKind, itemKey) {
+  assertEnum(sourceKind, VALID_SOURCE_KINDS, "source_kind");
+  const normalized = assertNonEmpty(itemKey, "item_key");
+  return createHash("sha256").update(`${sourceKind}|${normalized}`, "utf8").digest("hex");
+}
+function defaultState(watcherId) {
+  return {
+    watcher_id: watcherId,
+    last_status: "ok_silent",
+    seen_hashes: [],
+    acked_deferred_hashes: [],
+    deferred_alerts: [],
+    recent_action_timestamps_ms: [],
+    recent_notification_timestamps_ms: []
+  };
+}
+function normalizeState(watcherId, raw) {
+  if (!raw) return defaultState(watcherId);
+  return {
+    watcher_id: watcherId,
+    ...raw.last_checked_at !== void 0 ? { last_checked_at: raw.last_checked_at } : {},
+    last_status: raw.last_status ?? "ok_silent",
+    seen_hashes: Array.isArray(raw.seen_hashes) ? [...raw.seen_hashes] : [],
+    acked_deferred_hashes: Array.isArray(raw.acked_deferred_hashes) ? [...raw.acked_deferred_hashes] : [],
+    deferred_alerts: Array.isArray(raw.deferred_alerts) ? raw.deferred_alerts.map((a) => ({ ...a })) : [],
+    recent_action_timestamps_ms: Array.isArray(raw.recent_action_timestamps_ms) ? [...raw.recent_action_timestamps_ms] : [],
+    recent_notification_timestamps_ms: Array.isArray(
+      raw.recent_notification_timestamps_ms
+    ) ? [...raw.recent_notification_timestamps_ms] : [],
+    ...raw.last_error !== void 0 ? { last_error: raw.last_error } : {}
+  };
+}
+function appendUniqueHashes(existing, additions, limit) {
+  const seen = new Set(existing);
+  const out = [...existing];
+  let addedCount = 0;
+  for (const hash of additions) {
+    if (!seen.has(hash)) {
+      seen.add(hash);
+      out.push(hash);
+      addedCount += 1;
+    }
+  }
+  return {
+    hashes: out.length > limit ? out.slice(-limit) : out,
+    addedCount
+  };
+}
+function pruneTimestamps24h(timestamps, refMs) {
+  const unique = /* @__PURE__ */ new Set();
+  let maxMs = refMs;
+  for (const ts of timestamps) {
+    if (typeof ts === "number" && Number.isFinite(ts) && ts > maxMs) {
+      maxMs = ts;
+    }
+  }
+  for (const ts of timestamps) {
+    if (typeof ts === "number" && Number.isFinite(ts) && ts >= 0 && ts <= maxMs && maxMs - ts <= DAY_MS) {
+      unique.add(ts);
+    }
+  }
+  return [...unique].sort((a, b) => a - b);
+}
+function pushUniqueTimestamp(timestamps, candidateMs) {
+  const existing = new Set(timestamps);
+  let ts = candidateMs;
+  while (existing.has(ts) && ts > 0) {
+    ts -= 1;
+  }
+  timestamps.push(ts);
+  return ts;
+}
+function countInLastHour(timestamps, nowMs) {
+  const unique = /* @__PURE__ */ new Set();
+  for (const ts of timestamps) {
+    if (typeof ts === "number" && Number.isFinite(ts) && ts >= 0 && ts <= nowMs && nowMs - ts < HOUR_MS) {
+      unique.add(ts);
+    }
+  }
+  return unique.size;
+}
+function isNativeEventCovered(platform, sourceKind) {
+  if (platform === "codex") {
+    return sourceKind === "email" || sourceKind === "github";
+  }
+  if (platform === "claude") {
+    return sourceKind === "github";
+  }
+  return false;
+}
+function parseDateArg(value, label) {
+  if (value === void 0) return /* @__PURE__ */ new Date();
+  if (value instanceof Date) {
+    if (!Number.isFinite(value.getTime())) {
+      throw new Error(`Invalid ${label}: invalid Date`);
+    }
+    return value;
+  }
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) {
+    throw new Error(`Invalid ${label}: expected ISO timestamp`);
+  }
+  return new Date(ms);
+}
+function buildCronForInterval(intervalMinutes) {
+  if (intervalMinutes >= 1440) {
+    return "0 9 * * *";
+  }
+  if (intervalMinutes >= 60 && intervalMinutes % 60 === 0) {
+    const hours = Math.max(1, Math.min(23, Math.floor(intervalMinutes / 60)));
+    return hours === 1 ? "0 * * * *" : `0 */${hours} * * *`;
+  }
+  if (intervalMinutes < 60) {
+    return `*/${intervalMinutes} * * * *`;
+  }
+  return "0 * * * *";
+}
+function assertValidTimezone(timezone) {
+  if (typeof timezone !== "string" || timezone.length === 0 || !SAFE_TIMEZONE_REGEX.test(timezone)) {
+    throw new Error(`Invalid timezone: "${String(timezone)}"`);
+  }
+  new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+  return timezone;
+}
+function buildWatchersPrompt(platform, timezone, schedule, watcherId) {
+  const scopeArg = watcherId ? ` (watcher_id: ${watcherId})` : "";
+  return [
+    `Run the Perry watchers sweep on ${platform}${scopeArg} using isolated --watcher-mode MCP access (perry mcp --watcher-mode).`,
+    `Call perry_watchers (action: "due", platform: "${platform}") first, respecting quiet hours (${schedule.quiet_hours_start}-${schedule.quiet_hours_end} ${timezone}) for notifications.`,
+    'Follow Silence-on-Git: when nothing is new, do not notify and do not write changes; call record_check with status "ok_silent".',
+    "For approved auto_act watchers, always call can_auto_act first (allowed even during quiet hours), execute only within target_scope, defer reports to deferred_alerts during quiet hours, and log every executed action via record_check.executed_actions[]."
+  ].join(" ");
+}
+function generateAntigravityWatchersSidecar(watchers, schedule, timezone, workspaceDir, opts) {
+  const tz = assertValidTimezone(timezone);
+  parseHhMmToMinutes2(schedule.quiet_hours_start, "quiet_hours_start");
+  parseHhMmToMinutes2(schedule.quiet_hours_end, "quiet_hours_end");
+  const activeWatchers = watchers.filter((w) => w.watcher.enabled);
+  const intervalSource = activeWatchers.length > 0 ? activeWatchers : watchers;
+  const recommendedInterval = intervalSource.length > 0 ? Math.max(
+    MIN_PLATFORM_INTERVAL_MINUTES,
+    Math.min(...intervalSource.map((w) => w.watcher.interval_minutes))
+  ) : MIN_PLATFORM_INTERVAL_MINUTES;
+  const cronExpr = buildCronForInterval(recommendedInterval);
+  const prompt = buildWatchersPrompt("antigravity", tz, schedule, opts?.watcherId);
+  const grantSet = new Set(
+    buildHeadlessAllowlist(schedule.approved_background_connectors).filter(
+      (tool) => !tool.toLowerCase().startsWith("perry_")
+    )
+  );
+  grantSet.add("perry_watchers");
+  for (const item of activeWatchers) {
+    if (item.watcher.action_mode === "auto_act" && item.watcher.auto_action && item.watcher.auto_action.category !== "payments") {
+      for (const tool of item.watcher.auto_action.allowed_tools ?? []) {
+        if (tool.length > 0 && !tool.includes("*") && !tool.includes("?") && !tool.toLowerCase().startsWith("perry_") && !hasPaymentToken(tool) && SAFE_TOOL_NAME_RE2.test(tool)) {
+          grantSet.add(tool);
+        }
+      }
+    }
+  }
+  const agentPermissions = {
+    ...workspaceDir && workspaceDir.trim().length > 0 ? { workspace_uris: [pathToFileURL(path3.resolve(workspaceDir)).href] } : {},
+    access_grants: [...grantSet]
+  };
+  return {
+    builtin: "schedule",
+    display_name: "Perry Watchers",
+    description: "Universal encrypted watcher sweep using isolated --watcher-mode access.",
+    restart_policy: "always",
+    args: [
+      `CRON_TZ=${tz} ${cronExpr}`,
+      "agentapi",
+      "new-conversation",
+      "--",
+      prompt
+    ],
+    agent_permissions: agentPermissions
+  };
+}
+function sanitizeAutoActionFields(input, existing) {
+  const categoryRaw = input?.category ?? existing?.category;
+  if (typeof categoryRaw !== "string" || !VALID_CATEGORIES2.has(categoryRaw)) {
+    throw new Error(
+      `Invalid auto_action.category: "${String(categoryRaw)}"`
+    );
+  }
+  if (categoryRaw === "payments") {
+    throw new Error('auto_act is permanently forbidden for category "payments"');
+  }
+  const instruction = assertNonEmpty(
+    input?.instruction ?? existing?.instruction,
+    "auto_action.instruction"
+  );
+  const target_scope = assertNonEmpty(
+    input?.target_scope ?? existing?.target_scope,
+    "auto_action.target_scope"
+  );
+  const allowedTools = input !== void 0 && Object.hasOwn(input, "allowed_tools") ? parseExactToolList(input.allowed_tools) : existing?.allowed_tools !== void 0 ? parseExactToolList(existing.allowed_tools) : void 0;
+  const max_actions_per_hour = assertBoundedInt(
+    input?.max_actions_per_hour ?? existing?.max_actions_per_hour ?? WATCHER_DEFAULT_MAX_ACTIONS_PER_HOUR,
+    WATCHER_MIN_MAX_ACTIONS_PER_HOUR,
+    WATCHER_MAX_MAX_ACTIONS_PER_HOUR,
+    "auto_action.max_actions_per_hour"
+  );
+  const notifyRaw = input?.notify_on_action ?? existing?.notify_on_action ?? true;
+  if (typeof notifyRaw !== "boolean") {
+    throw new Error("Invalid auto_action.notify_on_action: expected boolean");
+  }
+  return {
+    category: categoryRaw,
+    instruction,
+    target_scope,
+    ...allowedTools && allowedTools.length > 0 ? { allowed_tools: allowedTools } : {},
+    max_actions_per_hour,
+    notify_on_action: notifyRaw
+  };
+}
+function collectDeferredAlerts(watchers, inQuietHours) {
+  const alerts = [];
+  for (const entry of watchers) {
+    if (!entry.watcher.enabled) continue;
+    const acked = new Set(entry.state.acked_deferred_hashes);
+    for (const alert of entry.state.deferred_alerts) {
+      if (acked.has(alert.item_hash)) continue;
+      const effectiveUrgency = alert.urgency ?? entry.watcher.urgency;
+      if (inQuietHours && effectiveUrgency !== "urgent") continue;
+      alerts.push({
+        watcher_id: entry.id,
+        watcher_title: entry.watcher.title,
+        item_hash: alert.item_hash,
+        title: alert.title,
+        summary: alert.summary,
+        detected_at: alert.detected_at,
+        ...alert.suggested_action !== void 0 ? { suggested_action: alert.suggested_action } : {},
+        ...alert.urgency !== void 0 ? { urgency: alert.urgency } : {}
+      });
+    }
+  }
+  alerts.sort((a, b) => {
+    const cmp = compareDetectedAt(a.detected_at, b.detected_at);
+    if (cmp !== 0) return cmp;
+    return compareLex(a.item_hash, b.item_hash);
+  });
+  return alerts;
+}
+var WatcherManager = class {
+  store;
+  trust;
+  grantsDir;
+  constructor(store, trust, opts) {
+    this.store = store;
+    this.trust = trust;
+    this.grantsDir = opts?.grantsDir;
+  }
+  async readScheduleAndTimezone() {
+    const [scheduleDefault, profileDefault] = await Promise.all([
+      this.store.get("schedule", "default"),
+      this.store.get("profile", "default")
+    ]);
+    const storedSchedule = scheduleDefault?.data ?? (await this.store.list("schedule"))[0]?.data;
+    const storedProfileTz = profileDefault?.data.timezone ?? (await this.store.list("profile"))[0]?.data.timezone;
+    const schedule = {
+      ...DEFAULT_SCHEDULE_CONFIG,
+      ...storedSchedule ?? {},
+      enabled_rituals: [
+        ...storedSchedule?.enabled_rituals ?? DEFAULT_SCHEDULE_CONFIG.enabled_rituals
+      ],
+      approved_background_connectors: [
+        ...storedSchedule?.approved_background_connectors ?? DEFAULT_SCHEDULE_CONFIG.approved_background_connectors ?? []
+      ]
+    };
+    const effectiveTz = storedProfileTz?.trim() || schedule.timezone;
+    const { timeZone } = getLocalDateAndTime(/* @__PURE__ */ new Date(), effectiveTz);
+    return { schedule: { ...schedule, timezone: timeZone }, timezone: timeZone };
+  }
+  async list(opts) {
+    if (opts?.source_kind !== void 0) {
+      assertEnum(opts.source_kind, VALID_SOURCE_KINDS, "source_kind");
+    }
+    const [watcherEnvs, stateEnvs] = await Promise.all([
+      this.store.list("watcher"),
+      this.store.list("watcher_state")
+    ]);
+    const stateById = /* @__PURE__ */ new Map();
+    for (const env of stateEnvs) {
+      stateById.set(env.id, env.data);
+    }
+    const results = [];
+    for (const env of watcherEnvs) {
+      if (opts?.enabled_only && !env.data.enabled) continue;
+      if (opts?.source_kind && env.data.source_kind !== opts.source_kind) continue;
+      results.push({
+        id: env.id,
+        watcher: env.data,
+        state: normalizeState(env.id, stateById.get(env.id))
+      });
+    }
+    return results;
+  }
+  async get(id) {
+    assertUuid(id);
+    const [watcherEnv, stateEnv] = await Promise.all([
+      this.store.get("watcher", id),
+      this.store.get("watcher_state", id)
+    ]);
+    if (!watcherEnv) {
+      throw new Error(`Watcher not found: ${id}`);
+    }
+    return {
+      id,
+      watcher: watcherEnv.data,
+      state: normalizeState(id, stateEnv?.data)
+    };
+  }
+  async upsert(input, opts) {
+    const id = input.id !== void 0 ? assertUuid(input.id) : randomUUID2();
+    const now = opts?.now ?? /* @__PURE__ */ new Date();
+    const nowIso = now.toISOString();
+    const [existingWatcherEnv, existingStateEnv] = await Promise.all([
+      input.id !== void 0 ? this.store.get("watcher", id) : Promise.resolve(null),
+      input.id !== void 0 ? this.store.get("watcher_state", id) : Promise.resolve(null)
+    ]);
+    const existing = existingWatcherEnv?.data;
+    const title = assertNonEmpty(input.title, "title");
+    const sourceKind = assertEnum(
+      input.source_kind,
+      VALID_SOURCE_KINDS,
+      "source_kind"
+    );
+    const condition = assertNonEmpty(input.condition, "condition");
+    const triggerMode = input.trigger_mode !== void 0 ? assertEnum(input.trigger_mode, VALID_TRIGGER_MODES, "trigger_mode") : existing?.trigger_mode ?? "auto";
+    const intervalMinutes = assertBoundedInt(
+      input.interval_minutes ?? existing?.interval_minutes ?? WATCHER_DEFAULT_INTERVAL_MINUTES,
+      WATCHER_MIN_INTERVAL_MINUTES,
+      WATCHER_MAX_INTERVAL_MINUTES,
+      "interval_minutes"
+    );
+    const activeHours = input.active_hours !== void 0 ? validateActiveHours(input.active_hours) : existing?.active_hours;
+    const urgency = input.urgency !== void 0 ? assertEnum(input.urgency, VALID_URGENCIES, "urgency") : existing?.urgency ?? "normal";
+    const enabled = input.enabled ?? existing?.enabled ?? true;
+    if (typeof enabled !== "boolean") {
+      throw new Error("Invalid enabled: expected boolean");
+    }
+    const suggestedAction = input.suggested_action !== void 0 ? input.suggested_action.trim() || void 0 : existing?.suggested_action;
+    const actionMode = input.action_mode !== void 0 ? assertEnum(input.action_mode, VALID_ACTION_MODES, "action_mode") : existing?.action_mode ?? "notify_only";
+    let autoAction;
+    if (actionMode === "notify_only") {
+      if (input.auto_action !== void 0) {
+        throw new Error(
+          'auto_action is only allowed when action_mode is "auto_act"'
+        );
+      }
+      autoAction = void 0;
+    } else {
+      if (opts?.allowAutoAct === false && input.action_mode === "auto_act") {
+        throw new Error(
+          "Enabling auto_act via non-interactive CLI is forbidden; use interactive MCP chat (confirmed_auto_act: true) or 'perry watchers set-mode <id> auto_act --interactive'"
+        );
+      }
+      const nextAuto = sanitizeAutoActionFields(
+        input.auto_action,
+        existing?.auto_action
+      );
+      const prevAuto = existing?.auto_action;
+      const requiresFreshConfirmation = !existing || existing.action_mode !== "auto_act" || !prevAuto || existing.source_kind !== sourceKind || existing.condition !== condition || prevAuto.category !== nextAuto.category || prevAuto.instruction !== nextAuto.instruction || prevAuto.target_scope !== nextAuto.target_scope || !sameStringSet(prevAuto.allowed_tools, nextAuto.allowed_tools) || nextAuto.max_actions_per_hour > prevAuto.max_actions_per_hour;
+      if (requiresFreshConfirmation) {
+        if (opts?.allowAutoAct === false) {
+          throw new Error(
+            "Enabling or widening auto_act requires interactive confirmation (MCP confirmed_auto_act: true or CLI 'perry watchers set-mode <id> auto_act --interactive')"
+          );
+        }
+        if (input.confirmed_auto_act !== true) {
+          throw new Error(
+            "Enabling or modifying auto_act scope requires confirmed_auto_act: true after user confirmation"
+          );
+        }
+        autoAction = {
+          ...nextAuto,
+          approved_at: nowIso,
+          approved_via: opts?.approvedVia ?? "interactive_chat"
+        };
+      } else {
+        autoAction = {
+          ...nextAuto,
+          approved_at: prevAuto.approved_at,
+          approved_via: prevAuto.approved_via
+        };
+      }
+    }
+    const watcher = {
+      title,
+      enabled,
+      source_kind: sourceKind,
+      condition,
+      trigger_mode: triggerMode,
+      interval_minutes: intervalMinutes,
+      ...activeHours !== void 0 ? { active_hours: activeHours } : {},
+      urgency,
+      action_mode: actionMode,
+      ...suggestedAction !== void 0 ? { suggested_action: suggestedAction } : {},
+      ...autoAction !== void 0 ? { auto_action: autoAction } : {},
+      created_at: existing?.created_at ?? nowIso,
+      updated_at: nowIso
+    };
+    let seedHashes = [];
+    if (input.seed_seen_keys !== void 0) {
+      if (!Array.isArray(input.seed_seen_keys)) {
+        throw new Error("Invalid seed_seen_keys: expected array");
+      }
+      seedHashes = input.seed_seen_keys.map(
+        (key) => hashWatcherItemKey(sourceKind, key)
+      );
+    }
+    await this.store.put("watcher", id, watcher, { mergeFields: false });
+    const currentState = normalizeState(id, existingStateEnv?.data);
+    let nextState = currentState;
+    let shouldWriteState = !existingStateEnv;
+    if (seedHashes.length > 0) {
+      const merged = appendUniqueHashes(
+        currentState.seen_hashes,
+        seedHashes,
+        WATCHER_HASH_LIMIT
+      );
+      if (merged.addedCount > 0) {
+        nextState = {
+          ...currentState,
+          seen_hashes: merged.hashes
+        };
+        shouldWriteState = true;
+      }
+    }
+    if (shouldWriteState) {
+      await this.store.put("watcher_state", id, nextState, {
+        mergeFields: true
+      });
+    }
+    return { id, watcher, state: nextState };
+  }
+  async setMode(input, opts) {
+    const { watcher: existing, id } = await this.get(input.id);
+    const mode = assertEnum(
+      input.action_mode,
+      VALID_ACTION_MODES,
+      "action_mode"
+    );
+    const nowIso = (opts?.now ?? /* @__PURE__ */ new Date()).toISOString();
+    let nextWatcher;
+    if (mode === "notify_only") {
+      const { auto_action: _dropped, ...rest } = existing;
+      nextWatcher = {
+        ...rest,
+        action_mode: "notify_only",
+        updated_at: nowIso
+      };
+    } else {
+      if (opts?.allowAutoAct === false) {
+        throw new Error(
+          "Enabling auto_act via non-interactive CLI is forbidden; use interactive MCP chat (confirmed_auto_act: true) or 'perry watchers set-mode <id> auto_act --interactive'"
+        );
+      }
+      if (input.confirmed_auto_act !== true) {
+        throw new Error(
+          "Enabling auto_act requires confirmed_auto_act: true after user confirmation"
+        );
+      }
+      const nextAuto = sanitizeAutoActionFields(
+        input.auto_action,
+        existing.auto_action
+      );
+      nextWatcher = {
+        ...existing,
+        action_mode: "auto_act",
+        auto_action: {
+          ...nextAuto,
+          approved_at: nowIso,
+          approved_via: opts?.approvedVia ?? "interactive_chat"
+        },
+        updated_at: nowIso
+      };
+    }
+    await this.store.put("watcher", id, nextWatcher, { mergeFields: false });
+    return { id, watcher: nextWatcher };
+  }
+  async pause(id, now = /* @__PURE__ */ new Date()) {
+    const { watcher } = await this.get(id);
+    const next = {
+      ...watcher,
+      enabled: false,
+      updated_at: now.toISOString()
+    };
+    await this.store.put("watcher", id, next, { mergeFields: false });
+    return next;
+  }
+  async resume(id, now = /* @__PURE__ */ new Date()) {
+    const { watcher } = await this.get(id);
+    const next = {
+      ...watcher,
+      enabled: true,
+      updated_at: now.toISOString()
+    };
+    await this.store.put("watcher", id, next, { mergeFields: false });
+    return next;
+  }
+  async delete(id) {
+    assertUuid(id);
+    const existing = await this.store.get("watcher", id);
+    if (!existing) {
+      throw new Error(`Watcher not found: ${id}`);
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    await this.store.put(
+      "watcher",
+      id,
+      {
+        title: "",
+        enabled: false,
+        source_kind: existing.data.source_kind,
+        condition: "",
+        trigger_mode: "auto",
+        interval_minutes: WATCHER_DEFAULT_INTERVAL_MINUTES,
+        urgency: "normal",
+        action_mode: "notify_only",
+        created_at: nowIso,
+        updated_at: nowIso
+      },
+      { tombstone: true, mergeFields: false }
+    );
+    await this.store.put("watcher_state", id, defaultState(id), {
+      tombstone: true,
+      mergeFields: false
+    });
+    return { deleted: true, id };
+  }
+  async due(opts) {
+    if (opts?.platform !== void 0) {
+      assertEnum(opts.platform, VALID_PLATFORMS, "platform");
+    }
+    if (opts?.source_kind !== void 0) {
+      assertEnum(opts.source_kind, VALID_SOURCE_KINDS, "source_kind");
+    }
+    if (opts?.watcher_id !== void 0) {
+      assertUuid(opts.watcher_id);
+    }
+    const now = parseDateArg(opts?.now, "now");
+    const nowMs = now.getTime();
+    const { schedule, timezone } = await this.readScheduleAndTimezone();
+    const { localDate } = getLocalDateAndTime(now, timezone);
+    const inQuietHours = isWithinQuietHours(
+      now,
+      schedule.quiet_hours_start,
+      schedule.quiet_hours_end,
+      timezone
+    );
+    const enabled = await this.list({
+      enabled_only: true,
+      source_kind: opts?.source_kind
+    });
+    const due = [];
+    for (const item of enabled) {
+      if (opts?.watcher_id && item.id !== opts.watcher_id) continue;
+      const { watcher, state } = item;
+      const coveredByEvent = isNativeEventCovered(
+        opts?.platform,
+        watcher.source_kind
+      );
+      if (opts?.event_only) {
+        const isEventWatcher = watcher.trigger_mode === "event" || watcher.trigger_mode === "auto" && coveredByEvent;
+        if (!isEventWatcher) continue;
+      } else if (!opts?.include_event_covered && opts?.platform && watcher.trigger_mode === "auto" && coveredByEvent) {
+        continue;
+      }
+      if (watcher.action_mode === "notify_only" && watcher.active_hours && !isWithinActiveHours(now, watcher.active_hours, timezone)) {
+        continue;
+      }
+      if (state.last_checked_at) {
+        const lastCheckedMs = Date.parse(state.last_checked_at);
+        if (Number.isFinite(lastCheckedMs) && nowMs >= lastCheckedMs && nowMs - lastCheckedMs < watcher.interval_minutes * 6e4) {
+          continue;
+        }
+      }
+      due.push(item);
+    }
+    const deferred_ready = collectDeferredAlerts(enabled, inQuietHours);
+    return {
+      due,
+      deferred_ready,
+      in_quiet_hours: inQuietHours,
+      local_date: localDate
+    };
+  }
+  async listDeferredReady(now = /* @__PURE__ */ new Date()) {
+    const { schedule, timezone } = await this.readScheduleAndTimezone();
+    const inQuietHours = isWithinQuietHours(
+      now,
+      schedule.quiet_hours_start,
+      schedule.quiet_hours_end,
+      timezone
+    );
+    const enabled = await this.list({ enabled_only: true });
+    return {
+      alerts: collectDeferredAlerts(enabled, inQuietHours),
+      in_quiet_hours: inQuietHours,
+      timezone
+    };
+  }
+  async canAutoAct(id, now = /* @__PURE__ */ new Date()) {
+    const { watcher, state } = await this.get(id);
+    if (!watcher.enabled) {
+      return {
+        allowed: false,
+        reason: "watcher_paused",
+        remaining_this_hour: 0
+      };
+    }
+    if (watcher.action_mode !== "auto_act" || !watcher.auto_action) {
+      return {
+        allowed: false,
+        reason: "notify_only",
+        remaining_this_hour: 0
+      };
+    }
+    const { category, max_actions_per_hour, target_scope, instruction, allowed_tools } = watcher.auto_action;
+    if (category === "payments") {
+      return {
+        allowed: false,
+        reason: "payments_forbidden",
+        remaining_this_hour: 0
+      };
+    }
+    const trustCheck = await this.trust.check(category);
+    if (trustCheck.mode === "deny") {
+      return {
+        allowed: false,
+        reason: "trust_denied",
+        remaining_this_hour: 0,
+        category
+      };
+    }
+    const nowMs = now.getTime();
+    const usedThisHour = countInLastHour(state.recent_action_timestamps_ms, nowMs);
+    const remaining = Math.max(0, max_actions_per_hour - usedThisHour);
+    if (remaining <= 0) {
+      return {
+        allowed: false,
+        reason: "rate_limited",
+        remaining_this_hour: 0,
+        category
+      };
+    }
+    const grant = await issueWatcherGrant({
+      watcherId: id,
+      category,
+      allowedTools: allowed_tools,
+      nowMs,
+      grantsDir: this.grantsDir
+    });
+    return {
+      allowed: true,
+      remaining_this_hour: remaining,
+      category,
+      target_scope,
+      instruction,
+      grant_expires_at: new Date(grant.expires_at_ms).toISOString()
+    };
+  }
+  async recordCheck(input) {
+    const { watcher, state } = await this.get(input.id);
+    const status = assertEnum(input.status, VALID_STATUSES, "watcher status");
+    const checkedDate = parseDateArg(input.checked_at, "checked_at");
+    const checkedAtIso = checkedDate.toISOString();
+    const checkedAtMs = checkedDate.getTime();
+    const priorSeenSet = new Set(state.seen_hashes);
+    const ackedSet = new Set(state.acked_deferred_hashes);
+    const newSeenHashes = [];
+    if (input.new_seen_keys !== void 0) {
+      if (!Array.isArray(input.new_seen_keys)) {
+        throw new Error("Invalid new_seen_keys: expected array");
+      }
+      for (const key of input.new_seen_keys) {
+        newSeenHashes.push(hashWatcherItemKey(watcher.source_kind, key));
+      }
+    }
+    const mergedSeen = appendUniqueHashes(
+      state.seen_hashes,
+      newSeenHashes,
+      WATCHER_HASH_LIMIT
+    );
+    const alertMap = /* @__PURE__ */ new Map();
+    for (const existingAlert of state.deferred_alerts) {
+      if (!ackedSet.has(existingAlert.item_hash)) {
+        alertMap.set(existingAlert.item_hash, existingAlert);
+      }
+    }
+    if (input.deferred_alerts !== void 0) {
+      if (!Array.isArray(input.deferred_alerts)) {
+        throw new Error("Invalid deferred_alerts: expected array");
+      }
+      for (const rawAlert of input.deferred_alerts) {
+        const itemHash = hashWatcherItemKey(
+          watcher.source_kind,
+          rawAlert.item_key
+        );
+        if (priorSeenSet.has(itemHash) || ackedSet.has(itemHash)) {
+          continue;
+        }
+        const title = assertNonEmpty(rawAlert.title, "deferred_alert.title");
+        const summary = assertNonEmpty(
+          rawAlert.summary,
+          "deferred_alert.summary"
+        );
+        const detectedAt = rawAlert.detected_at ? parseDateArg(rawAlert.detected_at, "deferred_alert.detected_at").toISOString() : checkedAtIso;
+        const urgency = rawAlert.urgency !== void 0 ? assertEnum(rawAlert.urgency, VALID_URGENCIES, "deferred_alert.urgency") : void 0;
+        const suggestedAction = rawAlert.suggested_action?.trim() || void 0;
+        const nextAlert = {
+          item_hash: itemHash,
+          title,
+          summary,
+          detected_at: detectedAt,
+          ...suggestedAction !== void 0 ? { suggested_action: suggestedAction } : {},
+          ...urgency !== void 0 ? { urgency } : {}
+        };
+        const existingAlert = alertMap.get(itemHash);
+        if (!existingAlert || compareDetectedAt(detectedAt, existingAlert.detected_at) > 0 || existingAlert.title !== nextAlert.title || existingAlert.summary !== nextAlert.summary || existingAlert.suggested_action !== nextAlert.suggested_action || existingAlert.urgency !== nextAlert.urgency) {
+          alertMap.set(itemHash, nextAlert);
+        }
+      }
+    }
+    const nextDeferredAlerts = [...alertMap.values()].sort((a, b) => {
+      const cmp = compareDetectedAt(a.detected_at, b.detected_at);
+      if (cmp !== 0) return cmp;
+      return compareLex(a.item_hash, b.item_hash);
+    }).slice(-WATCHER_DEFERRED_ALERT_LIMIT);
+    const deferredChanged = nextDeferredAlerts.length !== state.deferred_alerts.length || nextDeferredAlerts.some((alert, idx) => {
+      const prev = state.deferred_alerts[idx];
+      return !prev || alert.item_hash !== prev.item_hash || alert.title !== prev.title || alert.summary !== prev.summary || alert.detected_at !== prev.detected_at || alert.suggested_action !== prev.suggested_action || alert.urgency !== prev.urgency;
+    });
+    const notifiedCount = input.notified_count ?? 0;
+    if (!Number.isInteger(notifiedCount) || notifiedCount < 0 || notifiedCount > MAX_NOTIFIED_COUNT_PER_CHECK) {
+      throw new Error(
+        `Invalid notified_count: expected integer 0..${MAX_NOTIFIED_COUNT_PER_CHECK}`
+      );
+    }
+    const nextNotificationTs = pruneTimestamps24h(
+      state.recent_notification_timestamps_ms,
+      checkedAtMs
+    );
+    for (let i = 0; i < notifiedCount; i += 1) {
+      pushUniqueTimestamp(nextNotificationTs, checkedAtMs);
+    }
+    const executedActions = input.executed_actions ?? [];
+    if (!Array.isArray(executedActions)) {
+      throw new Error("Invalid executed_actions: expected array");
+    }
+    const nextActionTs = pruneTimestamps24h(
+      state.recent_action_timestamps_ms,
+      checkedAtMs
+    );
+    const auditWarnings = [];
+    const addWarning = (w) => {
+      if (!auditWarnings.includes(w)) {
+        auditWarnings.push(w);
+      }
+    };
+    if (executedActions.length > 0) {
+      if (!watcher.enabled) addWarning("watcher_paused");
+      if (watcher.action_mode !== "auto_act" || !watcher.auto_action) {
+        addWarning("watcher_not_auto_act");
+      } else {
+        const trustCheck = await this.trust.check(watcher.auto_action.category);
+        if (trustCheck.mode === "deny") {
+          addWarning("trust_denied");
+        }
+      }
+      const maxActions = watcher.auto_action?.max_actions_per_hour ?? WATCHER_DEFAULT_MAX_ACTIONS_PER_HOUR;
+      const auditCategory = watcher.auto_action?.category ?? "drafts_and_vault";
+      const stagedActionTs = [...nextActionTs];
+      const preparedActions = [];
+      for (const actionEntry of executedActions) {
+        if (typeof actionEntry !== "object" || actionEntry === null || Array.isArray(actionEntry)) {
+          throw new Error("Invalid executed_action: expected object");
+        }
+        if (actionEntry.status !== "executed" && actionEntry.status !== "failed") {
+          throw new Error(
+            `Invalid executed_action.status: "${String(actionEntry.status)}"`
+          );
+        }
+        const target = assertNonEmpty(
+          actionEntry.target,
+          "executed_action.target"
+        );
+        const preview = assertNonEmpty(
+          actionEntry.preview,
+          "executed_action.preview"
+        );
+        const executedAtIso = actionEntry.executed_at ? parseDateArg(
+          actionEntry.executed_at,
+          "executed_action.executed_at"
+        ).toISOString() : checkedAtIso;
+        const executedAtMs = Date.parse(executedAtIso);
+        if (watcher.auto_action && countInLastHour(stagedActionTs, executedAtMs) >= maxActions) {
+          addWarning("rate_limit_exceeded");
+        }
+        pushUniqueTimestamp(stagedActionTs, executedAtMs);
+        const noteParts = [];
+        if (actionEntry.note && actionEntry.note.trim().length > 0) {
+          noteParts.push(actionEntry.note.trim());
+        }
+        if (actionEntry.item_key !== void 0) {
+          noteParts.push(
+            `hash:${hashWatcherItemKey(watcher.source_kind, actionEntry.item_key)}`
+          );
+        }
+        if (auditWarnings.length > 0) {
+          noteParts.push(`warnings:${auditWarnings.join(",")}`);
+        }
+        preparedActions.push({
+          status: actionEntry.status,
+          target,
+          preview,
+          executed_at: executedAtIso,
+          ...noteParts.length > 0 ? { note: noteParts.join(" | ") } : {}
+        });
+      }
+      nextActionTs.length = 0;
+      nextActionTs.push(...stagedActionTs);
+      for (const prepared of preparedActions) {
+        await this.trust.recordDirectOutcome({
+          category: auditCategory,
+          action: `watcher_auto_act:${input.id}`,
+          status: prepared.status,
+          target: prepared.target,
+          preview: prepared.preview,
+          executed_at: prepared.executed_at,
+          ...prepared.note !== void 0 ? { note: prepared.note } : {}
+        });
+      }
+    }
+    const sanitizedError = input.error !== void 0 ? sanitizeLastError(input.error) : void 0;
+    const isSilentNoop = status === "ok_silent" && !input.force_touch_checked_at && mergedSeen.addedCount === 0 && !deferredChanged && executedActions.length === 0 && notifiedCount === 0 && state.last_status !== "error";
+    if (isSilentNoop) {
+      return { written: false, state };
+    }
+    const nextLastError = status === "error" ? sanitizedError !== void 0 ? sanitizedError : state.last_error : void 0;
+    const nextState = {
+      watcher_id: input.id,
+      last_checked_at: checkedAtIso,
+      last_status: status,
+      seen_hashes: mergedSeen.hashes,
+      acked_deferred_hashes: state.acked_deferred_hashes,
+      deferred_alerts: nextDeferredAlerts,
+      recent_action_timestamps_ms: nextActionTs.sort((a, b) => a - b),
+      recent_notification_timestamps_ms: nextNotificationTs.sort((a, b) => a - b),
+      ...nextLastError !== void 0 ? { last_error: nextLastError } : {}
+    };
+    await this.store.put("watcher_state", input.id, nextState, {
+      mergeFields: true
+    });
+    return {
+      written: true,
+      ...auditWarnings.length > 0 ? { audit_warnings: auditWarnings } : {},
+      state: nextState
+    };
+  }
+  async ackDeferred(id, itemHashes, opts) {
+    const { state } = await this.get(id);
+    if (itemHashes !== void 0 && !Array.isArray(itemHashes)) {
+      throw new Error("Invalid item_hashes: expected array");
+    }
+    const extraTsRaw = opts?.notificationTimestampsMs;
+    if (extraTsRaw !== void 0) {
+      if (!Array.isArray(extraTsRaw)) {
+        throw new Error("Invalid notificationTimestampsMs: expected array");
+      }
+      for (const ts of extraTsRaw) {
+        if (typeof ts !== "number" || !Number.isFinite(ts) || ts < 0) {
+          throw new Error(
+            "Invalid notificationTimestampsMs entry: expected finite non-negative number"
+          );
+        }
+      }
+    }
+    const targets = itemHashes && itemHashes.length > 0 ? itemHashes.map((h) => {
+      if (typeof h !== "string" || !SHA256_HEX_RE.test(h)) {
+        throw new Error(
+          "Invalid item_hash: expected lowercase 64-char hex SHA-256"
+        );
+      }
+      return h;
+    }) : state.deferred_alerts.map((a) => a.item_hash);
+    const extraTs = extraTsRaw ?? [];
+    if (targets.length === 0 && extraTs.length === 0) {
+      return { remaining: state.deferred_alerts.length, written: false };
+    }
+    const mergedAcked = appendUniqueHashes(
+      state.acked_deferred_hashes,
+      targets,
+      WATCHER_HASH_LIMIT
+    );
+    const ackedSet = new Set(mergedAcked.hashes);
+    const remainingAlerts = state.deferred_alerts.filter(
+      (a) => !ackedSet.has(a.item_hash)
+    );
+    const refMs = typeof opts?.refMs === "number" && Number.isFinite(opts.refMs) ? opts.refMs : Date.now();
+    const prevNotificationTs = state.recent_notification_timestamps_ms;
+    const nextNotificationTs = extraTs.length > 0 ? pruneTimestamps24h([...prevNotificationTs, ...extraTs], refMs) : prevNotificationTs;
+    const notifTsChanged = extraTs.length > 0 && (nextNotificationTs.length !== prevNotificationTs.length || nextNotificationTs.some((ts, idx) => ts !== prevNotificationTs[idx]));
+    if (mergedAcked.addedCount === 0 && remainingAlerts.length === state.deferred_alerts.length && !notifTsChanged) {
+      return { remaining: remainingAlerts.length, written: false };
+    }
+    const nextState = {
+      watcher_id: id,
+      ...state.last_checked_at !== void 0 ? { last_checked_at: state.last_checked_at } : {},
+      last_status: state.last_status,
+      seen_hashes: state.seen_hashes,
+      acked_deferred_hashes: mergedAcked.hashes,
+      deferred_alerts: remainingAlerts,
+      recent_action_timestamps_ms: state.recent_action_timestamps_ms,
+      recent_notification_timestamps_ms: nextNotificationTs,
+      ...state.last_error !== void 0 ? { last_error: state.last_error } : {}
+    };
+    await this.store.put("watcher_state", id, nextState, {
+      mergeFields: true
+    });
+    return { remaining: remainingAlerts.length, written: true };
+  }
+  async renderSetup(platform, watcherId, opts) {
+    assertEnum(platform, VALID_PLATFORMS, "platform");
+    const targetWatchers = watcherId !== void 0 ? [await this.get(watcherId)] : await this.list({ enabled_only: true });
+    const { schedule, timezone } = await this.readScheduleAndTimezone();
+    const recommendedInterval = targetWatchers.length > 0 ? Math.max(
+      MIN_PLATFORM_INTERVAL_MINUTES,
+      Math.min(...targetWatchers.map((w) => w.watcher.interval_minutes))
+    ) : MIN_PLATFORM_INTERVAL_MINUTES;
+    const eventWatchers = targetWatchers.filter(
+      (w) => w.watcher.trigger_mode === "event" || w.watcher.trigger_mode === "auto" && isNativeEventCovered(platform, w.watcher.source_kind)
+    );
+    const scheduleWatchers = targetWatchers.filter(
+      (w) => !eventWatchers.includes(w)
+    );
+    const strategy = platform === "antigravity" ? "schedule" : eventWatchers.length > 0 && scheduleWatchers.length > 0 ? "hybrid" : eventWatchers.length > 0 ? "event" : "schedule";
+    const prompt = buildWatchersPrompt(platform, timezone, schedule, watcherId);
+    if (platform === "antigravity") {
+      const sidecar = generateAntigravityWatchersSidecar(
+        targetWatchers,
+        schedule,
+        timezone,
+        opts?.workspaceDir,
+        { watcherId }
+      );
+      const instructions2 = [
+        `Antigravity setup (unified cron sweep every ${recommendedInterval} min in ${timezone}):`,
+        "1. Connect an isolated MCP profile running `perry mcp --watcher-mode`.",
+        "2. Paste the generated prompt into Cloud Automations, or review and enable the generated sidecar.json on desktop (disabled by default).",
+        "3. Confirm the narrow non-wildcard access_grants in the Antigravity UI before enabling."
+      ].join("\n");
+      return {
+        strategy,
+        instructions: instructions2,
+        prompt,
+        recommended_interval_minutes: recommendedInterval,
+        sidecar
+      };
+    }
+    if (platform === "claude") {
+      const instructions2 = [
+        `Claude setup (${strategy}):`,
+        "- Event-triggered GitHub watchers: create a Claude Cloud Routine triggered by GitHub events (or HTTP API) with Mobile Push enabled.",
+        `- All other watchers (calendar, email, web, tasks, custom): create one shared Claude Cloud Routine (/schedule) every ${recommendedInterval} min in ${timezone} using official connectors and Mobile Push.`,
+        "- Connect an isolated `perry mcp --watcher-mode` profile and keep the Silence-on-Git rule (send nothing when there are no new items)."
+      ].join("\n");
+      return {
+        strategy,
+        instructions: instructions2,
+        prompt,
+        recommended_interval_minutes: recommendedInterval
+      };
+    }
+    const instructions = [
+      `Codex setup (${strategy} \u2014 event triggers and cron schedules are separate automations in Codex):`,
+      "- Event-Triggered Automation (Scheduled section): use native Gmail or GitHub triggers for email/github watchers (instant delivery into Scheduled inbox).",
+      `- Scheduled Automation (single sweep): run every ${recommendedInterval} min in ${timezone} for calendar, web, tasks, and custom watchers using an isolated \`perry mcp --watcher-mode\` profile.`,
+      "- Speed tip: to get near-instant alerts for a calendar, tracker, or other service without custom scripts, turn on that service's built-in email notifications to Gmail so Codex's native Gmail trigger catches them automatically."
+    ].join("\n");
+    return {
+      strategy,
+      instructions,
+      prompt,
+      recommended_interval_minutes: recommendedInterval
+    };
+  }
+};
+
+// src/proactive/runner.ts
+var VALID_RITUAL_TYPES = /* @__PURE__ */ new Set([
+  "morning",
+  "evening",
+  "weekly",
+  "reminders",
+  "deadline"
+]);
+var ONE_HOUR_MS2 = 60 * 60 * 1e3;
+var STALE_LOCK_MS = 60 * 1e3;
+var LOCK_WAIT_MS = 15;
+var LOCK_MAX_WAIT_MS = 10 * 1e3;
+var inProcessVaultLocks = /* @__PURE__ */ new Map();
+var RITUAL_TITLES = {
+  morning: "Morning plan",
+  evening: "Evening check-in",
+  weekly: "Weekly review",
+  reminders: "Reminders"
+};
+function canonicalRitualType(ritual) {
+  if (!VALID_RITUAL_TYPES.has(ritual)) {
+    throw new Error(`Invalid ritual type: ${String(ritual)}`);
+  }
+  return ritual === "deadline" ? "reminders" : ritual;
+}
 async function readScheduleConfig(store) {
   const byDefault = await store.get("schedule", "default");
   const stored = byDefault?.data ?? (await store.list("schedule"))[0]?.data;
@@ -1208,19 +2818,19 @@ async function withInProcessLock(key, fn) {
 }
 function getPerUserLockDir(env = process.env) {
   if (process.platform === "win32") {
-    const localAppData = env.LOCALAPPDATA || path2.join(os2.homedir(), "AppData", "Local");
-    return path2.join(localAppData, "perry-agent", "locks");
+    const localAppData = env.LOCALAPPDATA || path4.join(os3.homedir(), "AppData", "Local");
+    return path4.join(localAppData, "perry-agent", "locks");
   }
   const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
-  if (env.XDG_RUNTIME_DIR && env.XDG_RUNTIME_DIR.length > 0 && path2.isAbsolute(env.XDG_RUNTIME_DIR)) {
-    return path2.join(env.XDG_RUNTIME_DIR, "perry-agent");
+  if (env.XDG_RUNTIME_DIR && env.XDG_RUNTIME_DIR.length > 0 && path4.isAbsolute(env.XDG_RUNTIME_DIR)) {
+    return path4.join(env.XDG_RUNTIME_DIR, "perry-agent");
   }
-  return path2.join(os2.tmpdir(), `perry-agent-${uid}`);
+  return path4.join(os3.tmpdir(), `perry-agent-${uid}`);
 }
 async function ensurePerUserLockDir() {
   const lockDir = getPerUserLockDir();
-  await mkdir2(lockDir, { recursive: true, mode: 448 });
-  const dirStat = await lstat2(lockDir);
+  await mkdir3(lockDir, { recursive: true, mode: 448 });
+  const dirStat = await lstat3(lockDir);
   if (!dirStat.isDirectory()) {
     throw new Error(`Ritual lock directory is not a real directory: ${lockDir}`);
   }
@@ -1238,17 +2848,17 @@ async function ensurePerUserLockDir() {
 }
 async function withFileLock(lockKey, fn) {
   const lockDir = await ensurePerUserLockDir();
-  const lockHash = createHash("sha256").update(lockKey).digest("hex").slice(0, 32);
-  const lockPath = path2.join(lockDir, `perry-ritual-${lockHash}.lock`);
+  const lockHash = createHash2("sha256").update(lockKey).digest("hex").slice(0, 32);
+  const lockPath = path4.join(lockDir, `perry-ritual-${lockHash}.lock`);
   const deadline = Date.now() + LOCK_MAX_WAIT_MS;
   let acquired = false;
   while (!acquired) {
     try {
-      const fh = await open2(lockPath, "wx", 384);
+      const fh = await open3(lockPath, "wx", 384);
       try {
         await fh.close();
       } catch (closeErr) {
-        await unlink2(lockPath).catch(() => {
+        await unlink3(lockPath).catch(() => {
         });
         throw closeErr;
       }
@@ -1259,9 +2869,9 @@ async function withFileLock(lockKey, fn) {
         throw err;
       }
       try {
-        const st = await lstat2(lockPath);
+        const st = await lstat3(lockPath);
         if (st.isFile() && Date.now() - st.mtimeMs > STALE_LOCK_MS) {
-          await unlink2(lockPath).catch(() => {
+          await unlink3(lockPath).catch(() => {
           });
           continue;
         }
@@ -1279,7 +2889,7 @@ async function withFileLock(lockKey, fn) {
   try {
     return await fn();
   } finally {
-    await unlink2(lockPath).catch(() => {
+    await unlink3(lockPath).catch(() => {
     });
   }
 }
@@ -1335,8 +2945,144 @@ function extractRecentSentTimestampsMs(runs, nowMs) {
   }
   return timestamps;
 }
+function extractRecentWatcherNotificationTimestampsMs(states, nowMs) {
+  const timestamps = [];
+  for (const env of states) {
+    const rawList = env.data?.recent_notification_timestamps_ms;
+    if (!Array.isArray(rawList)) continue;
+    const perWatcher = /* @__PURE__ */ new Set();
+    for (const ts of rawList) {
+      if (typeof ts === "number" && Number.isFinite(ts) && ts >= 0 && ts <= nowMs && nowMs - ts < ONE_HOUR_MS2) {
+        perWatcher.add(ts);
+      }
+    }
+    timestamps.push(...perWatcher);
+  }
+  return timestamps;
+}
+async function flushDeferredWatcherAlerts(store, trust, opts) {
+  const now = opts?.now ?? /* @__PURE__ */ new Date();
+  const nowMs = now.getTime();
+  const manifest = await store.ensureInitialized();
+  const notifyFn = opts?.notify ?? sendOsNotification;
+  return withVaultRitualLock(manifest.vault_id, async () => {
+    const [schedule, profileTz] = await Promise.all([
+      readScheduleConfig(store),
+      readProfileTimezone(store)
+    ]);
+    const effectiveTz = profileTz?.trim() || schedule.timezone;
+    const { timeZone } = getLocalDateAndTime(now, effectiveTz);
+    const effectiveSchedule = { ...schedule, timezone: timeZone };
+    const inQuietHours = isWithinQuietHours(
+      now,
+      effectiveSchedule.quiet_hours_start,
+      effectiveSchedule.quiet_hours_end,
+      effectiveSchedule.timezone
+    );
+    const manager = new WatcherManager(store, trust);
+    const enabledWatchers = await manager.list({ enabled_only: true });
+    const hasAnyDeferred = enabledWatchers.some((entry) => {
+      const acked = new Set(entry.state.acked_deferred_hashes);
+      return entry.state.deferred_alerts.some((a) => !acked.has(a.item_hash));
+    });
+    if (!hasAnyDeferred) {
+      return { flushed: 0, skipped_reason: "empty", written: false };
+    }
+    const readyAlerts = collectDeferredAlerts(enabledWatchers, inQuietHours);
+    if (readyAlerts.length === 0) {
+      return { flushed: 0, skipped_reason: "quiet_hours", written: false };
+    }
+    const [existingRuns, existingStates] = await Promise.all([
+      store.list("ritual_run"),
+      store.list("watcher_state")
+    ]);
+    const recentSentTimestampsMs = [
+      ...extractRecentSentTimestampsMs(existingRuns, nowMs),
+      ...extractRecentWatcherNotificationTimestampsMs(existingStates, nowMs)
+    ];
+    const maxPerHour = effectiveSchedule.max_notifications_per_hour;
+    if (!Number.isFinite(maxPerHour) || maxPerHour <= 0 || recentSentTimestampsMs.length >= maxPerHour) {
+      return { flushed: 0, skipped_reason: "rate_limited", written: false };
+    }
+    const scheduleForNotify = inQuietHours ? {
+      ...effectiveSchedule,
+      quiet_hours_start: "00:00",
+      quiet_hours_end: "00:00"
+    } : effectiveSchedule;
+    const deliveredByWatcher = /* @__PURE__ */ new Map();
+    let flushed = 0;
+    let skippedReason;
+    let written = false;
+    let notifyError;
+    let hasNotifyError = false;
+    try {
+      for (const alert of readyAlerts) {
+        if (recentSentTimestampsMs.length >= maxPerHour) {
+          skippedReason = "rate_limited";
+          break;
+        }
+        const title = `${alert.watcher_title}: ${alert.title}`;
+        const body = alert.suggested_action ? `${alert.summary}
+Suggested: ${alert.suggested_action}` : alert.summary;
+        const notifyResult = await notifyFn(title, body, {
+          schedule: scheduleForNotify,
+          now,
+          recentSentTimestampsMs
+        });
+        if (!notifyResult.sent) {
+          skippedReason = notifyResult.reason;
+          break;
+        }
+        const ts = pushUniqueTimestamp(recentSentTimestampsMs, nowMs);
+        flushed += 1;
+        let bucket = deliveredByWatcher.get(alert.watcher_id);
+        if (!bucket) {
+          bucket = { hashes: [], timestamps: [] };
+          deliveredByWatcher.set(alert.watcher_id, bucket);
+        }
+        bucket.hashes.push(alert.item_hash);
+        bucket.timestamps.push(ts);
+      }
+    } catch (err) {
+      notifyError = err;
+      hasNotifyError = true;
+    }
+    let firstPersistError;
+    let hasPersistError = false;
+    for (const [watcherId, bucket] of deliveredByWatcher.entries()) {
+      try {
+        const ackRes = await manager.ackDeferred(watcherId, bucket.hashes, {
+          notificationTimestampsMs: bucket.timestamps,
+          refMs: nowMs
+        });
+        if (ackRes.written) {
+          written = true;
+        }
+      } catch (err) {
+        if (!hasPersistError) {
+          firstPersistError = err;
+          hasPersistError = true;
+        }
+      }
+    }
+    if (hasNotifyError) {
+      throw notifyError;
+    }
+    if (hasPersistError) {
+      throw firstPersistError;
+    }
+    if (flushed === 0) {
+      return {
+        flushed: 0,
+        ...skippedReason ? { skipped_reason: skippedReason } : {},
+        written
+      };
+    }
+    return { flushed, written };
+  });
+}
 function makeRitualRunId(canonicalRitual, localDate) {
-  const digest = createHash("sha256").update(`${canonicalRitual}|${localDate}`).digest("hex").slice(0, 32);
+  const digest = createHash2("sha256").update(`${canonicalRitual}|${localDate}`).digest("hex").slice(0, 32);
   return `ritual-${digest}`;
 }
 async function runRitual(store, trust, ritual, opts) {
@@ -1354,7 +3100,10 @@ async function runRitual(store, trust, ritual, opts) {
   const runId = makeRitualRunId(canonicalRitual, localDate);
   const ranAt = now.toISOString();
   const gate = await withVaultRitualLock(manifest.vault_id, async () => {
-    const existingRuns = await store.list("ritual_run");
+    const [existingRuns, existingWatcherStates] = await Promise.all([
+      store.list("ritual_run"),
+      store.list("watcher_state")
+    ]);
     const alreadyRan = existingRuns.some((env) => {
       if (!VALID_RITUAL_TYPES.has(env.data.ritual_type)) return false;
       return canonicalRitualType(env.data.ritual_type) === canonicalRitual && env.data.local_date === localDate && env.data.status !== "failed";
@@ -1366,7 +3115,10 @@ async function runRitual(store, trust, ritual, opts) {
     if (canonicalRitual === "reminders" && briefing2.urgent_tasks.length === 0 && briefing2.pending_approvals.length === 0) {
       return { proceed: false, result: { status: "skipped_empty" } };
     }
-    const recentSentTimestampsMs2 = extractRecentSentTimestampsMs(existingRuns, nowMs);
+    const recentSentTimestampsMs2 = [
+      ...extractRecentSentTimestampsMs(existingRuns, nowMs),
+      ...extractRecentWatcherNotificationTimestampsMs(existingWatcherStates, nowMs)
+    ];
     if (isWithinQuietHours(
       now,
       effectiveSchedule.quiet_hours_start,
@@ -1399,6 +3151,21 @@ async function runRitual(store, trust, ritual, opts) {
     return { proceed: true, briefing: briefing2, recentSentTimestampsMs: recentSentTimestampsMs2 };
   });
   if (!gate.proceed) {
+    if (canonicalRitual === "reminders") {
+      const flushRes = await flushDeferredWatcherAlerts(store, trust, {
+        now,
+        notify: opts?.notify
+      });
+      if (flushRes.flushed > 0) {
+        return {
+          status: "sent",
+          summary: `Flushed ${flushRes.flushed} deferred watcher alert${flushRes.flushed === 1 ? "" : "s"}.`
+        };
+      }
+      if (gate.result.status === "skipped_empty" && !gate.result.reason && (flushRes.skipped_reason === "quiet_hours" || flushRes.skipped_reason === "rate_limited")) {
+        return { status: "skipped_empty", reason: flushRes.skipped_reason };
+      }
+    }
     return gate.result;
   }
   const { briefing, recentSentTimestampsMs } = gate;
@@ -1476,6 +3243,18 @@ async function runRitual(store, trust, ritual, opts) {
       },
       { mergeFields: false }
     );
+    if (canonicalRitual === "reminders") {
+      const flushRes = await flushDeferredWatcherAlerts(store, trust, {
+        now,
+        notify: opts?.notify
+      });
+      if (flushRes.flushed > 0) {
+        return {
+          status: "sent",
+          summary: `Flushed ${flushRes.flushed} deferred watcher alert${flushRes.flushed === 1 ? "" : "s"}.`
+        };
+      }
+    }
     return {
       status: "skipped_empty",
       ...notifyResult.reason ? { reason: notifyResult.reason } : {}
@@ -1495,24 +3274,279 @@ async function runRitual(store, trust, ritual, opts) {
     },
     { mergeFields: false }
   );
+  if (canonicalRitual === "reminders") {
+    try {
+      await flushDeferredWatcherAlerts(store, trust, {
+        now,
+        notify: opts?.notify
+      });
+    } catch {
+    }
+  }
   return { status: resultStatus, summary };
 }
 
 // src/proactive/scheduler.ts
 import { execFile as execFile2 } from "node:child_process";
-import { randomBytes as randomBytes2 } from "node:crypto";
+import { randomBytes as randomBytes3 } from "node:crypto";
 import { constants } from "node:fs";
-import { access as access2, lstat as lstat3, mkdir as mkdir3, open as open3, readdir as readdir2, rename as rename2, unlink as unlink3 } from "node:fs/promises";
-import os3 from "node:os";
-import path3 from "node:path";
+import { access as access2, lstat as lstat4, mkdir as mkdir4, open as open4, readdir as readdir3, rename as rename3, unlink as unlink4 } from "node:fs/promises";
+import os4 from "node:os";
+import path5 from "node:path";
 import { promisify as promisify2 } from "node:util";
+
+// src/core/trust.ts
+import { randomUUID as randomUUID3 } from "node:crypto";
+var TRUST_MODES = ["auto", "ask", "deny"];
+var VALID_CATEGORIES3 = new Set(TRUST_CATEGORIES);
+var VALID_MODES = new Set(TRUST_MODES);
+var VALID_OUTCOMES = /* @__PURE__ */ new Set(["executed", "declined", "failed"]);
+var SAFE_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+var AUDIT_HISTORY_CONCURRENCY = 16;
+var TRUST_RANK = {
+  auto: 0,
+  ask: 1,
+  deny: 2
+};
+var DEFAULT_TRUST_POLICIES = Object.freeze({
+  read_only: "auto",
+  drafts_and_vault: "auto",
+  file_organize: "ask",
+  comms_send: "ask",
+  calendar_write: "ask",
+  file_delete: "ask",
+  web_submit: "ask",
+  payments: "deny"
+});
+var TrustEscalationForbiddenError = class extends Error {
+  constructor(category, currentMode, requestedMode) {
+    super(
+      `Trust escalation forbidden for "${category}": cannot loosen from "${currentMode}" to "${requestedMode}". Use out-of-band confirmation instead.`
+    );
+    this.name = "TrustEscalationForbiddenError";
+  }
+};
+function assertTrustCategory(category) {
+  if (!VALID_CATEGORIES3.has(category)) {
+    throw new Error(`Invalid trust category: ${category}`);
+  }
+}
+function assertTrustMode(mode) {
+  if (!VALID_MODES.has(mode)) {
+    throw new Error(`Invalid trust mode: ${mode}`);
+  }
+}
+function assertApprovalOutcome(outcome) {
+  if (!VALID_OUTCOMES.has(outcome)) {
+    throw new Error(`Invalid approval outcome: ${outcome}`);
+  }
+}
+function assertSafeApprovalId(approvalId) {
+  if (typeof approvalId !== "string" || !SAFE_ID_REGEX.test(approvalId)) {
+    throw new Error("Invalid approvalId: must be a safe opaque identifier");
+  }
+}
+function assertNonEmptyText(value, label) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  return value.trim();
+}
+var TrustManager = class {
+  store;
+  approvalLocks = /* @__PURE__ */ new Map();
+  constructor(store) {
+    this.store = store;
+  }
+  async withApprovalLock(approvalId, fn) {
+    const previous = this.approvalLocks.get(approvalId) ?? Promise.resolve();
+    let release;
+    const current = new Promise((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.approvalLocks.set(approvalId, tail);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.approvalLocks.get(approvalId) === tail) {
+        this.approvalLocks.delete(approvalId);
+      }
+    }
+  }
+  async check(category) {
+    assertTrustCategory(category);
+    const stored = await this.store.get("trust_policy", category);
+    let mode = DEFAULT_TRUST_POLICIES[category];
+    if (stored) {
+      assertTrustMode(stored.data.mode);
+      mode = stored.data.mode;
+    }
+    return { mode, allowed: mode === "auto" };
+  }
+  async listPolicies() {
+    const policies = { ...DEFAULT_TRUST_POLICIES };
+    const storedList = await this.store.list("trust_policy");
+    for (let i = storedList.length - 1; i >= 0; i -= 1) {
+      const env = storedList[i];
+      if (VALID_CATEGORIES3.has(env.data.category) && env.id === env.data.category) {
+        assertTrustMode(env.data.mode);
+        policies[env.data.category] = env.data.mode;
+      }
+    }
+    return policies;
+  }
+  async tighten(category, mode) {
+    assertTrustCategory(category);
+    assertTrustMode(mode);
+    return this.withApprovalLock(`policy:${category}`, async () => {
+      const current = await this.check(category);
+      if (TRUST_RANK[mode] < TRUST_RANK[current.mode]) {
+        throw new TrustEscalationForbiddenError(category, current.mode, mode);
+      }
+      if (mode === current.mode) {
+        return mode;
+      }
+      const data = {
+        category,
+        mode,
+        updated_at: (/* @__PURE__ */ new Date()).toISOString(),
+        updated_by: "agent_tighten"
+      };
+      await this.store.put("trust_policy", category, data, { mergeFields: false });
+      return mode;
+    });
+  }
+  async setPolicyOutOfBand(category, mode) {
+    assertTrustCategory(category);
+    assertTrustMode(mode);
+    const data = {
+      category,
+      mode,
+      updated_at: (/* @__PURE__ */ new Date()).toISOString(),
+      updated_by: "out_of_band"
+    };
+    await this.store.put("trust_policy", category, data, { mergeFields: false });
+    return mode;
+  }
+  async requestApproval(input) {
+    assertTrustCategory(input.category);
+    const action = assertNonEmptyText(input.action, "action");
+    const preview = assertNonEmptyText(input.preview, "preview");
+    const approvalId = randomUUID3();
+    const record = {
+      approval_id: approvalId,
+      status: "pending",
+      category: input.category,
+      action,
+      ...input.target !== void 0 ? { target: input.target } : {},
+      preview,
+      ...input.impact !== void 0 ? { impact: input.impact } : {},
+      requested_at: (/* @__PURE__ */ new Date()).toISOString(),
+      ...input.platform !== void 0 ? { platform: input.platform } : {}
+    };
+    await this.store.put("approval", approvalId, record, { mergeFields: false });
+    return record;
+  }
+  async recordOutcome(approvalId, outcome, note) {
+    assertSafeApprovalId(approvalId);
+    assertApprovalOutcome(outcome);
+    return this.withApprovalLock(approvalId, async () => {
+      const existing = await this.store.get("approval", approvalId);
+      if (!existing) {
+        throw new Error(`Approval not found: ${approvalId}`);
+      }
+      if (existing.data.status !== "pending") {
+        throw new Error(
+          `Approval ${approvalId} is already resolved with status "${existing.data.status}"`
+        );
+      }
+      const updated = {
+        ...existing.data,
+        status: outcome,
+        resolved_at: (/* @__PURE__ */ new Date()).toISOString(),
+        ...note !== void 0 ? { outcome_note: note } : {}
+      };
+      await this.store.put("approval", approvalId, updated, { mergeFields: false });
+      return updated;
+    });
+  }
+  async recordDirectOutcome(input) {
+    assertTrustCategory(input.category);
+    if (input.status !== "executed" && input.status !== "failed") {
+      throw new Error(`Invalid direct outcome status: ${String(input.status)}`);
+    }
+    const action = assertNonEmptyText(input.action, "action");
+    const preview = assertNonEmptyText(input.preview, "preview");
+    const executedAt = input.executed_at !== void 0 ? assertNonEmptyText(input.executed_at, "executed_at") : (/* @__PURE__ */ new Date()).toISOString();
+    if (!Number.isFinite(Date.parse(executedAt))) {
+      throw new Error("executed_at must be a valid timestamp");
+    }
+    const approvalId = randomUUID3();
+    const record = {
+      approval_id: approvalId,
+      status: input.status,
+      category: input.category,
+      action,
+      ...input.target !== void 0 ? { target: input.target } : {},
+      preview,
+      ...input.impact !== void 0 ? { impact: input.impact } : {},
+      requested_at: executedAt,
+      resolved_at: executedAt,
+      ...input.note !== void 0 ? { outcome_note: input.note } : {},
+      ...input.platform !== void 0 ? { platform: input.platform } : {}
+    };
+    await this.store.put("approval", approvalId, record, { mergeFields: false });
+    return record;
+  }
+  async listPending() {
+    const records = await this.store.list("approval");
+    return records.filter((env) => env.data.status === "pending").map((env) => env.data);
+  }
+  async auditLog(limit) {
+    if (limit !== void 0) {
+      if (!Number.isFinite(limit) || limit <= 0) {
+        return [];
+      }
+    }
+    const records = await this.store.list("approval", {
+      includeDeleted: true
+    });
+    const events = [];
+    for (let i = 0; i < records.length; i += AUDIT_HISTORY_CONCURRENCY) {
+      const batch = records.slice(i, i + AUDIT_HISTORY_CONCURRENCY);
+      const histories = await Promise.all(
+        batch.map((env) => this.store.getHistory("approval", env.id))
+      );
+      for (const history of histories) {
+        events.push(...history);
+      }
+    }
+    events.sort((a, b) => {
+      if (a.timestamp_ms !== b.timestamp_ms) {
+        return b.timestamp_ms - a.timestamp_ms;
+      }
+      if (a.data.status !== b.data.status) {
+        if (a.data.status === "pending") return 1;
+        if (b.data.status === "pending") return -1;
+      }
+      return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+    });
+    const sliced = limit !== void 0 ? events.slice(0, Math.floor(limit)) : events;
+    return sliced.map((env) => env.data);
+  }
+};
+
+// src/proactive/scheduler.ts
 var execFileAsync2 = promisify2(execFile2);
-var HH_MM_REGEX2 = /^([01]\d|2[0-3]):[0-5]\d$/;
-var SAFE_TIMEZONE_REGEX = /^[A-Za-z0-9_+\-/]+$/;
+var HH_MM_REGEX3 = /^([01]\d|2[0-3]):[0-5]\d$/;
+var SAFE_TIMEZONE_REGEX2 = /^[A-Za-z0-9_+\-/]+$/;
 var WEEKDAYS_SYSTEMD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 var WEEKDAYS_WIN = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
 function parseTime(value, label) {
-  if (typeof value !== "string" || !HH_MM_REGEX2.test(value)) {
+  if (typeof value !== "string" || !HH_MM_REGEX3.test(value)) {
     throw new Error(`Invalid ${label}: "${String(value)}" (expected HH:MM)`);
   }
   const [hourStr, minStr] = value.split(":");
@@ -1524,8 +3558,8 @@ function assertValidWeeklyDay(day) {
   }
   return day;
 }
-function assertValidTimezone(timezone) {
-  if (typeof timezone !== "string" || timezone.length === 0 || !SAFE_TIMEZONE_REGEX.test(timezone)) {
+function assertValidTimezone2(timezone) {
+  if (typeof timezone !== "string" || timezone.length === 0 || !SAFE_TIMEZONE_REGEX2.test(timezone)) {
     throw new Error(`Invalid timezone: "${String(timezone)}"`);
   }
   new Intl.DateTimeFormat("en-US", { timeZone: timezone });
@@ -1544,15 +3578,15 @@ function isAbsolutePerryBin(bin, platform) {
   if (platform === "win32") {
     return /^[A-Za-z]:[\\/]/.test(bin) || /^\\\\/.test(bin);
   }
-  return path3.posix.isAbsolute(bin);
+  return path5.posix.isAbsolute(bin);
 }
 async function resolveDefaultPerryBin(platform) {
   if (process.platform === platform) {
     const binName = platform === "win32" ? "perry.exe" : "perry";
     const mode = platform === "win32" ? constants.F_OK : constants.X_OK;
-    const dirs = (process.env.PATH ?? "").split(path3.delimiter).filter(Boolean);
+    const dirs = (process.env.PATH ?? "").split(path5.delimiter).filter(Boolean);
     for (const dir of dirs) {
-      const candidate = path3.join(dir, binName);
+      const candidate = path5.join(dir, binName);
       if (!isAbsolutePerryBin(candidate, platform)) continue;
       try {
         await access2(candidate, mode);
@@ -1561,7 +3595,7 @@ async function resolveDefaultPerryBin(platform) {
       }
     }
     const argv1 = process.argv[1];
-    if (argv1 && isAbsolutePerryBin(argv1, platform) && /^(perry|index)\.(mjs|cjs|js)$/i.test(path3.basename(argv1))) {
+    if (argv1 && isAbsolutePerryBin(argv1, platform) && /^(perry|index)\.(mjs|cjs|js)$/i.test(path5.basename(argv1))) {
       if (platform === "win32" || isJsScriptPath(argv1)) {
         return argv1;
       }
@@ -1581,30 +3615,30 @@ function escapeSystemdArg(value) {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%").replace(/\$/g, () => "$$");
 }
 function assertInsideDir2(baseDir, targetPath) {
-  const resolvedBase = path3.resolve(baseDir);
-  const resolvedTarget = path3.resolve(targetPath);
-  if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(resolvedBase + path3.sep)) {
+  const resolvedBase = path5.resolve(baseDir);
+  const resolvedTarget = path5.resolve(targetPath);
+  if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(resolvedBase + path5.sep)) {
     throw new Error("Scheduled artifact path escapes configRoot");
   }
 }
 async function writeFileAtomic2(targetPath, content) {
-  await mkdir3(path3.dirname(targetPath), { recursive: true });
-  const rand = randomBytes2(4).toString("hex");
+  await mkdir4(path5.dirname(targetPath), { recursive: true });
+  const rand = randomBytes3(4).toString("hex");
   const tmpPath = `${targetPath}.tmp.${process.pid}.${rand}`;
   let fh;
   try {
-    fh = await open3(tmpPath, "w", 420);
+    fh = await open4(tmpPath, "w", 420);
     await fh.writeFile(content, "utf8");
     await fh.sync();
     await fh.close();
     fh = void 0;
-    await rename2(tmpPath, targetPath);
+    await rename3(tmpPath, targetPath);
   } catch (err) {
     if (fh) {
       await fh.close().catch(() => {
       });
     }
-    await unlink3(tmpPath).catch(() => {
+    await unlink4(tmpPath).catch(() => {
     });
     throw err;
   }
@@ -1740,7 +3774,7 @@ function generateWindowsSchtasksArgs(ritual, schedule, perryBin) {
 }
 function generateAntigravitySidecar(ritual, schedule, timezone) {
   const canonical = canonicalRitualType(ritual);
-  const tz = assertValidTimezone(timezone);
+  const tz = assertValidTimezone2(timezone);
   const spec = resolveRitualTime(canonical, schedule);
   let cronExpr;
   if (spec.kind === "daily") {
@@ -1771,7 +3805,7 @@ function generateAntigravitySidecar(ritual, schedule, timezone) {
   };
 }
 function validateScheduleConfig(schedule, effectiveTz) {
-  const tz = assertValidTimezone(effectiveTz);
+  const tz = assertValidTimezone2(effectiveTz);
   parseTime(schedule.morning_time, "morning_time");
   parseTime(schedule.evening_time, "evening_time");
   parseTime(schedule.weekly_time, "weekly_time");
@@ -1813,25 +3847,25 @@ async function applyLocalSchedules(store, opts) {
       uniqueRituals.push(canonical);
     }
   }
-  const root = opts.configRoot ? path3.resolve(opts.configRoot) : os3.homedir();
+  const root = opts.configRoot ? path5.resolve(opts.configRoot) : os4.homedir();
   const artifacts = [];
   const schtasksArgsList = [];
   for (const ritual of uniqueRituals) {
     if (platform === "darwin") {
       artifacts.push({
-        targetPath: path3.join(root, "Library", "LaunchAgents", `io.perry-agent.${ritual}.plist`),
+        targetPath: path5.join(root, "Library", "LaunchAgents", `io.perry-agent.${ritual}.plist`),
         content: generateLaunchdPlist(ritual, schedule, perryBin)
       });
     } else if (platform === "linux") {
       const units = generateSystemdUnits(ritual, schedule, perryBin);
-      const systemdDir = path3.join(root, ".config", "systemd", "user");
+      const systemdDir = path5.join(root, ".config", "systemd", "user");
       artifacts.push(
         {
-          targetPath: path3.join(systemdDir, `perry-agent-${ritual}.service`),
+          targetPath: path5.join(systemdDir, `perry-agent-${ritual}.service`),
           content: units.service
         },
         {
-          targetPath: path3.join(systemdDir, `perry-agent-${ritual}.timer`),
+          targetPath: path5.join(systemdDir, `perry-agent-${ritual}.timer`),
           content: units.timer
         }
       );
@@ -1839,15 +3873,39 @@ async function applyLocalSchedules(store, opts) {
       const args = generateWindowsSchtasksArgs(ritual, schedule, perryBin);
       schtasksArgsList.push(args);
       artifacts.push({
-        targetPath: path3.join(root, ".perry-agent", "schedules", `perry-agent-${ritual}.schtasks.json`),
+        targetPath: path5.join(root, ".perry-agent", "schedules", `perry-agent-${ritual}.schtasks.json`),
         content: `${JSON.stringify({ args }, null, 2)}
 `
       });
     }
     const sidecar = generateAntigravitySidecar(ritual, schedule, timezone);
     artifacts.push({
-      targetPath: path3.join(root, ".gemini", "config", "sidecars", `perry-agent-${ritual}`, "sidecar.json"),
+      targetPath: path5.join(root, ".gemini", "config", "sidecars", `perry-agent-${ritual}`, "sidecar.json"),
       content: `${JSON.stringify(sidecar, null, 2)}
+`
+    });
+  }
+  const enabledWatchers = await new WatcherManager(
+    store,
+    new TrustManager(store)
+  ).list({ enabled_only: true });
+  if (enabledWatchers.length > 0) {
+    const watchersSidecar = generateAntigravityWatchersSidecar(
+      enabledWatchers,
+      schedule,
+      timezone,
+      opts.workspaceDir
+    );
+    artifacts.push({
+      targetPath: path5.join(
+        root,
+        ".gemini",
+        "config",
+        "sidecars",
+        "perry-agent-watchers",
+        "sidecar.json"
+      ),
+      content: `${JSON.stringify(watchersSidecar, null, 2)}
 `
     });
   }
@@ -1864,7 +3922,7 @@ async function applyLocalSchedules(store, opts) {
   if (!opts.configRoot && platform === process.platform) {
     if (platform === "darwin") {
       for (const ritual of uniqueRituals) {
-        const plistPath = path3.join(
+        const plistPath = path5.join(
           root,
           "Library",
           "LaunchAgents",
@@ -1903,14 +3961,14 @@ async function removeLocalSchedules(opts) {
   if (platform !== "darwin" && platform !== "linux" && platform !== "win32") {
     return { removed: [] };
   }
-  const root = opts.homeDir ? path3.resolve(opts.homeDir) : os3.homedir();
-  const isRealHome = path3.resolve(root) === path3.resolve(os3.homedir());
+  const root = opts.homeDir ? path5.resolve(opts.homeDir) : os4.homedir();
+  const isRealHome = path5.resolve(root) === path5.resolve(os4.homedir());
   const runOsCommands = !opts.dryRun && platform === process.platform && isRealHome;
   const removed = [];
-  const targetDir = platform === "darwin" ? path3.join(root, "Library", "LaunchAgents") : platform === "linux" ? path3.join(root, ".config", "systemd", "user") : path3.join(root, ".perry-agent", "schedules");
+  const targetDir = platform === "darwin" ? path5.join(root, "Library", "LaunchAgents") : platform === "linux" ? path5.join(root, ".config", "systemd", "user") : path5.join(root, ".perry-agent", "schedules");
   let entries;
   try {
-    entries = await readdir2(targetDir, { withFileTypes: true });
+    entries = await readdir3(targetDir, { withFileTypes: true });
   } catch (err) {
     if (isEnoentErr(err)) return { removed };
     throw err;
@@ -1919,11 +3977,11 @@ async function removeLocalSchedules(opts) {
     (name) => platform === "darwin" ? LAUNCHD_PLIST_RE.test(name) : platform === "linux" ? SYSTEMD_UNIT_RE.test(name) : SCHTASKS_SPEC_RE.test(name)
   ).sort();
   for (const name of matchedNames) {
-    const filePath = path3.join(targetDir, name);
+    const filePath = path5.join(targetDir, name);
     assertInsideDir2(targetDir, filePath);
     let st;
     try {
-      st = await lstat3(filePath);
+      st = await lstat4(filePath);
     } catch (err) {
       if (isEnoentErr(err)) continue;
       throw err;
@@ -1952,7 +4010,7 @@ async function removeLocalSchedules(opts) {
       }
     }
     if (!opts.dryRun) {
-      await unlink3(filePath).catch((err) => {
+      await unlink4(filePath).catch((err) => {
         if (!isEnoentErr(err)) throw err;
       });
     }
@@ -1969,7 +4027,7 @@ async function removeLocalSchedules(opts) {
 import {
   createCipheriv,
   createDecipheriv,
-  randomBytes as randomBytes3,
+  randomBytes as randomBytes4,
   scryptSync,
   timingSafeEqual
 } from "node:crypto";
@@ -1996,7 +4054,7 @@ function assertKeyLength(key) {
   }
 }
 function generateMasterKey() {
-  return `${KEY_PREFIX}${randomBytes3(KEY_BYTES).toString("base64url")}`;
+  return `${KEY_PREFIX}${randomBytes4(KEY_BYTES).toString("base64url")}`;
 }
 function parseMasterKey(encoded) {
   if (typeof encoded !== "string" || !KEY_REGEX.test(encoded)) {
@@ -2013,7 +4071,7 @@ function parseMasterKey(encoded) {
 }
 function encryptEnvelope(key, plaintext, aad) {
   assertKeyLength(key);
-  const iv = randomBytes3(IV_BYTES);
+  const iv = randomBytes4(IV_BYTES);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   cipher.setAAD(Buffer.from(aad, "utf8"));
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
@@ -2050,16 +4108,16 @@ function verifyKeyCheck(key, blob) {
 
 // src/vault/keychain.ts
 import { execFile as execFile3 } from "node:child_process";
-import { constants as fsConstants2 } from "node:fs";
-import { access as access3, unlink as unlink5 } from "node:fs/promises";
-import os5 from "node:os";
-import path5 from "node:path";
+import { constants as fsConstants3 } from "node:fs";
+import { access as access3, unlink as unlink6 } from "node:fs/promises";
+import os6 from "node:os";
+import path7 from "node:path";
 
 // src/vault/unlock-agent.ts
-import { chmod, lstat as lstat4, mkdir as mkdir4, unlink as unlink4 } from "node:fs/promises";
+import { chmod, lstat as lstat5, mkdir as mkdir5, unlink as unlink5 } from "node:fs/promises";
 import net from "node:net";
-import os4 from "node:os";
-import path4 from "node:path";
+import os5 from "node:os";
+import path6 from "node:path";
 var DEFAULT_TTL_MS = 8 * 60 * 60 * 1e3;
 var MAX_TTL_MS = 2147483647;
 var REQUEST_TIMEOUT_MS = 500;
@@ -2069,7 +4127,7 @@ var MAX_RESPONSE_BYTES = 256;
 function isNamedPipe(socketPath) {
   return socketPath.startsWith("\\\\.\\pipe\\");
 }
-function isErrno(err, code) {
+function isErrno2(err, code) {
   return typeof err === "object" && err !== null && "code" in err && err.code === code;
 }
 function defaultUnlockSocketPath(env = process.env) {
@@ -2078,10 +4136,10 @@ function defaultUnlockSocketPath(env = process.env) {
     return `\\\\.\\pipe\\perry-agent-unlock-${user}`;
   }
   const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
-  if (env.XDG_RUNTIME_DIR && env.XDG_RUNTIME_DIR.length > 0 && path4.isAbsolute(env.XDG_RUNTIME_DIR)) {
-    return path4.join(env.XDG_RUNTIME_DIR, "perry-agent", "unlock.sock");
+  if (env.XDG_RUNTIME_DIR && env.XDG_RUNTIME_DIR.length > 0 && path6.isAbsolute(env.XDG_RUNTIME_DIR)) {
+    return path6.join(env.XDG_RUNTIME_DIR, "perry-agent", "unlock.sock");
   }
-  return path4.join(os4.tmpdir(), `perry-agent-${uid}`, "unlock.sock");
+  return path6.join(os5.tmpdir(), `perry-agent-${uid}`, "unlock.sock");
 }
 function canConnect(socketPath, timeoutMs) {
   return new Promise((resolve) => {
@@ -2100,9 +4158,9 @@ function canConnect(socketPath, timeoutMs) {
 }
 async function prepareSocketPath(socketPath) {
   if (isNamedPipe(socketPath)) return;
-  const parentDir = path4.dirname(socketPath);
-  await mkdir4(parentDir, { recursive: true, mode: 448 });
-  const parentStat = await lstat4(parentDir);
+  const parentDir = path6.dirname(socketPath);
+  await mkdir5(parentDir, { recursive: true, mode: 448 });
+  const parentStat = await lstat5(parentDir);
   if (!parentStat.isDirectory()) {
     throw new Error(`Unlock agent socket parent path is not a real directory: ${parentDir}`);
   }
@@ -2116,9 +4174,9 @@ async function prepareSocketPath(socketPath) {
   }
   let existing;
   try {
-    existing = await lstat4(socketPath);
+    existing = await lstat5(socketPath);
   } catch (err) {
-    if (isErrno(err, "ENOENT")) return;
+    if (isErrno2(err, "ENOENT")) return;
     throw err;
   }
   if (!existing.isSocket()) {
@@ -2127,7 +4185,7 @@ async function prepareSocketPath(socketPath) {
   if (await canConnect(socketPath, PROBE_TIMEOUT_MS)) {
     throw new Error(`Unlock agent is already listening on ${socketPath}`);
   }
-  await unlink4(socketPath);
+  await unlink5(socketPath);
 }
 async function startUnlockAgent(masterKey, opts) {
   let keyBuf = parseMasterKey(masterKey);
@@ -2224,8 +4282,8 @@ async function startUnlockAgent(masterKey, opts) {
             server.close(() => resolve());
           });
           if (!isNamedPipe(socketPath)) {
-            await unlink4(socketPath).catch((err) => {
-              if (!isErrno(err, "ENOENT")) throw err;
+            await unlink5(socketPath).catch((err) => {
+              if (!isErrno2(err, "ENOENT")) throw err;
             });
           }
         }
@@ -2337,7 +4395,7 @@ function execFileSafe(file, args, opts) {
 }
 async function isExecutable(filePath) {
   try {
-    await access3(filePath, fsConstants2.X_OK);
+    await access3(filePath, fsConstants3.X_OK);
     return true;
   } catch {
     return false;
@@ -2345,9 +4403,9 @@ async function isExecutable(filePath) {
 }
 async function findExecutable(name, env = process.env) {
   const pathVar = env.PATH ?? env.Path ?? "";
-  const dirs = pathVar.split(path5.delimiter).filter((d) => d.length > 0);
+  const dirs = pathVar.split(path7.delimiter).filter((d) => d.length > 0);
   for (const dir of dirs) {
-    if (await isExecutable(path5.join(dir, name))) return true;
+    if (await isExecutable(path7.join(dir, name))) return true;
   }
   return false;
 }
@@ -2540,10 +4598,10 @@ function createLinuxKeychain(env = process.env) {
   };
 }
 function createWindowsKeychain(env = process.env) {
-  const localAppData = env.LOCALAPPDATA || path5.join(os5.homedir(), "AppData", "Local");
-  const dpapiPath = path5.join(localAppData, SERVICE_NAME, "key.dpapi");
+  const localAppData = env.LOCALAPPDATA || path7.join(os6.homedir(), "AppData", "Local");
+  const dpapiPath = path7.join(localAppData, SERVICE_NAME, "key.dpapi");
   const systemRoot = env.SystemRoot || "C:\\Windows";
-  const defaultPs = path5.join(
+  const defaultPs = path7.join(
     systemRoot,
     "System32",
     "WindowsPowerShell",
@@ -2611,7 +4669,7 @@ function createWindowsKeychain(env = process.env) {
       }
     },
     async delete() {
-      await unlink5(dpapiPath).catch((err) => {
+      await unlink6(dpapiPath).catch((err) => {
         if (typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT") {
           return;
         }
@@ -2686,54 +4744,26 @@ async function resolveMasterKey(opts) {
 }
 
 // src/vault/store.ts
-import { randomBytes as randomBytes4, randomUUID } from "node:crypto";
-import { constants as fsConstants3 } from "node:fs";
+import { randomBytes as randomBytes5, randomUUID as randomUUID4 } from "node:crypto";
+import { constants as fsConstants4 } from "node:fs";
 import {
-  lstat as lstat5,
-  mkdir as mkdir5,
-  open as open4,
-  readdir as readdir3,
+  lstat as lstat6,
+  mkdir as mkdir6,
+  open as open5,
+  readdir as readdir4,
   realpath,
-  rename as rename3,
-  unlink as unlink6
+  rename as rename4,
+  unlink as unlink7
 } from "node:fs/promises";
-import path6 from "node:path";
-
-// src/types.ts
-var RECORD_KINDS = [
-  "profile",
-  "onboarding",
-  "memory",
-  "task",
-  "goal",
-  "habit",
-  "life_log",
-  "research",
-  "file_ref",
-  "comms_snapshot",
-  "trust_policy",
-  "approval",
-  "handoff",
-  "ritual_run",
-  "schedule"
-];
-var TRUST_CATEGORIES = [
-  "read_only",
-  "drafts_and_vault",
-  "file_organize",
-  "comms_send",
-  "calendar_write",
-  "file_delete",
-  "web_submit",
-  "payments"
-];
-
-// src/vault/store.ts
+import path8 from "node:path";
 var SCHEMA_VER = 1;
 var KEY_BYTES2 = 32;
 var VALID_KINDS = new Set(RECORD_KINDS);
 var STAT_CONCURRENCY = 16;
 var MAX_CONCURRENT_RETRIES = 2;
+var DAY_MS2 = 24 * 60 * 60 * 1e3;
+var WATCHER_HASH_LIMIT2 = 500;
+var WATCHER_DEFERRED_ALERT_LIMIT2 = 50;
 var ConcurrentModificationError = class extends Error {
   constructor() {
     super("Vault files changed concurrently during read");
@@ -2774,7 +4804,7 @@ var VaultIntegrityError = class extends Error {
     this.name = "VaultIntegrityError";
   }
 };
-function compareLex(a, b) {
+function compareLex2(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 function isPlainObject2(value) {
@@ -2798,25 +4828,25 @@ function assertSafeSegment(value, label) {
   return value;
 }
 function assertInsideDir3(baseDir, targetPath) {
-  const resolvedBase = path6.resolve(baseDir);
-  const resolvedTarget = path6.resolve(targetPath);
-  if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(resolvedBase + path6.sep)) {
+  const resolvedBase = path8.resolve(baseDir);
+  const resolvedTarget = path8.resolve(targetPath);
+  if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(resolvedBase + path8.sep)) {
     throw new Error("Resolved path escapes vault directory");
   }
 }
 function makeRevisionFilename(timestampMs) {
   const ts = String(Math.max(0, Math.trunc(timestampMs))).padStart(13, "0");
-  const rand = randomBytes4(4).toString("hex");
+  const rand = randomBytes5(4).toString("hex");
   return `${ts}-${rand}.enc`;
 }
-function isEnoent2(err) {
+function isEnoent3(err) {
   return typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT";
 }
-function isErrno2(err, code) {
+function isErrno3(err, code) {
   return typeof err === "object" && err !== null && "code" in err && err.code === code;
 }
 async function assertRealDir(dirPath, baseReal) {
-  const st = await lstat5(dirPath);
+  const st = await lstat6(dirPath);
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new VaultIntegrityError(`Refusing symlink or non-directory in vault: ${dirPath}`);
   }
@@ -2829,40 +4859,40 @@ async function assertRealDir(dirPath, baseReal) {
 async function ensureSafeSubdir(vaultDir, baseDir, segments) {
   const vaultReal = await assertRealDir(vaultDir);
   try {
-    await mkdir5(baseDir);
+    await mkdir6(baseDir);
   } catch (err) {
-    if (!isErrno2(err, "EEXIST")) throw err;
+    if (!isErrno3(err, "EEXIST")) throw err;
   }
   const baseReal = await assertRealDir(baseDir, vaultReal);
   let current = baseDir;
   for (const segment of segments) {
-    current = path6.join(current, segment);
+    current = path8.join(current, segment);
     assertInsideDir3(baseDir, current);
     try {
-      await mkdir5(current);
+      await mkdir6(current);
     } catch (err) {
-      if (!isErrno2(err, "EEXIST")) throw err;
+      if (!isErrno3(err, "EEXIST")) throw err;
     }
     await assertRealDir(current, baseReal);
   }
   return current;
 }
 async function readFileNoSymlink(filePath, expectedParentReal) {
-  const st = await lstat5(filePath);
+  const st = await lstat6(filePath);
   if (st.isSymbolicLink() || !st.isFile()) {
     throw new VaultIntegrityError(`Refusing symlink or non-regular file in vault: ${filePath}`);
   }
   const realFile = await realpath(filePath);
-  if (path6.dirname(realFile) !== expectedParentReal) {
+  if (path8.dirname(realFile) !== expectedParentReal) {
     throw new VaultIntegrityError(`Resolved vault file escapes parent directory: ${filePath}`);
   }
-  const openFlags = fsConstants3.O_RDONLY | (fsConstants3.O_NOFOLLOW ?? 0);
+  const openFlags = fsConstants4.O_RDONLY | (fsConstants4.O_NOFOLLOW ?? 0);
   let fh;
   try {
     try {
-      fh = await open4(filePath, openFlags);
+      fh = await open5(filePath, openFlags);
     } catch (err) {
-      if (isErrno2(err, "ELOOP")) {
+      if (isErrno3(err, "ELOOP")) {
         throw new VaultIntegrityError(`Refusing symlink in vault: ${filePath}`, {
           cause: err
         });
@@ -2885,36 +4915,36 @@ async function readFileOrNull(filePath, expectedParentReal) {
   try {
     return await readFileNoSymlink(filePath, expectedParentReal);
   } catch (err) {
-    if (isEnoent2(err)) return null;
+    if (isEnoent3(err)) return null;
     throw err;
   }
 }
 async function hasAnyEntries(dirPath) {
   try {
-    const entries = await readdir3(dirPath);
+    const entries = await readdir4(dirPath);
     return entries.length > 0;
   } catch (err) {
-    if (isEnoent2(err)) return false;
+    if (isEnoent3(err)) return false;
     throw err;
   }
 }
 async function writeFileAtomic3(targetPath, data) {
-  const rand = randomBytes4(4).toString("hex");
+  const rand = randomBytes5(4).toString("hex");
   const tmpPath = `${targetPath}.tmp.${process.pid}.${rand}`;
   let fh;
   try {
-    fh = await open4(tmpPath, "wx", 384);
+    fh = await open5(tmpPath, "wx", 384);
     await fh.writeFile(data);
     await fh.sync();
     await fh.close();
     fh = void 0;
-    await rename3(tmpPath, targetPath);
+    await rename4(tmpPath, targetPath);
   } catch (err) {
     if (fh) {
       await fh.close().catch(() => {
       });
     }
-    await unlink6(tmpPath).catch(() => {
+    await unlink7(tmpPath).catch(() => {
     });
     throw err;
   }
@@ -3051,7 +5081,105 @@ function compareRevision(a, b) {
   if (a.envelope.timestamp_ms !== b.envelope.timestamp_ms) {
     return a.envelope.timestamp_ms - b.envelope.timestamp_ms;
   }
-  return compareLex(a.filename, b.filename);
+  return compareLex2(a.filename, b.filename);
+}
+function compareDetectedAt2(a, b) {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  const aFinite = Number.isFinite(aMs);
+  const bFinite = Number.isFinite(bMs);
+  if (aFinite !== bFinite) return aFinite ? 1 : -1;
+  if (aFinite && aMs !== bMs) return aMs - bMs;
+  return compareLex2(a, b);
+}
+function reduceWatcherStateRevisions(active, effectiveResetAfterMs) {
+  const latest = active[active.length - 1];
+  const latestData = latest.envelope.data;
+  let maxTs = latest.envelope.timestamp_ms;
+  for (const rev of active) {
+    if (rev.envelope.timestamp_ms > maxTs) {
+      maxTs = rev.envelope.timestamp_ms;
+    }
+  }
+  const seenSet = /* @__PURE__ */ new Set();
+  const ackedSet = /* @__PURE__ */ new Set();
+  const actionTsSet = /* @__PURE__ */ new Set();
+  const notificationTsSet = /* @__PURE__ */ new Set();
+  const alertMap = /* @__PURE__ */ new Map();
+  for (const rev of active) {
+    if (!isPlainObject2(rev.envelope.data)) continue;
+    const data = rev.envelope.data;
+    if (Array.isArray(data.seen_hashes)) {
+      for (const hash of data.seen_hashes) {
+        if (typeof hash !== "string") continue;
+        if (seenSet.has(hash)) seenSet.delete(hash);
+        seenSet.add(hash);
+      }
+    }
+    if (Array.isArray(data.acked_deferred_hashes)) {
+      for (const hash of data.acked_deferred_hashes) {
+        if (typeof hash !== "string") continue;
+        if (ackedSet.has(hash)) ackedSet.delete(hash);
+        ackedSet.add(hash);
+      }
+    }
+    if (Array.isArray(data.recent_action_timestamps_ms)) {
+      for (const ts of data.recent_action_timestamps_ms) {
+        if (typeof ts === "number" && Number.isFinite(ts) && ts >= 0 && ts <= maxTs && maxTs - ts <= DAY_MS2) {
+          actionTsSet.add(ts);
+        }
+      }
+    }
+    if (Array.isArray(data.recent_notification_timestamps_ms)) {
+      for (const ts of data.recent_notification_timestamps_ms) {
+        if (typeof ts === "number" && Number.isFinite(ts) && ts >= 0 && ts <= maxTs && maxTs - ts <= DAY_MS2) {
+          notificationTsSet.add(ts);
+        }
+      }
+    }
+    if (Array.isArray(data.deferred_alerts)) {
+      for (const alert of data.deferred_alerts) {
+        if (!isPlainObject2(alert) || typeof alert.item_hash !== "string" || typeof alert.detected_at !== "string") {
+          continue;
+        }
+        const existing = alertMap.get(alert.item_hash);
+        if (!existing || compareDetectedAt2(alert.detected_at, existing.detected_at) >= 0) {
+          alertMap.set(alert.item_hash, alert);
+        }
+      }
+    }
+  }
+  const seenHashes = [...seenSet].slice(-WATCHER_HASH_LIMIT2);
+  const ackedDeferredHashes = [...ackedSet].slice(-WATCHER_HASH_LIMIT2);
+  const recentActionTimestampsMs = [...actionTsSet].sort((a, b) => a - b);
+  const recentNotificationTimestampsMs = [...notificationTsSet].sort((a, b) => a - b);
+  const deferredAlerts = [...alertMap.values()].filter((alert) => !ackedSet.has(alert.item_hash)).sort((a, b) => {
+    const cmp = compareDetectedAt2(a.detected_at, b.detected_at);
+    if (cmp !== 0) return cmp;
+    return compareLex2(a.item_hash, b.item_hash);
+  }).slice(-WATCHER_DEFERRED_ALERT_LIMIT2);
+  const mergedData = {
+    watcher_id: latestData.watcher_id,
+    ...latestData.last_checked_at !== void 0 ? { last_checked_at: latestData.last_checked_at } : {},
+    last_status: latestData.last_status,
+    seen_hashes: seenHashes,
+    acked_deferred_hashes: ackedDeferredHashes,
+    deferred_alerts: deferredAlerts,
+    recent_action_timestamps_ms: recentActionTimestampsMs,
+    recent_notification_timestamps_ms: recentNotificationTimestampsMs,
+    ...latestData.last_error !== void 0 ? { last_error: latestData.last_error } : {}
+  };
+  const merged = {
+    id: latest.envelope.id,
+    kind: "watcher_state",
+    timestamp_ms: maxTs,
+    schema_ver: SCHEMA_VER,
+    data: mergedData
+  };
+  if (effectiveResetAfterMs !== void 0) {
+    merged.reset_after_ms = effectiveResetAfterMs;
+  }
+  return merged;
 }
 function reduceRevisions(kind, revisions) {
   const sorted = [...revisions].sort(compareRevision);
@@ -3098,6 +5226,9 @@ function reduceRevisions(kind, revisions) {
     effectiveResetAfterMs = effectiveResetAfterMs === void 0 ? replaceTs : Math.max(effectiveResetAfterMs, replaceTs);
   }
   const latest = active[active.length - 1];
+  if (kind === "watcher_state" && isPlainObject2(latest.envelope.data)) {
+    return reduceWatcherStateRevisions(active, effectiveResetAfterMs);
+  }
   const shouldMerge = latest.envelope.merge_fields === true || isFieldMergeKind(kind) && latest.envelope.merge_fields !== false;
   if (!shouldMerge || !isPlainObject2(latest.envelope.data)) {
     if (effectiveResetAfterMs !== void 0) {
@@ -3117,7 +5248,7 @@ function reduceRevisions(kind, revisions) {
       if (value === void 0 || isUnsafeKey(field)) continue;
       const fieldTs = rev.envelope.field_timestamps && Object.hasOwn(rev.envelope.field_timestamps, field) ? rev.envelope.field_timestamps[field] : rev.envelope.timestamp_ms;
       const prev = mergedMeta.get(field);
-      if (!prev || fieldTs > prev.ts || fieldTs === prev.ts && compareLex(rev.filename, prev.filename) > 0) {
+      if (!prev || fieldTs > prev.ts || fieldTs === prev.ts && compareLex2(rev.filename, prev.filename) > 0) {
         mergedData[field] = value;
         mergedMeta.set(field, { ts: fieldTs, filename: rev.filename });
       }
@@ -3157,9 +5288,9 @@ var VaultStore = class {
     if (!Buffer.isBuffer(key) || key.length !== KEY_BYTES2) {
       throw new Error(`Invalid master key length: expected ${KEY_BYTES2} bytes`);
     }
-    this.vaultDir = path6.resolve(vaultDir);
-    this.eventsDir = path6.join(this.vaultDir, "events");
-    this.transcriptsDir = path6.join(this.vaultDir, "transcripts");
+    this.vaultDir = path8.resolve(vaultDir);
+    this.eventsDir = path8.join(this.vaultDir, "events");
+    this.transcriptsDir = path8.join(this.vaultDir, "transcripts");
     this.key = Buffer.from(key);
   }
   async ensureInitialized() {
@@ -3209,7 +5340,7 @@ var VaultStore = class {
       id
     ]);
     const filename = makeRevisionFilename(timestampMs);
-    const targetPath = path6.join(recordDir, filename);
+    const targetPath = path8.join(recordDir, filename);
     const aad = `${id}|${kind}|${filename}|${SCHEMA_VER}`;
     const plaintext = Buffer.from(JSON.stringify(envelope), "utf8");
     const ciphertext = encryptEnvelope(this.key, plaintext, aad);
@@ -3221,7 +5352,7 @@ var VaultStore = class {
     assertRecordKind(kind);
     assertSafeSegment(id, "id");
     await this.ensureInitialized();
-    const recordDir = path6.join(this.eventsDir, kind, id);
+    const recordDir = path8.join(this.eventsDir, kind, id);
     assertInsideDir3(this.eventsDir, recordDir);
     const cached = this.cache.get(kind);
     if (cached) {
@@ -3259,7 +5390,7 @@ var VaultStore = class {
       if (a.timestamp_ms !== b.timestamp_ms) {
         return b.timestamp_ms - a.timestamp_ms;
       }
-      return compareLex(a.id, b.id);
+      return compareLex2(a.id, b.id);
     });
     return results;
   }
@@ -3267,12 +5398,12 @@ var VaultStore = class {
     assertRecordKind(kind);
     assertSafeSegment(id, "id");
     await this.ensureInitialized();
-    const recordDir = path6.join(this.eventsDir, kind, id);
+    const recordDir = path8.join(this.eventsDir, kind, id);
     assertInsideDir3(this.eventsDir, recordDir);
     const revisions = await this.withConcurrentRetry(
       () => this.readRecordRevisions(kind, id, recordDir)
     );
-    revisions.sort((a, b) => compareLex(a.filename, b.filename));
+    revisions.sort((a, b) => compareLex2(a.filename, b.filename));
     return revisions.map((rev) => structuredClone(rev.envelope));
   }
   async putTranscriptChunk(platform, sessionId, chunk) {
@@ -3284,7 +5415,7 @@ var VaultStore = class {
       sessionId
     ]);
     const filename = makeRevisionFilename(this.nextTimestampMs());
-    const targetPath = path6.join(sessionDir, filename);
+    const targetPath = path8.join(sessionDir, filename);
     const aad = `${platform}/${sessionId}|transcript|${filename}|${SCHEMA_VER}`;
     const plaintext = Buffer.from(JSON.stringify(chunk), "utf8");
     const ciphertext = encryptEnvelope(this.key, plaintext, aad);
@@ -3300,33 +5431,33 @@ var VaultStore = class {
         this.transcriptsDir,
         await assertRealDir(this.vaultDir)
       );
-      platformEntries = await readdir3(this.transcriptsDir, {
+      platformEntries = await readdir4(this.transcriptsDir, {
         withFileTypes: true
       });
     } catch (err) {
-      if (isEnoent2(err)) return [];
+      if (isEnoent3(err)) return [];
       throw err;
     }
-    const platforms = platformEntries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => entry.name).sort(compareLex);
+    const platforms = platformEntries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => entry.name).sort(compareLex2);
     const results = [];
     for (const platform of platforms) {
       assertSafeSegment(platform, "platform");
-      const platformDir = path6.join(this.transcriptsDir, platform);
+      const platformDir = path8.join(this.transcriptsDir, platform);
       assertInsideDir3(this.transcriptsDir, platformDir);
       const platformReal = await assertRealDir(platformDir, transcriptsReal);
-      const sessionEntries = await readdir3(platformDir, { withFileTypes: true });
-      const sessionIds = sessionEntries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => entry.name).sort(compareLex);
+      const sessionEntries = await readdir4(platformDir, { withFileTypes: true });
+      const sessionIds = sessionEntries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => entry.name).sort(compareLex2);
       for (const sessionId of sessionIds) {
         assertSafeSegment(sessionId, "sessionId");
-        const sessionDir = path6.join(platformDir, sessionId);
+        const sessionDir = path8.join(platformDir, sessionId);
         assertInsideDir3(this.transcriptsDir, sessionDir);
         const sessionReal = await assertRealDir(sessionDir, platformReal);
-        const fileEntries = await readdir3(sessionDir, { withFileTypes: true });
+        const fileEntries = await readdir4(sessionDir, { withFileTypes: true });
         const files = fileEntries.filter(
           (entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".enc")
-        ).map((entry) => entry.name).sort(compareLex);
+        ).map((entry) => entry.name).sort(compareLex2);
         for (const filename of files) {
-          const fullPath = path6.join(sessionDir, filename);
+          const fullPath = path8.join(sessionDir, filename);
           const raw = await readFileNoSymlink(fullPath, sessionReal);
           const aad = `${platform}/${sessionId}|transcript|${filename}|${SCHEMA_VER}`;
           let plaintext;
@@ -3352,7 +5483,7 @@ var VaultStore = class {
     let compactedRecords = 0;
     let removedFiles = 0;
     for (const kind of RECORD_KINDS) {
-      const kindDir = path6.join(this.eventsDir, kind);
+      const kindDir = path8.join(this.eventsDir, kind);
       let kindReal;
       let idEntries;
       try {
@@ -3361,16 +5492,16 @@ var VaultStore = class {
           await assertRealDir(this.vaultDir)
         );
         kindReal = await assertRealDir(kindDir, eventsReal);
-        idEntries = await readdir3(kindDir, { withFileTypes: true });
+        idEntries = await readdir4(kindDir, { withFileTypes: true });
       } catch (err) {
-        if (isEnoent2(err)) continue;
+        if (isEnoent3(err)) continue;
         throw err;
       }
       let kindModified = false;
-      const ids = idEntries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => entry.name).sort(compareLex);
+      const ids = idEntries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => entry.name).sort(compareLex2);
       for (const id of ids) {
         assertSafeSegment(id, "id");
-        const recordDir = path6.join(kindDir, id);
+        const recordDir = path8.join(kindDir, id);
         assertInsideDir3(this.eventsDir, recordDir);
         await assertRealDir(recordDir, kindReal);
         const revisions = await this.withConcurrentRetry(
@@ -3383,7 +5514,7 @@ var VaultStore = class {
         do {
           snapshotFilename = makeRevisionFilename(snapshot.timestamp_ms);
         } while (existingNames.has(snapshotFilename));
-        const snapshotPath = path6.join(recordDir, snapshotFilename);
+        const snapshotPath = path8.join(recordDir, snapshotFilename);
         const aad = `${id}|${kind}|${snapshotFilename}|${SCHEMA_VER}`;
         const ciphertext = encryptEnvelope(
           this.key,
@@ -3392,7 +5523,7 @@ var VaultStore = class {
         );
         await writeFileAtomic3(snapshotPath, ciphertext);
         for (const rev of revisions) {
-          await unlink6(path6.join(recordDir, rev.filename));
+          await unlink7(path8.join(recordDir, rev.filename));
           removedFiles += 1;
         }
         compactedRecords += 1;
@@ -3405,13 +5536,13 @@ var VaultStore = class {
     return { compactedRecords, removedFiles };
   }
   async initialize() {
-    const manifestPath = path6.join(this.vaultDir, "manifest.json");
-    const keycheckPath = path6.join(this.vaultDir, "keycheck.enc");
+    const manifestPath = path8.join(this.vaultDir, "manifest.json");
+    const keycheckPath = path8.join(this.vaultDir, "keycheck.enc");
     let vaultReal = null;
     try {
       vaultReal = await assertRealDir(this.vaultDir);
     } catch (err) {
-      if (!isEnoent2(err)) throw err;
+      if (!isEnoent3(err)) throw err;
     }
     const [manifestBytes, keycheckBytes] = vaultReal === null ? [null, null] : await Promise.all([
       readFileOrNull(manifestPath, vaultReal),
@@ -3444,23 +5575,23 @@ var VaultStore = class {
         "Vault metadata is missing for a non-empty vault directory"
       );
     }
-    await mkdir5(this.vaultDir, { recursive: true });
+    await mkdir6(this.vaultDir, { recursive: true });
     const initializedVaultReal = await assertRealDir(this.vaultDir);
     try {
-      await mkdir5(this.eventsDir);
+      await mkdir6(this.eventsDir);
     } catch (err) {
-      if (!isErrno2(err, "EEXIST")) throw err;
+      if (!isErrno3(err, "EEXIST")) throw err;
     }
     try {
-      await mkdir5(this.transcriptsDir);
+      await mkdir6(this.transcriptsDir);
     } catch (err) {
-      if (!isErrno2(err, "EEXIST")) throw err;
+      if (!isErrno3(err, "EEXIST")) throw err;
     }
     await assertRealDir(this.eventsDir, initializedVaultReal);
     await assertRealDir(this.transcriptsDir, initializedVaultReal);
     const manifest = {
       schema_ver: SCHEMA_VER,
-      vault_id: randomUUID(),
+      vault_id: randomUUID4(),
       created_at: (/* @__PURE__ */ new Date()).toISOString(),
       cipher: "aes-256-gcm"
     };
@@ -3500,30 +5631,30 @@ var VaultStore = class {
       );
       await assertRealDir(recordDir, eventsReal);
       [dirStat, fileEntries] = await Promise.all([
-        lstat5(recordDir, { bigint: true }),
-        readdir3(recordDir, { withFileTypes: true })
+        lstat6(recordDir, { bigint: true }),
+        readdir4(recordDir, { withFileTypes: true })
       ]);
     } catch (err) {
-      if (isEnoent2(err)) return null;
+      if (isEnoent3(err)) return null;
       throw err;
     }
     const files = fileEntries.filter(
       (entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".enc")
-    ).map((entry) => entry.name).sort(compareLex);
+    ).map((entry) => entry.name).sort(compareLex2);
     const fileParts = await mapWithConcurrency(
       files,
       STAT_CONCURRENCY,
       async (file) => {
         try {
-          const st = await lstat5(path6.join(recordDir, file), { bigint: true });
+          const st = await lstat6(path8.join(recordDir, file), { bigint: true });
           if (st.isSymbolicLink() || !st.isFile()) {
             throw new VaultIntegrityError(
-              `Refusing symlink or non-regular file in vault: ${path6.join(recordDir, file)}`
+              `Refusing symlink or non-regular file in vault: ${path8.join(recordDir, file)}`
             );
           }
           return `${file}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
         } catch (err) {
-          if (isEnoent2(err)) {
+          if (isEnoent3(err)) {
             throw new ConcurrentModificationError();
           }
           throw err;
@@ -3548,23 +5679,23 @@ var VaultStore = class {
       );
       await assertRealDir(kindDir, eventsReal);
       [kindStat, idEntries] = await Promise.all([
-        lstat5(kindDir, { bigint: true }),
-        readdir3(kindDir, { withFileTypes: true })
+        lstat6(kindDir, { bigint: true }),
+        readdir4(kindDir, { withFileTypes: true })
       ]);
     } catch (err) {
-      if (isEnoent2(err)) return null;
+      if (isEnoent3(err)) return null;
       throw err;
     }
-    const ids = idEntries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => entry.name).sort(compareLex);
+    const ids = idEntries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => entry.name).sort(compareLex2);
     for (const id of ids) {
       assertSafeSegment(id, "id");
-      assertInsideDir3(this.eventsDir, path6.join(kindDir, id));
+      assertInsideDir3(this.eventsDir, path8.join(kindDir, id));
     }
     const entries = await mapWithConcurrency(
       ids,
       STAT_CONCURRENCY,
       async (id) => {
-        const recordDir = path6.join(kindDir, id);
+        const recordDir = path8.join(kindDir, id);
         const fp = await this.fingerprintRecordWithRetry(recordDir, id);
         return { id, fp };
       }
@@ -3596,7 +5727,7 @@ var VaultStore = class {
     });
   }
   async loadKind(kind) {
-    const kindDir = path6.join(this.eventsDir, kind);
+    const kindDir = path8.join(this.eventsDir, kind);
     return this.withConcurrentRetry(async () => {
       const snapshot = await this.fingerprintKind(kindDir);
       if (!snapshot) {
@@ -3610,7 +5741,7 @@ var VaultStore = class {
       const records = /* @__PURE__ */ new Map();
       for (const [id, files] of snapshot.recordFiles.entries()) {
         if (files.length === 0) continue;
-        const recordDir = path6.join(kindDir, id);
+        const recordDir = path8.join(kindDir, id);
         const revisions = await this.readSpecificRevisions(
           kind,
           id,
@@ -3635,14 +5766,14 @@ var VaultStore = class {
         await assertRealDir(this.vaultDir)
       );
       await assertRealDir(recordDir, eventsReal);
-      entries = await readdir3(recordDir, { withFileTypes: true });
+      entries = await readdir4(recordDir, { withFileTypes: true });
     } catch (err) {
-      if (isEnoent2(err)) return [];
+      if (isEnoent3(err)) return [];
       throw err;
     }
     const files = entries.filter(
       (entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".enc")
-    ).map((entry) => entry.name).sort(compareLex);
+    ).map((entry) => entry.name).sort(compareLex2);
     return this.readSpecificRevisions(kind, id, recordDir, files);
   }
   async readSpecificRevisions(kind, id, recordDir, files) {
@@ -3653,12 +5784,12 @@ var VaultStore = class {
     const recordReal = await assertRealDir(recordDir, eventsReal);
     const revisions = [];
     for (const filename of files) {
-      const fullPath = path6.join(recordDir, filename);
+      const fullPath = path8.join(recordDir, filename);
       let raw;
       try {
         raw = await readFileNoSymlink(fullPath, recordReal);
       } catch (err) {
-        if (isEnoent2(err)) {
+        if (isEnoent3(err)) {
           throw new ConcurrentModificationError();
         }
         throw err;
@@ -3683,8 +5814,8 @@ var VaultStore = class {
 };
 
 // src/adapters/antigravity.ts
-import { lstat as lstat6, readdir as readdir4, rm as rm2 } from "node:fs/promises";
-import path7 from "node:path";
+import { lstat as lstat7, readdir as readdir5, rm as rm2 } from "node:fs/promises";
+import path9 from "node:path";
 var PERRY_SIDECAR_REGEX = /^perry-agent-[A-Za-z0-9_-]+$/;
 function buildCanonicalRituals(schedule) {
   const seen = /* @__PURE__ */ new Set();
@@ -3700,7 +5831,7 @@ function buildCanonicalRituals(schedule) {
 }
 async function installAntigravity(opts) {
   const paths = getPlatformPaths(opts?.homeDir);
-  const assetsDir = opts?.assetsDir ? path7.resolve(opts.assetsDir) : await resolveDefaultAssetsDir();
+  const assetsDir = opts?.assetsDir ? path9.resolve(opts.assetsDir) : await resolveDefaultAssetsDir();
   const coreRule = await loadCoreRule(assetsDir);
   const { command, args } = resolvePerryMcpCommand(opts?.perryBin);
   const schedule = opts?.schedule ?? DEFAULT_SCHEDULE_CONFIG;
@@ -3708,7 +5839,7 @@ async function installAntigravity(opts) {
   const pluginDir = paths.antigravityPluginDir;
   const mcpServerEntry = { command, args };
   if (opts?.workspaceDir) {
-    mcpServerEntry.env = { PERRY_AGENT_HOME: path7.resolve(opts.workspaceDir) };
+    mcpServerEntry.env = { PERRY_AGENT_HOME: path9.resolve(opts.workspaceDir) };
   }
   const pluginManifest = {
     name: "perry-agent",
@@ -3760,11 +5891,11 @@ async function installAntigravity(opts) {
       ]
     }
   };
-  const pluginJsonPath = path7.join(pluginDir, "plugin.json");
-  const mcpConfigPath = path7.join(pluginDir, "mcp_config.json");
-  const hooksJsonPath = path7.join(pluginDir, "hooks.json");
-  const rulesPath = path7.join(pluginDir, "rules", "AGENTS.md");
-  const skillsDestDir = path7.join(pluginDir, "skills");
+  const pluginJsonPath = path9.join(pluginDir, "plugin.json");
+  const mcpConfigPath = path9.join(pluginDir, "mcp_config.json");
+  const hooksJsonPath = path9.join(pluginDir, "hooks.json");
+  const rulesPath = path9.join(pluginDir, "rules", "AGENTS.md");
+  const skillsDestDir = path9.join(pluginDir, "skills");
   const existingRules = await readTextOrNull(rulesPath) ?? "";
   const mergedRules = upsertFencedBlock(existingRules, coreRule);
   const files = [pluginJsonPath, mcpConfigPath, hooksJsonPath, rulesPath];
@@ -3772,7 +5903,7 @@ async function installAntigravity(opts) {
   const rituals = buildCanonicalRituals(schedule);
   const sidecarWrites = [];
   for (const ritual of rituals) {
-    const sidecarPath = path7.join(
+    const sidecarPath = path9.join(
       paths.antigravitySidecarsDir,
       `perry-agent-${ritual}`,
       "sidecar.json"
@@ -3799,7 +5930,7 @@ async function installAntigravity(opts) {
     await writeFileAtomic(hooksJsonPath, `${JSON.stringify(hooksConfig, null, 2)}
 `, 420);
     await writeFileAtomic(rulesPath, mergedRules, 420);
-    skills = await syncPerrySkills(path7.join(assetsDir, "skills"), skillsDestDir);
+    skills = await syncPerrySkills(path9.join(assetsDir, "skills"), skillsDestDir);
     for (const sidecarWrite of sidecarWrites) {
       await writeFileAtomic(sidecarWrite.targetPath, sidecarWrite.content, 420);
     }
@@ -3810,7 +5941,7 @@ async function uninstallAntigravity(opts) {
   const paths = getPlatformPaths(opts?.homeDir);
   const removed = [];
   try {
-    const pluginStat = await lstat6(paths.antigravityPluginDir);
+    const pluginStat = await lstat7(paths.antigravityPluginDir);
     assertInsideDir(paths.antigravityConfigDir, paths.antigravityPluginDir);
     if (pluginStat.isDirectory() && !pluginStat.isSymbolicLink()) {
       if (!opts?.dryRun) {
@@ -3823,7 +5954,7 @@ async function uninstallAntigravity(opts) {
   }
   let sidecarEntries;
   try {
-    sidecarEntries = await readdir4(paths.antigravitySidecarsDir, {
+    sidecarEntries = await readdir5(paths.antigravitySidecarsDir, {
       withFileTypes: true
     });
   } catch (err) {
@@ -3832,9 +5963,9 @@ async function uninstallAntigravity(opts) {
   }
   for (const entry of sidecarEntries) {
     if (!PERRY_SIDECAR_REGEX.test(entry.name)) continue;
-    const sidecarDir = path7.join(paths.antigravitySidecarsDir, entry.name);
+    const sidecarDir = path9.join(paths.antigravitySidecarsDir, entry.name);
     assertInsideDir(paths.antigravitySidecarsDir, sidecarDir);
-    const st = await lstat6(sidecarDir);
+    const st = await lstat7(sidecarDir);
     if (!st.isDirectory() || st.isSymbolicLink()) continue;
     if (!opts?.dryRun) {
       await rm2(sidecarDir, { recursive: true, force: true });
@@ -3845,7 +5976,7 @@ async function uninstallAntigravity(opts) {
 }
 
 // src/adapters/claude.ts
-import path8 from "node:path";
+import path10 from "node:path";
 var PERRY_CLAUDE_HOOK_REGEX = /\bhook\s+(?:pre|post)-tool-use\s+--platform\s+claude(?:\s|$)/;
 var PERRY_SOURCE_TAG_REGEX = /--source\s+perry-agent(?:\s|$)/;
 var PERRY_BIN_NAME_REGEX = /perry(?:-agent)?(?:\.(?:exe|cmd|bat|m?js|cjs|js|ts))?["']?\s+hook\s+/i;
@@ -3898,7 +6029,7 @@ function stripPerryHooksFromList(rawList) {
 }
 async function installClaude(opts) {
   const paths = getPlatformPaths(opts?.homeDir);
-  const assetsDir = opts?.assetsDir ? path8.resolve(opts.assetsDir) : await resolveDefaultAssetsDir();
+  const assetsDir = opts?.assetsDir ? path10.resolve(opts.assetsDir) : await resolveDefaultAssetsDir();
   const coreRule = await loadCoreRule(assetsDir);
   const { command, args } = resolvePerryMcpCommand(opts?.perryBin);
   const claudeConfig = parseJsonObject(
@@ -3908,7 +6039,7 @@ async function installClaude(opts) {
   const existingServers = isPlainObject(claudeConfig.mcpServers) ? { ...claudeConfig.mcpServers } : {};
   const serverEntry = { command, args };
   if (opts?.workspaceDir) {
-    serverEntry.env = { PERRY_AGENT_HOME: path8.resolve(opts.workspaceDir) };
+    serverEntry.env = { PERRY_AGENT_HOME: path10.resolve(opts.workspaceDir) };
   }
   existingServers["perry-agent"] = serverEntry;
   const nextClaudeConfig = { ...claudeConfig, mcpServers: existingServers };
@@ -3977,7 +6108,7 @@ async function installClaude(opts) {
 `,
       384
     );
-    skills = await syncPerrySkills(path8.join(assetsDir, "skills"), paths.claudeSkillsDir);
+    skills = await syncPerrySkills(path10.join(assetsDir, "skills"), paths.claudeSkillsDir);
   }
   return { updatedFiles, skills };
 }
@@ -4058,7 +6189,7 @@ async function uninstallClaude(opts) {
 }
 
 // src/adapters/codex.ts
-import path9 from "node:path";
+import path11 from "node:path";
 function escapeTomlString(value) {
   let out = '"';
   for (const ch of value) {
@@ -4240,7 +6371,7 @@ function buildCodexSection(command, args, workspaceDir, eol) {
   if (workspaceDir) {
     lines.push(
       "[mcp_servers.perry_agent.env]",
-      `PERRY_AGENT_HOME = ${escapeTomlString(path9.resolve(workspaceDir))}`
+      `PERRY_AGENT_HOME = ${escapeTomlString(path11.resolve(workspaceDir))}`
     );
   }
   return `${lines.join(eol)}${eol}`;
@@ -4306,7 +6437,7 @@ function removeCodexTomlSection(existing) {
 }
 async function installCodex(opts) {
   const paths = getPlatformPaths(opts?.homeDir);
-  const assetsDir = opts?.assetsDir ? path9.resolve(opts.assetsDir) : await resolveDefaultAssetsDir();
+  const assetsDir = opts?.assetsDir ? path11.resolve(opts.assetsDir) : await resolveDefaultAssetsDir();
   const coreRule = await loadCoreRule(assetsDir);
   const { command, args } = resolvePerryMcpCommand(opts?.perryBin);
   const existingToml = await readTextOrNull(paths.codexConfigPath) ?? "";
@@ -4320,7 +6451,7 @@ async function installCodex(opts) {
   if (!opts?.dryRun) {
     await writeFileAtomic(paths.codexConfigPath, nextToml, 384);
     await writeFileAtomic(paths.codexAgentsMdPath, nextAgentsMd, 420);
-    skills = await syncPerrySkills(path9.join(assetsDir, "skills"), paths.codexSkillsDir);
+    skills = await syncPerrySkills(path11.join(assetsDir, "skills"), paths.codexSkillsDir);
   }
   return { updatedFiles, skills };
 }
@@ -4357,18 +6488,18 @@ function redactSecrets(message) {
 }
 async function listMatchingFiles(dirPath, predicate) {
   try {
-    const entries = await readdir5(dirPath, { withFileTypes: true });
-    return entries.filter((entry) => predicate(entry.name)).map((entry) => path10.join(dirPath, entry.name)).sort();
+    const entries = await readdir6(dirPath, { withFileTypes: true });
+    return entries.filter((entry) => predicate(entry.name)).map((entry) => path12.join(dirPath, entry.name)).sort();
   } catch (err) {
     if (isEnoent(err)) return [];
     throw err;
   }
 }
 async function resolveDefaultBundleSource() {
-  const here = path10.dirname(fileURLToPath2(import.meta.url));
+  const here = path12.dirname(fileURLToPath2(import.meta.url));
   const candidates = [
-    path10.resolve(here, "../../template/.perry/bin/perry.mjs"),
-    path10.resolve(here, "../../../template/.perry/bin/perry.mjs")
+    path12.resolve(here, "../../template/.perry/bin/perry.mjs"),
+    path12.resolve(here, "../../../template/.perry/bin/perry.mjs")
   ];
   for (const candidate of candidates) {
     if (await pathExists(candidate)) {
@@ -4378,8 +6509,8 @@ async function resolveDefaultBundleSource() {
   return null;
 }
 async function runInit(opts) {
-  const homeDir = opts?.homeDir ? path10.resolve(opts.homeDir) : os6.homedir();
-  const workspaceDir = opts?.workspaceDir ? path10.resolve(opts.workspaceDir) : process.env.PERRY_AGENT_HOME || process.cwd();
+  const homeDir = opts?.homeDir ? path12.resolve(opts.homeDir) : os7.homedir();
+  const workspaceDir = opts?.workspaceDir ? path12.resolve(opts.workspaceDir) : process.env.PERRY_AGENT_HOME || process.cwd();
   const detected = await detectInstalledPlatforms(homeDir);
   const targetPlatforms = opts?.platforms ? [...opts.platforms] : ["antigravity", "claude", "codex"].filter(
     (p) => detected[p]
@@ -4418,22 +6549,22 @@ async function runInit(opts) {
   }
   let vaultInitialized = false;
   if (opts?.initVault && opts?.key && !opts?.dryRun) {
-    const store = new VaultStore(path10.join(workspaceDir, "vault"), opts.key);
+    const store = new VaultStore(path12.join(workspaceDir, "vault"), opts.key);
     await store.ensureInitialized();
     vaultInitialized = true;
   }
   return { detected, installed, files, vaultInitialized };
 }
 async function runDoctor(opts) {
-  const homeDir = opts?.homeDir ? path10.resolve(opts.homeDir) : os6.homedir();
+  const homeDir = opts?.homeDir ? path12.resolve(opts.homeDir) : os7.homedir();
   const env = opts?.env ?? process.env;
-  const workspaceDir = path10.resolve(
+  const workspaceDir = path12.resolve(
     opts?.workspaceDir ?? env.PERRY_AGENT_HOME ?? process.cwd()
   );
   const platform = opts?.platform ?? process.platform;
-  const vaultPath = path10.join(workspaceDir, "vault");
-  const manifestPath = path10.join(vaultPath, "manifest.json");
-  const keycheckPath = path10.join(vaultPath, "keycheck.enc");
+  const vaultPath = path12.join(workspaceDir, "vault");
+  const manifestPath = path12.join(vaultPath, "manifest.json");
+  const keycheckPath = path12.join(vaultPath, "keycheck.enc");
   const [platforms, hasManifest, hasKeycheck] = await Promise.all([
     detectInstalledPlatforms(homeDir),
     pathExists(manifestPath),
@@ -4484,17 +6615,17 @@ async function runDoctor(opts) {
   let scheduleArtifacts = [];
   if (platform === "darwin") {
     scheduleArtifacts = await listMatchingFiles(
-      path10.join(homeDir, "Library", "LaunchAgents"),
+      path12.join(homeDir, "Library", "LaunchAgents"),
       (name) => name.startsWith("io.perry-agent.") && name.endsWith(".plist")
     );
   } else if (platform === "linux") {
     scheduleArtifacts = await listMatchingFiles(
-      path10.join(homeDir, ".config", "systemd", "user"),
+      path12.join(homeDir, ".config", "systemd", "user"),
       (name) => name.startsWith("perry-agent-") && name.endsWith(".timer")
     );
   } else if (platform === "win32") {
     scheduleArtifacts = await listMatchingFiles(
-      path10.join(homeDir, ".perry-agent", "schedules"),
+      path12.join(homeDir, ".perry-agent", "schedules"),
       (name) => name.startsWith("perry-agent-") && name.endsWith(".schtasks.json")
     );
   }
@@ -4504,7 +6635,7 @@ async function runDoctor(opts) {
   );
   const sidecars = [];
   for (const dir of sidecarDirs) {
-    const sidecarJson = path10.join(dir, "sidecar.json");
+    const sidecarJson = path12.join(dir, "sidecar.json");
     if (await pathExists(sidecarJson)) {
       sidecars.push(sidecarJson);
     }
@@ -4537,17 +6668,17 @@ async function runDoctor(opts) {
   };
 }
 async function runUpgrade(opts) {
-  const homeDir = opts?.homeDir ? path10.resolve(opts.homeDir) : os6.homedir();
-  const workspaceDir = path10.resolve(
+  const homeDir = opts?.homeDir ? path12.resolve(opts.homeDir) : os7.homedir();
+  const workspaceDir = path12.resolve(
     opts?.workspaceDir ?? process.env.PERRY_AGENT_HOME ?? process.cwd()
   );
   let upgradedBundle = false;
   let bundlePath;
-  const sourceBundle = opts?.bundleSourcePath ? path10.resolve(opts.bundleSourcePath) : await resolveDefaultBundleSource();
+  const sourceBundle = opts?.bundleSourcePath ? path12.resolve(opts.bundleSourcePath) : await resolveDefaultBundleSource();
   if (sourceBundle && await pathExists(sourceBundle)) {
-    const targetBundle = path10.join(workspaceDir, ".perry", "bin", "perry.mjs");
+    const targetBundle = path12.join(workspaceDir, ".perry", "bin", "perry.mjs");
     if (!opts?.dryRun) {
-      await mkdir6(path10.dirname(targetBundle), { recursive: true });
+      await mkdir7(path12.dirname(targetBundle), { recursive: true });
       await copyFile2(sourceBundle, targetBundle);
     }
     upgradedBundle = true;
@@ -4556,8 +6687,8 @@ async function runUpgrade(opts) {
   let schedule;
   let timezone;
   let preserveExistingSidecars = false;
-  const vaultDir = path10.join(workspaceDir, "vault");
-  const hasVault = await pathExists(path10.join(vaultDir, "manifest.json")) && await pathExists(path10.join(vaultDir, "keycheck.enc"));
+  const vaultDir = path12.join(workspaceDir, "vault");
+  const hasVault = await pathExists(path12.join(vaultDir, "manifest.json")) && await pathExists(path12.join(vaultDir, "keycheck.enc"));
   if (hasVault) {
     let resolvedKey = null;
     try {
@@ -4609,8 +6740,8 @@ async function runUninstall(opts) {
       "Refusing to delete vault/ without explicit confirmation (confirmedDeleteVault: true)."
     );
   }
-  const homeDir = opts?.homeDir ? path10.resolve(opts.homeDir) : os6.homedir();
-  const workspaceDir = path10.resolve(
+  const homeDir = opts?.homeDir ? path12.resolve(opts.homeDir) : os7.homedir();
+  const workspaceDir = path12.resolve(
     opts?.workspaceDir ?? process.env.PERRY_AGENT_HOME ?? process.cwd()
   );
   const [agRes, claudeRes, codexRes, schedRes] = await Promise.all([
@@ -4633,7 +6764,7 @@ async function runUninstall(opts) {
   ];
   let vaultDeleted = false;
   if (opts?.deleteVault === true && opts?.confirmedDeleteVault === true) {
-    const vaultPath = path10.join(workspaceDir, "vault");
+    const vaultPath = path12.join(workspaceDir, "vault");
     if (await pathExists(vaultPath)) {
       if (!opts?.dryRun) {
         await rm3(vaultPath, { recursive: true, force: true });
@@ -4645,12 +6776,12 @@ async function runUninstall(opts) {
 }
 
 // src/core/engine.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 
 // src/vault/git-sync.ts
 import { execFile as execFile4 } from "node:child_process";
 import { stat as stat2 } from "node:fs/promises";
-import path11 from "node:path";
+import path13 from "node:path";
 var SECRET_TOKEN_REGEX = /perry_v1_[A-Za-z0-9_-]{16,}/;
 var COMMIT_MESSAGE_REGEX = /^perry: sync \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 var MAX_BLOB_BUFFER = 50 * 1024 * 1024;
@@ -4684,7 +6815,7 @@ async function execGitText(repoDir, args) {
   return buf.toString("utf8");
 }
 function isForbiddenFilename(filePath) {
-  const base = path11.posix.basename(filePath).toLowerCase();
+  const base = path13.posix.basename(filePath).toLowerCase();
   return base === ".env" || base.startsWith(".env.") || base.endsWith(".key");
 }
 async function pathExists2(targetPath) {
@@ -4722,7 +6853,7 @@ async function assertNoSecretLeaks(repoDir) {
   }
 }
 async function commitVaultChanges(repoDir, now = /* @__PURE__ */ new Date()) {
-  const hasVaultDir = await pathExists2(path11.join(repoDir, "vault"));
+  const hasVaultDir = await pathExists2(path13.join(repoDir, "vault"));
   const trackedVault = hasVaultDir ? "" : await execGitText(repoDir, ["ls-files", "-z", "--", "vault/"]);
   if (hasVaultDir || trackedVault.length > 0) {
     await execGitBuffer(repoDir, ["add", "--", "vault/"]);
@@ -4917,9 +7048,9 @@ function assertEnumValue(value, allowed, label) {
   }
   return value;
 }
-var SAFE_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
-var UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-var HH_MM_REGEX3 = /^([01]\d|2[0-3]):[0-5]\d$/;
+var SAFE_ID_REGEX2 = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+var UUID_REGEX2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var HH_MM_REGEX4 = /^([01]\d|2[0-3]):[0-5]\d$/;
 var ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 function isUnsafeKey2(key) {
   return key === "__proto__" || key === "constructor" || key === "prototype";
@@ -4934,25 +7065,25 @@ function sanitizeRecord(obj) {
   return clean;
 }
 function resolveRecordId(providedId) {
-  if (providedId === void 0) return randomUUID2();
-  if (typeof providedId !== "string" || !UUID_REGEX.test(providedId)) {
+  if (providedId === void 0) return randomUUID5();
+  if (typeof providedId !== "string" || !UUID_REGEX2.test(providedId)) {
     throw new Error("Invalid record id: must be a valid UUID");
   }
   return providedId;
 }
 function assertSafeId(id, label) {
-  if (typeof id !== "string" || !SAFE_ID_REGEX.test(id)) {
+  if (typeof id !== "string" || !SAFE_ID_REGEX2.test(id)) {
     throw new Error(`Invalid ${label}: must be a safe opaque identifier`);
   }
 }
-function assertNonEmpty(value, label) {
+function assertNonEmpty2(value, label) {
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new Error(`${label} must be a non-empty string`);
   }
   return value.trim();
 }
 function assertHhMm(value, label) {
-  if (!HH_MM_REGEX3.test(value)) {
+  if (!HH_MM_REGEX4.test(value)) {
     throw new Error(`Invalid ${label}: expected HH:MM (24-hour)`);
   }
 }
@@ -4993,6 +7124,7 @@ function defaultOnboardingData() {
 var PerryEngine = class {
   store;
   trustManager;
+  watcherManager;
   autoCommit;
   repoDir;
   syncTranscriptsDep;
@@ -5001,6 +7133,7 @@ var PerryEngine = class {
   constructor(store, trust, deps) {
     this.store = store;
     this.trustManager = trust;
+    this.watcherManager = new WatcherManager(store, trust);
     this.autoCommit = deps?.autoCommit === true;
     this.repoDir = deps?.repoDir;
     if (this.autoCommit && (typeof this.repoDir !== "string" || this.repoDir.trim().length === 0)) {
@@ -5012,14 +7145,17 @@ var PerryEngine = class {
     this.sendNotificationDep = deps?.sendNotification;
   }
   async afterWrite() {
-    if (!this.autoCommit || !this.repoDir) return;
+    if (!this.autoCommit || !this.repoDir) return false;
     const repoDir = this.repoDir;
     const next = this.commitChain.then(async () => {
-      await commitVaultChanges(repoDir);
+      const result = await commitVaultChanges(repoDir);
+      return result.committed;
     });
-    this.commitChain = next.catch(() => {
-    });
-    await next;
+    this.commitChain = next.then(
+      () => void 0,
+      () => void 0
+    );
+    return next;
   }
   async sessionBriefing(now = /* @__PURE__ */ new Date()) {
     return buildSessionBriefing(this.store, this.trustManager, now);
@@ -5044,9 +7180,9 @@ var PerryEngine = class {
       return buildOnboardingStatus(env?.data ?? defaultOnboardingData());
     },
     record_turn: async (input) => {
-      const mod = assertNonEmpty(input.module, "module");
-      const question = assertNonEmpty(input.question, "question");
-      const answer = assertNonEmpty(input.answer, "answer");
+      const mod = assertNonEmpty2(input.module, "module");
+      const question = assertNonEmpty2(input.question, "question");
+      const answer = assertNonEmpty2(input.answer, "answer");
       const env = await this.store.get("onboarding", "default");
       const current = env?.data ?? defaultOnboardingData();
       const updated = {
@@ -5119,8 +7255,8 @@ var PerryEngine = class {
       const base = existing?.data;
       const data = {
         ...base,
-        topic: assertNonEmpty(input.topic, "topic"),
-        content: assertNonEmpty(input.content, "content"),
+        topic: assertNonEmpty2(input.topic, "topic"),
+        content: assertNonEmpty2(input.content, "content"),
         ...input.tags !== void 0 ? { tags: input.tags } : {},
         ...input.importance !== void 0 ? { importance: input.importance } : {},
         ...input.source !== void 0 ? { source: input.source } : {}
@@ -5189,7 +7325,7 @@ var PerryEngine = class {
       const base = existing?.data;
       const data = {
         ...base,
-        title: assertNonEmpty(input.title, "title"),
+        title: assertNonEmpty2(input.title, "title"),
         status: input.status ?? base?.status ?? "open",
         ...input.due_at !== void 0 ? { due_at: input.due_at } : {},
         ...input.snoozed_until !== void 0 ? { snoozed_until: input.snoozed_until } : {},
@@ -5246,7 +7382,7 @@ var PerryEngine = class {
       const data = {
         area,
         date,
-        summary: assertNonEmpty(input.summary, "summary"),
+        summary: assertNonEmpty2(input.summary, "summary"),
         ...input.value !== void 0 ? { value: input.value } : {},
         ...input.unit !== void 0 ? { unit: input.unit } : {},
         ...input.goal_id !== void 0 ? { goal_id: input.goal_id } : {},
@@ -5293,7 +7429,7 @@ var PerryEngine = class {
       const base = existing?.data;
       const data = {
         ...base,
-        title: assertNonEmpty(input.title, "title"),
+        title: assertNonEmpty2(input.title, "title"),
         area,
         status: input.status ?? base?.status ?? "active",
         ...input.target_date !== void 0 ? { target_date: input.target_date } : {},
@@ -5367,7 +7503,7 @@ var PerryEngine = class {
       const base = existing?.data;
       const data = {
         ...base,
-        title: assertNonEmpty(input.title, "title"),
+        title: assertNonEmpty2(input.title, "title"),
         status: input.status ?? base?.status ?? "active",
         ...input.query !== void 0 ? { query: input.query } : {},
         ...input.findings !== void 0 ? { findings: input.findings } : {},
@@ -5402,8 +7538,8 @@ var PerryEngine = class {
       const base = existing?.data;
       const data = {
         ...base,
-        path: assertNonEmpty(input.path, "path"),
-        title: assertNonEmpty(input.title, "title"),
+        path: assertNonEmpty2(input.path, "path"),
+        title: assertNonEmpty2(input.title, "title"),
         ...input.tags !== void 0 ? { tags: input.tags } : {},
         ...input.digest !== void 0 ? { digest: input.digest } : {},
         ...input.mime_type !== void 0 ? { mime_type: input.mime_type } : {},
@@ -5442,7 +7578,7 @@ var PerryEngine = class {
   };
   commsSnapshot = {
     save: async (input) => {
-      const id = randomUUID2();
+      const id = randomUUID5();
       const data = {
         captured_at: input.captured_at ?? (/* @__PURE__ */ new Date()).toISOString(),
         ...input.fresh_until !== void 0 ? { fresh_until: input.fresh_until } : {},
@@ -5502,10 +7638,10 @@ var PerryEngine = class {
   };
   handoff = {
     save: async (input) => {
-      const id = randomUUID2();
+      const id = randomUUID5();
       const data = {
-        summary: assertNonEmpty(input.summary, "summary"),
-        platform: assertNonEmpty(input.platform, "platform"),
+        summary: assertNonEmpty2(input.summary, "summary"),
+        platform: assertNonEmpty2(input.platform, "platform"),
         ...input.workspace !== void 0 ? { workspace: input.workspace } : {},
         ...input.next_steps !== void 0 ? { next_steps: input.next_steps } : {},
         ...input.open_questions !== void 0 ? { open_questions: input.open_questions } : {},
@@ -5619,7 +7755,7 @@ var PerryEngine = class {
         ]
       };
       if (patch.timezone !== void 0) {
-        next.timezone = assertNonEmpty(patch.timezone, "timezone");
+        next.timezone = assertNonEmpty2(patch.timezone, "timezone");
       }
       if (patch.morning_time !== void 0) {
         assertHhMm(patch.morning_time, "morning_time");
@@ -5672,7 +7808,7 @@ var PerryEngine = class {
         }
         const validated = [];
         for (const entry of patch.approved_background_connectors) {
-          const connector = assertNonEmpty(
+          const connector = assertNonEmpty2(
             entry,
             "approved_background_connectors entry"
           );
@@ -5703,7 +7839,7 @@ var PerryEngine = class {
       if (!ISO_DATE_REGEX.test(input.local_date)) {
         throw new Error("Invalid local_date: expected YYYY-MM-DD");
       }
-      const id = randomUUID2();
+      const id = randomUUID5();
       const data = {
         ritual_type: input.ritual_type,
         local_date: input.local_date,
@@ -5734,222 +7870,60 @@ var PerryEngine = class {
       return runs;
     }
   };
-};
-
-// src/core/trust.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
-var TRUST_MODES = ["auto", "ask", "deny"];
-var VALID_CATEGORIES = new Set(TRUST_CATEGORIES);
-var VALID_MODES = new Set(TRUST_MODES);
-var VALID_OUTCOMES = /* @__PURE__ */ new Set(["executed", "declined", "failed"]);
-var SAFE_ID_REGEX2 = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
-var AUDIT_HISTORY_CONCURRENCY = 16;
-var TRUST_RANK = {
-  auto: 0,
-  ask: 1,
-  deny: 2
-};
-var DEFAULT_TRUST_POLICIES = Object.freeze({
-  read_only: "auto",
-  drafts_and_vault: "auto",
-  file_organize: "ask",
-  comms_send: "ask",
-  calendar_write: "ask",
-  file_delete: "ask",
-  web_submit: "ask",
-  payments: "deny"
-});
-var TrustEscalationForbiddenError = class extends Error {
-  constructor(category, currentMode, requestedMode) {
-    super(
-      `Trust escalation forbidden for "${category}": cannot loosen from "${currentMode}" to "${requestedMode}". Use out-of-band confirmation instead.`
-    );
-    this.name = "TrustEscalationForbiddenError";
-  }
-};
-function assertTrustCategory(category) {
-  if (!VALID_CATEGORIES.has(category)) {
-    throw new Error(`Invalid trust category: ${category}`);
-  }
-}
-function assertTrustMode(mode) {
-  if (!VALID_MODES.has(mode)) {
-    throw new Error(`Invalid trust mode: ${mode}`);
-  }
-}
-function assertApprovalOutcome(outcome) {
-  if (!VALID_OUTCOMES.has(outcome)) {
-    throw new Error(`Invalid approval outcome: ${outcome}`);
-  }
-}
-function assertSafeApprovalId(approvalId) {
-  if (typeof approvalId !== "string" || !SAFE_ID_REGEX2.test(approvalId)) {
-    throw new Error("Invalid approvalId: must be a safe opaque identifier");
-  }
-}
-function assertNonEmptyText(value, label) {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new Error(`${label} must be a non-empty string`);
-  }
-  return value.trim();
-}
-var TrustManager = class {
-  store;
-  approvalLocks = /* @__PURE__ */ new Map();
-  constructor(store) {
-    this.store = store;
-  }
-  async withApprovalLock(approvalId, fn) {
-    const previous = this.approvalLocks.get(approvalId) ?? Promise.resolve();
-    let release;
-    const current = new Promise((resolve) => {
-      release = resolve;
-    });
-    const tail = previous.then(() => current);
-    this.approvalLocks.set(approvalId, tail);
-    await previous;
-    try {
-      return await fn();
-    } finally {
-      release();
-      if (this.approvalLocks.get(approvalId) === tail) {
-        this.approvalLocks.delete(approvalId);
+  watchers = {
+    list: async (opts) => {
+      return this.watcherManager.list(opts);
+    },
+    get: async (id) => {
+      return this.watcherManager.get(id);
+    },
+    upsert: async (input, opts) => {
+      const result = await this.watcherManager.upsert(input, opts);
+      await this.afterWrite();
+      return result;
+    },
+    set_mode: async (input, opts) => {
+      const result = await this.watcherManager.setMode(input, opts);
+      await this.afterWrite();
+      return result;
+    },
+    pause: async (id, now) => {
+      const result = await this.watcherManager.pause(id, now);
+      await this.afterWrite();
+      return result;
+    },
+    resume: async (id, now) => {
+      const result = await this.watcherManager.resume(id, now);
+      await this.afterWrite();
+      return result;
+    },
+    delete: async (id) => {
+      const result = await this.watcherManager.delete(id);
+      await this.afterWrite();
+      return result;
+    },
+    due: async (opts) => {
+      return this.watcherManager.due(opts);
+    },
+    can_auto_act: async (id, now) => {
+      return this.watcherManager.canAutoAct(id, now);
+    },
+    record_check: async (input) => {
+      const result = await this.watcherManager.recordCheck(input);
+      const committed = result.written ? await this.afterWrite() : false;
+      return { ...result, committed };
+    },
+    ack_deferred: async (id, itemHashes) => {
+      const result = await this.watcherManager.ackDeferred(id, itemHashes);
+      if (result.written) {
+        await this.afterWrite();
       }
+      return result;
+    },
+    render_setup: async (platform, watcherId, opts) => {
+      return this.watcherManager.renderSetup(platform, watcherId, opts);
     }
-  }
-  async check(category) {
-    assertTrustCategory(category);
-    const stored = await this.store.get("trust_policy", category);
-    let mode = DEFAULT_TRUST_POLICIES[category];
-    if (stored) {
-      assertTrustMode(stored.data.mode);
-      mode = stored.data.mode;
-    }
-    return { mode, allowed: mode === "auto" };
-  }
-  async listPolicies() {
-    const policies = { ...DEFAULT_TRUST_POLICIES };
-    const storedList = await this.store.list("trust_policy");
-    for (let i = storedList.length - 1; i >= 0; i -= 1) {
-      const env = storedList[i];
-      if (VALID_CATEGORIES.has(env.data.category) && env.id === env.data.category) {
-        assertTrustMode(env.data.mode);
-        policies[env.data.category] = env.data.mode;
-      }
-    }
-    return policies;
-  }
-  async tighten(category, mode) {
-    assertTrustCategory(category);
-    assertTrustMode(mode);
-    return this.withApprovalLock(`policy:${category}`, async () => {
-      const current = await this.check(category);
-      if (TRUST_RANK[mode] < TRUST_RANK[current.mode]) {
-        throw new TrustEscalationForbiddenError(category, current.mode, mode);
-      }
-      if (mode === current.mode) {
-        return mode;
-      }
-      const data = {
-        category,
-        mode,
-        updated_at: (/* @__PURE__ */ new Date()).toISOString(),
-        updated_by: "agent_tighten"
-      };
-      await this.store.put("trust_policy", category, data, { mergeFields: false });
-      return mode;
-    });
-  }
-  async setPolicyOutOfBand(category, mode) {
-    assertTrustCategory(category);
-    assertTrustMode(mode);
-    const data = {
-      category,
-      mode,
-      updated_at: (/* @__PURE__ */ new Date()).toISOString(),
-      updated_by: "out_of_band"
-    };
-    await this.store.put("trust_policy", category, data, { mergeFields: false });
-    return mode;
-  }
-  async requestApproval(input) {
-    assertTrustCategory(input.category);
-    const action = assertNonEmptyText(input.action, "action");
-    const preview = assertNonEmptyText(input.preview, "preview");
-    const approvalId = randomUUID3();
-    const record = {
-      approval_id: approvalId,
-      status: "pending",
-      category: input.category,
-      action,
-      ...input.target !== void 0 ? { target: input.target } : {},
-      preview,
-      ...input.impact !== void 0 ? { impact: input.impact } : {},
-      requested_at: (/* @__PURE__ */ new Date()).toISOString(),
-      ...input.platform !== void 0 ? { platform: input.platform } : {}
-    };
-    await this.store.put("approval", approvalId, record, { mergeFields: false });
-    return record;
-  }
-  async recordOutcome(approvalId, outcome, note) {
-    assertSafeApprovalId(approvalId);
-    assertApprovalOutcome(outcome);
-    return this.withApprovalLock(approvalId, async () => {
-      const existing = await this.store.get("approval", approvalId);
-      if (!existing) {
-        throw new Error(`Approval not found: ${approvalId}`);
-      }
-      if (existing.data.status !== "pending") {
-        throw new Error(
-          `Approval ${approvalId} is already resolved with status "${existing.data.status}"`
-        );
-      }
-      const updated = {
-        ...existing.data,
-        status: outcome,
-        resolved_at: (/* @__PURE__ */ new Date()).toISOString(),
-        ...note !== void 0 ? { outcome_note: note } : {}
-      };
-      await this.store.put("approval", approvalId, updated, { mergeFields: false });
-      return updated;
-    });
-  }
-  async listPending() {
-    const records = await this.store.list("approval");
-    return records.filter((env) => env.data.status === "pending").map((env) => env.data);
-  }
-  async auditLog(limit) {
-    if (limit !== void 0) {
-      if (!Number.isFinite(limit) || limit <= 0) {
-        return [];
-      }
-    }
-    const records = await this.store.list("approval", {
-      includeDeleted: true
-    });
-    const events = [];
-    for (let i = 0; i < records.length; i += AUDIT_HISTORY_CONCURRENCY) {
-      const batch = records.slice(i, i + AUDIT_HISTORY_CONCURRENCY);
-      const histories = await Promise.all(
-        batch.map((env) => this.store.getHistory("approval", env.id))
-      );
-      for (const history of histories) {
-        events.push(...history);
-      }
-    }
-    events.sort((a, b) => {
-      if (a.timestamp_ms !== b.timestamp_ms) {
-        return b.timestamp_ms - a.timestamp_ms;
-      }
-      if (a.data.status !== b.data.status) {
-        if (a.data.status === "pending") return 1;
-        if (b.data.status === "pending") return -1;
-      }
-      return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
-    });
-    const sliced = limit !== void 0 ? events.slice(0, Math.floor(limit)) : events;
-    return sliced.map((env) => env.data);
-  }
+  };
 };
 
 // src/mcp/protocol.ts
@@ -5976,6 +7950,29 @@ var GOAL_STATUSES = ["active", "paused", "completed", "archived"];
 var RESEARCH_STATUSES = ["active", "monitoring", "archived"];
 var APPROVAL_OUTCOMES = ["executed", "declined", "failed"];
 var TRANSCRIPT_SCOPES = ["perry-only", "all"];
+var WATCHER_SOURCE_KINDS = [
+  "calendar",
+  "email",
+  "web",
+  "github",
+  "tasks",
+  "custom"
+];
+var WATCHER_TRIGGER_MODES = ["auto", "event", "schedule"];
+var WATCHER_URGENCIES = ["normal", "urgent"];
+var WATCHER_ACTION_MODES = ["notify_only", "auto_act"];
+var WATCHER_STATUSES = [
+  "ok_silent",
+  "notified",
+  "auto_acted",
+  "deferred_quiet",
+  "rate_limited",
+  "error"
+];
+var WATCHER_EXEC_STATUSES = ["executed", "failed"];
+var AUTO_ACT_TRUST_CATEGORIES = TRUST_CATEGORIES.filter(
+  (c) => c !== "payments"
+);
 var READ_ONLY_MCP_ACTIONS = Object.freeze({
   perry_session_briefing: /* @__PURE__ */ new Set([""]),
   perry_tasks: /* @__PURE__ */ new Set(["list"]),
@@ -5985,17 +7982,30 @@ var READ_ONLY_MCP_ACTIONS = Object.freeze({
   perry_comms_snapshot: /* @__PURE__ */ new Set(["get"]),
   perry_approvals: /* @__PURE__ */ new Set(["list_pending", "audit_log"]),
   perry_handoff: /* @__PURE__ */ new Set(["latest"]),
-  perry_schedule: /* @__PURE__ */ new Set(["get", "list_runs"])
+  perry_schedule: /* @__PURE__ */ new Set(["get", "list_runs"]),
+  perry_watchers: /* @__PURE__ */ new Set(["list", "get", "due", "render_setup"])
 });
-function isReadOnlyMcpCall(name, args) {
-  if (!Object.hasOwn(READ_ONLY_MCP_ACTIONS, name)) {
+var WATCHER_MODE_MCP_ACTIONS = Object.freeze({
+  ...READ_ONLY_MCP_ACTIONS,
+  perry_watchers: /* @__PURE__ */ new Set([
+    "list",
+    "get",
+    "due",
+    "render_setup",
+    "can_auto_act",
+    "record_check",
+    "ack_deferred"
+  ])
+});
+function isAllowedMcpCall(actionMap, name, args) {
+  if (!Object.hasOwn(actionMap, name)) {
     return false;
   }
   if (name === "perry_session_briefing") {
     return Object.keys(args).length === 0;
   }
   const action = typeof args.action === "string" ? args.action : "";
-  return READ_ONLY_MCP_ACTIONS[name].has(action);
+  return actionMap[name].has(action);
 }
 var RITUAL_STATUSES = ["started", "completed", "skipped", "failed"];
 var MCP_TOOL_DEFINITIONS = [
@@ -6330,6 +8340,112 @@ var MCP_TOOL_DEFINITIONS = [
       required: ["action"],
       additionalProperties: false
     }
+  },
+  {
+    name: "perry_watchers",
+    description: "Manage universal encrypted watchers across Antigravity, Claude, and Codex (list, get, upsert, set_mode, pause, resume, delete, due, can_auto_act, record_check, ack_deferred, render_setup). Enabling or widening auto_act requires confirmed_auto_act: true in interactive chat; payments are permanently forbidden.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: [
+            "list",
+            "get",
+            "upsert",
+            "set_mode",
+            "pause",
+            "resume",
+            "delete",
+            "due",
+            "can_auto_act",
+            "record_check",
+            "ack_deferred",
+            "render_setup"
+          ]
+        },
+        id: { type: "string" },
+        watcher_id: { type: "string" },
+        enabled_only: { type: "boolean" },
+        enabled: { type: "boolean" },
+        title: { type: "string" },
+        source_kind: { type: "string", enum: [...WATCHER_SOURCE_KINDS] },
+        condition: { type: "string" },
+        trigger_mode: { type: "string", enum: [...WATCHER_TRIGGER_MODES] },
+        interval_minutes: { type: "integer", minimum: 5, maximum: 1440 },
+        active_hours: {
+          type: "object",
+          properties: {
+            start: { type: "string" },
+            end: { type: "string" }
+          },
+          required: ["start", "end"],
+          additionalProperties: false
+        },
+        urgency: { type: "string", enum: [...WATCHER_URGENCIES] },
+        action_mode: { type: "string", enum: [...WATCHER_ACTION_MODES] },
+        suggested_action: { type: "string" },
+        auto_action: {
+          type: "object",
+          properties: {
+            category: { type: "string", enum: [...AUTO_ACT_TRUST_CATEGORIES] },
+            instruction: { type: "string" },
+            target_scope: { type: "string" },
+            allowed_tools: { type: "array", items: { type: "string" } },
+            max_actions_per_hour: { type: "integer", minimum: 1, maximum: 20 },
+            notify_on_action: { type: "boolean" }
+          },
+          additionalProperties: false
+        },
+        confirmed_auto_act: { type: "boolean" },
+        seed_seen_keys: { type: "array", items: { type: "string" } },
+        now: { type: "string" },
+        platform: { type: "string", enum: [...PLATFORMS] },
+        event_only: { type: "boolean" },
+        include_event_covered: { type: "boolean" },
+        status: { type: "string", enum: [...WATCHER_STATUSES] },
+        new_seen_keys: { type: "array", items: { type: "string" } },
+        deferred_alerts: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              item_key: { type: "string" },
+              title: { type: "string" },
+              summary: { type: "string" },
+              suggested_action: { type: "string" },
+              urgency: { type: "string", enum: [...WATCHER_URGENCIES] },
+              detected_at: { type: "string" }
+            },
+            required: ["item_key", "title", "summary"],
+            additionalProperties: false
+          }
+        },
+        notified_count: { type: "integer", minimum: 0 },
+        executed_actions: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              status: { type: "string", enum: [...WATCHER_EXEC_STATUSES] },
+              target: { type: "string" },
+              preview: { type: "string" },
+              item_key: { type: "string" },
+              executed_at: { type: "string" },
+              note: { type: "string" }
+            },
+            required: ["status", "target", "preview"],
+            additionalProperties: false
+          }
+        },
+        error: { type: "string" },
+        checked_at: { type: "string" },
+        force_touch_checked_at: { type: "boolean" },
+        item_hashes: { type: "array", items: { type: "string" } }
+      },
+      required: ["action"],
+      additionalProperties: false
+    }
   }
 ];
 function isPlainObject3(value) {
@@ -6416,6 +8532,130 @@ var MEETING_ALLOWED_KEYS = /* @__PURE__ */ new Set([
   "location",
   "attendees"
 ]);
+var ACTIVE_HOURS_ALLOWED_KEYS = /* @__PURE__ */ new Set(["start", "end"]);
+var AUTO_ACTION_ALLOWED_KEYS = /* @__PURE__ */ new Set([
+  "category",
+  "instruction",
+  "target_scope",
+  "allowed_tools",
+  "max_actions_per_hour",
+  "notify_on_action"
+]);
+var DEFERRED_ALERT_ALLOWED_KEYS = /* @__PURE__ */ new Set([
+  "item_key",
+  "title",
+  "summary",
+  "suggested_action",
+  "urgency",
+  "detected_at"
+]);
+var EXECUTED_ACTION_ALLOWED_KEYS = /* @__PURE__ */ new Set([
+  "status",
+  "target",
+  "preview",
+  "item_key",
+  "executed_at",
+  "note"
+]);
+function optionalActiveHours(args) {
+  const value = args.active_hours;
+  if (value === void 0) return void 0;
+  if (!isPlainObject3(value)) {
+    throw new Error("Invalid object field: active_hours");
+  }
+  assertAllowedKeys(value, ACTIVE_HOURS_ALLOWED_KEYS, "perry_watchers.active_hours");
+  return {
+    start: requireString(value, "start"),
+    end: requireString(value, "end")
+  };
+}
+function optionalAutoAction(args) {
+  const value = args.auto_action;
+  if (value === void 0) return void 0;
+  if (!isPlainObject3(value)) {
+    throw new Error("Invalid object field: auto_action");
+  }
+  assertAllowedKeys(value, AUTO_ACTION_ALLOWED_KEYS, "perry_watchers.auto_action");
+  if (Object.hasOwn(value, "category") && value.category === "payments") {
+    throw new Error('auto_act is permanently forbidden for category "payments"');
+  }
+  const category = optionalEnum(value, "category", AUTO_ACT_TRUST_CATEGORIES);
+  const instruction = optionalString(value, "instruction");
+  const target_scope = optionalString(value, "target_scope");
+  const allowed_tools = optionalStringArray(value, "allowed_tools");
+  const max_actions_per_hour = optionalNumber(value, "max_actions_per_hour");
+  const notify_on_action = optionalBoolean(value, "notify_on_action");
+  return {
+    ...category !== void 0 ? { category } : {},
+    ...instruction !== void 0 ? { instruction } : {},
+    ...target_scope !== void 0 ? { target_scope } : {},
+    ...allowed_tools !== void 0 ? { allowed_tools } : {},
+    ...max_actions_per_hour !== void 0 ? { max_actions_per_hour } : {},
+    ...notify_on_action !== void 0 ? { notify_on_action } : {}
+  };
+}
+function optionalDeferredAlerts(args) {
+  const value = args.deferred_alerts;
+  if (value === void 0) return void 0;
+  if (!Array.isArray(value)) {
+    throw new Error("Invalid array field: deferred_alerts");
+  }
+  return value.map((item) => {
+    if (!isPlainObject3(item)) {
+      throw new Error("Each deferred_alert must be an object");
+    }
+    assertAllowedKeys(
+      item,
+      DEFERRED_ALERT_ALLOWED_KEYS,
+      "perry_watchers.deferred_alerts[]"
+    );
+    const item_key = requireString(item, "item_key");
+    const title = requireString(item, "title");
+    const summary = requireString(item, "summary");
+    const suggested_action = optionalString(item, "suggested_action");
+    const urgency = optionalEnum(item, "urgency", WATCHER_URGENCIES);
+    const detected_at = optionalString(item, "detected_at");
+    return {
+      item_key,
+      title,
+      summary,
+      ...suggested_action !== void 0 ? { suggested_action } : {},
+      ...urgency !== void 0 ? { urgency } : {},
+      ...detected_at !== void 0 ? { detected_at } : {}
+    };
+  });
+}
+function optionalExecutedActions(args) {
+  const value = args.executed_actions;
+  if (value === void 0) return void 0;
+  if (!Array.isArray(value)) {
+    throw new Error("Invalid array field: executed_actions");
+  }
+  return value.map((item) => {
+    if (!isPlainObject3(item)) {
+      throw new Error("Each executed_action must be an object");
+    }
+    assertAllowedKeys(
+      item,
+      EXECUTED_ACTION_ALLOWED_KEYS,
+      "perry_watchers.executed_actions[]"
+    );
+    const status = requireEnum(item, "status", WATCHER_EXEC_STATUSES);
+    const target = requireString(item, "target");
+    const preview = requireString(item, "preview");
+    const item_key = optionalString(item, "item_key");
+    const executed_at = optionalString(item, "executed_at");
+    const note = optionalString(item, "note");
+    return {
+      status,
+      target,
+      preview,
+      ...item_key !== void 0 ? { item_key } : {},
+      ...executed_at !== void 0 ? { executed_at } : {},
+      ...note !== void 0 ? { note } : {}
+    };
+  });
+}
 function assertAllowedKeys(obj, allowedKeys, label) {
   for (const key of Object.keys(obj)) {
     const allowed = allowedKeys instanceof Set ? allowedKeys.has(key) : Object.prototype.hasOwnProperty.call(allowedKeys, key);
@@ -6472,8 +8712,10 @@ function invalidAction(toolName, action) {
   throw new Error(`Invalid action "${action}" for ${toolName}`);
 }
 async function dispatchMcpTool(engine, name, rawArgs, opts) {
-  if (opts?.readOnly && !Object.hasOwn(READ_ONLY_MCP_ACTIONS, name)) {
-    throw new Error(`Tool "${name}" is not allowed in read-only MCP mode`);
+  const modeMap = opts?.readOnly ? READ_ONLY_MCP_ACTIONS : opts?.watcherMode ? WATCHER_MODE_MCP_ACTIONS : null;
+  const modeLabel = opts?.readOnly ? "read-only" : "watcher-mode";
+  if (modeMap && !Object.hasOwn(modeMap, name)) {
+    throw new Error(`Tool "${name}" is not allowed in ${modeLabel} MCP mode`);
   }
   const toolDef = TOOL_BY_NAME.get(name);
   if (!toolDef) {
@@ -6484,9 +8726,9 @@ async function dispatchMcpTool(engine, name, rawArgs, opts) {
   }
   assertAllowedKeys(rawArgs, toolDef.inputSchema.properties, name);
   const args = rawArgs;
-  if (opts?.readOnly && !isReadOnlyMcpCall(name, args)) {
+  if (modeMap && !isAllowedMcpCall(modeMap, name, args)) {
     const actionLabel = typeof args.action === "string" ? ` action "${args.action}"` : "";
-    throw new Error(`Tool "${name}"${actionLabel} is not allowed in read-only MCP mode`);
+    throw new Error(`Tool "${name}"${actionLabel} is not allowed in ${modeLabel} MCP mode`);
   }
   switch (name) {
     case "perry_session_briefing":
@@ -6848,6 +9090,99 @@ async function dispatchMcpTool(engine, name, rawArgs, opts) {
       }
       return invalidAction(name, action);
     }
+    case "perry_watchers": {
+      const action = requireString(args, "action");
+      const autoActOpts = !opts?.readOnly && !opts?.watcherMode ? { allowAutoAct: true, approvedVia: "interactive_chat" } : { allowAutoAct: false };
+      if (action === "list") {
+        return engine.watchers.list({
+          enabled_only: optionalBoolean(args, "enabled_only"),
+          source_kind: optionalEnum(args, "source_kind", WATCHER_SOURCE_KINDS)
+        });
+      }
+      if (action === "get") {
+        return engine.watchers.get(requireString(args, "id"));
+      }
+      if (action === "upsert") {
+        return engine.watchers.upsert(
+          {
+            id: optionalString(args, "id"),
+            title: requireString(args, "title"),
+            enabled: optionalBoolean(args, "enabled"),
+            source_kind: requireEnum(args, "source_kind", WATCHER_SOURCE_KINDS),
+            condition: requireString(args, "condition"),
+            trigger_mode: optionalEnum(args, "trigger_mode", WATCHER_TRIGGER_MODES),
+            interval_minutes: optionalNumber(args, "interval_minutes"),
+            active_hours: optionalActiveHours(args),
+            urgency: optionalEnum(args, "urgency", WATCHER_URGENCIES),
+            action_mode: optionalEnum(args, "action_mode", WATCHER_ACTION_MODES),
+            suggested_action: optionalString(args, "suggested_action"),
+            auto_action: optionalAutoAction(args),
+            confirmed_auto_act: optionalBoolean(args, "confirmed_auto_act"),
+            seed_seen_keys: optionalStringArray(args, "seed_seen_keys")
+          },
+          autoActOpts
+        );
+      }
+      if (action === "set_mode") {
+        return engine.watchers.set_mode(
+          {
+            id: requireString(args, "id"),
+            action_mode: requireEnum(args, "action_mode", WATCHER_ACTION_MODES),
+            auto_action: optionalAutoAction(args),
+            confirmed_auto_act: optionalBoolean(args, "confirmed_auto_act")
+          },
+          autoActOpts
+        );
+      }
+      if (action === "pause") {
+        return engine.watchers.pause(requireString(args, "id"));
+      }
+      if (action === "resume") {
+        return engine.watchers.resume(requireString(args, "id"));
+      }
+      if (action === "delete") {
+        return engine.watchers.delete(requireString(args, "id"));
+      }
+      if (action === "due") {
+        return engine.watchers.due({
+          now: optionalString(args, "now"),
+          platform: optionalEnum(args, "platform", PLATFORMS),
+          source_kind: optionalEnum(args, "source_kind", WATCHER_SOURCE_KINDS),
+          event_only: optionalBoolean(args, "event_only"),
+          include_event_covered: optionalBoolean(args, "include_event_covered"),
+          watcher_id: optionalString(args, "watcher_id")
+        });
+      }
+      if (action === "can_auto_act") {
+        return engine.watchers.can_auto_act(requireString(args, "id"));
+      }
+      if (action === "record_check") {
+        return engine.watchers.record_check({
+          id: requireString(args, "id"),
+          status: requireEnum(args, "status", WATCHER_STATUSES),
+          new_seen_keys: optionalStringArray(args, "new_seen_keys"),
+          deferred_alerts: optionalDeferredAlerts(args),
+          notified_count: optionalNumber(args, "notified_count"),
+          executed_actions: optionalExecutedActions(args),
+          error: optionalString(args, "error"),
+          checked_at: optionalString(args, "checked_at"),
+          force_touch_checked_at: optionalBoolean(args, "force_touch_checked_at")
+        });
+      }
+      if (action === "ack_deferred") {
+        return engine.watchers.ack_deferred(
+          requireString(args, "id"),
+          optionalStringArray(args, "item_hashes")
+        );
+      }
+      if (action === "render_setup") {
+        return engine.watchers.render_setup(
+          requireEnum(args, "platform", PLATFORMS),
+          optionalString(args, "watcher_id")
+        );
+      }
+      return invalidAction(name, action);
+    }
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -6879,6 +9214,7 @@ var StdioMcpServer = class {
   engine;
   io;
   readOnly;
+  watcherMode;
   started = false;
   chain = Promise.resolve();
   closePromise = null;
@@ -6890,6 +9226,7 @@ var StdioMcpServer = class {
       error: process.stderr
     };
     this.readOnly = opts?.readOnly === true;
+    this.watcherMode = opts?.watcherMode === true;
   }
   logError(message) {
     this.io.error.write(`[perry-mcp] ${message}
@@ -6963,8 +9300,9 @@ var StdioMcpServer = class {
       case "ping":
         return jsonRpcResult(id, {});
       case "tools/list": {
-        const tools = this.readOnly ? MCP_TOOL_DEFINITIONS.filter(
-          (tool) => Object.hasOwn(READ_ONLY_MCP_ACTIONS, tool.name)
+        const allowedTools = this.readOnly ? READ_ONLY_MCP_ACTIONS : this.watcherMode ? WATCHER_MODE_MCP_ACTIONS : null;
+        const tools = allowedTools ? MCP_TOOL_DEFINITIONS.filter(
+          (tool) => Object.hasOwn(allowedTools, tool.name)
         ) : MCP_TOOL_DEFINITIONS;
         return jsonRpcResult(id, { tools });
       }
@@ -6979,7 +9317,7 @@ var StdioMcpServer = class {
             this.engine,
             toolName,
             toolArgs,
-            { readOnly: this.readOnly }
+            { readOnly: this.readOnly, watcherMode: this.watcherMode }
           );
           return jsonRpcResult(id, {
             content: [{ type: "text", text: JSON.stringify(result) }],
@@ -7001,18 +9339,18 @@ var StdioMcpServer = class {
 };
 
 // src/portability/archive.ts
-import { createHash as createHash2, randomBytes as randomBytes5, scryptSync as scryptSync2 } from "node:crypto";
+import { createHash as createHash3, randomBytes as randomBytes6, scryptSync as scryptSync2 } from "node:crypto";
 import {
-  lstat as lstat7,
-  mkdir as mkdir7,
-  open as open5,
-  readdir as readdir6,
+  lstat as lstat8,
+  mkdir as mkdir8,
+  open as open6,
+  readdir as readdir7,
   readFile as readFile3,
   realpath as realpath2,
-  rename as rename4,
-  unlink as unlink7
+  rename as rename5,
+  unlink as unlink8
 } from "node:fs/promises";
-import path12 from "node:path";
+import path14 from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 var ARCHIVE_MAGIC = Buffer.from("PERRY1", "ascii");
 var ARCHIVE_VERSION = 1;
@@ -7030,7 +9368,7 @@ var VALID_KINDS2 = new Set(RECORD_KINDS);
 function isPlainObject5(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-function isEnoent3(err) {
+function isEnoent4(err) {
   return typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT";
 }
 function assertNonEmptyPassphrase(passphrase) {
@@ -7050,9 +9388,9 @@ function assertSafeSegment2(value, label) {
   return value;
 }
 function assertInsideDir4(baseDir, targetPath) {
-  const resolvedBase = path12.resolve(baseDir);
-  const resolvedTarget = path12.resolve(targetPath);
-  const prefix = resolvedBase.endsWith(path12.sep) ? resolvedBase : resolvedBase + path12.sep;
+  const resolvedBase = path14.resolve(baseDir);
+  const resolvedTarget = path14.resolve(targetPath);
+  const prefix = resolvedBase.endsWith(path14.sep) ? resolvedBase : resolvedBase + path14.sep;
   if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(prefix)) {
     throw new VaultIntegrityError("Resolved path escapes vault directory");
   }
@@ -7136,7 +9474,7 @@ function canonicalJson(value) {
   return `{${entries.join(",")}}`;
 }
 function sha256Hex(input) {
-  return createHash2("sha256").update(input, "utf8").digest("hex");
+  return createHash3("sha256").update(input, "utf8").digest("hex");
 }
 function makeDeterministicFilename(timestampMs, hashHex) {
   const ts = String(Math.max(0, Math.trunc(timestampMs))).padStart(13, "0");
@@ -7250,11 +9588,11 @@ function parseBundle(raw) {
     transcripts
   };
 }
-function isErrno3(err, code) {
+function isErrno4(err, code) {
   return typeof err === "object" && err !== null && "code" in err && err.code === code;
 }
 async function assertRealDir2(dirPath, baseReal) {
-  const st = await lstat7(dirPath);
+  const st = await lstat8(dirPath);
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new VaultIntegrityError(`Refusing symlink or non-directory in vault: ${dirPath}`);
   }
@@ -7267,60 +9605,60 @@ async function assertRealDir2(dirPath, baseReal) {
 async function ensureSafeSubdir2(vaultDir, baseDir, segments) {
   const vaultReal = await assertRealDir2(vaultDir);
   try {
-    await mkdir7(baseDir);
+    await mkdir8(baseDir);
   } catch (err) {
-    if (!isErrno3(err, "EEXIST")) throw err;
+    if (!isErrno4(err, "EEXIST")) throw err;
   }
   const baseReal = await assertRealDir2(baseDir, vaultReal);
   let current = baseDir;
   for (const segment of segments) {
-    current = path12.join(current, segment);
+    current = path14.join(current, segment);
     assertInsideDir4(baseDir, current);
     try {
-      await mkdir7(current);
+      await mkdir8(current);
     } catch (err) {
-      if (!isErrno3(err, "EEXIST")) throw err;
+      if (!isErrno4(err, "EEXIST")) throw err;
     }
     await assertRealDir2(current, baseReal);
   }
   return current;
 }
 async function writeFileAtomic4(targetPath, data) {
-  const rand = randomBytes5(4).toString("hex");
+  const rand = randomBytes6(4).toString("hex");
   const tmpPath = `${targetPath}.tmp.${process.pid}.${rand}`;
   let fh;
   try {
-    fh = await open5(tmpPath, "wx", 384);
+    fh = await open6(tmpPath, "wx", 384);
     await fh.writeFile(data);
     await fh.sync();
     await fh.close();
     fh = void 0;
-    await rename4(tmpPath, targetPath);
+    await rename5(tmpPath, targetPath);
   } catch (err) {
     if (fh) {
       await fh.close().catch(() => {
       });
     }
-    await unlink7(tmpPath).catch(() => {
+    await unlink8(tmpPath).catch(() => {
     });
     throw err;
   }
 }
 async function assertSourceVaultExists(vaultDir) {
-  const resolved = path12.resolve(vaultDir);
-  const manifestPath = path12.join(resolved, "manifest.json");
-  const keycheckPath = path12.join(resolved, "keycheck.enc");
+  const resolved = path14.resolve(vaultDir);
+  const manifestPath = path14.join(resolved, "manifest.json");
+  const keycheckPath = path14.join(resolved, "keycheck.enc");
   try {
     const vaultReal = await assertRealDir2(resolved);
     for (const filePath of [manifestPath, keycheckPath]) {
-      const st = await lstat7(filePath);
+      const st = await lstat8(filePath);
       if (st.isSymbolicLink() || !st.isFile()) {
         throw new VaultIntegrityError(
           `Refusing symlink or non-regular file in source vault: ${filePath}`
         );
       }
       const realFile = await realpath2(filePath);
-      if (path12.dirname(realFile) !== vaultReal) {
+      if (path14.dirname(realFile) !== vaultReal) {
         throw new VaultIntegrityError(
           `Source vault file escapes vault directory: ${filePath}`
         );
@@ -7328,7 +9666,7 @@ async function assertSourceVaultExists(vaultDir) {
       await readFile3(filePath);
     }
   } catch (err) {
-    if (isEnoent3(err)) {
+    if (isEnoent4(err)) {
       throw new VaultIntegrityError(
         "Source vault is missing manifest.json or keycheck.enc",
         { cause: err }
@@ -7339,23 +9677,23 @@ async function assertSourceVaultExists(vaultDir) {
 }
 async function hasAnyEntries2(dirPath) {
   try {
-    const entries = await readdir6(dirPath);
+    const entries = await readdir7(dirPath);
     return entries.length > 0;
   } catch (err) {
-    if (isEnoent3(err)) return false;
+    if (isEnoent4(err)) return false;
     throw err;
   }
 }
 async function chooseAvailableFilename(dir, timestampMs, hashHex) {
   const primary = makeDeterministicFilename(timestampMs, hashHex);
-  const existingNames = new Set(await readdir6(dir));
+  const existingNames = new Set(await readdir7(dir));
   if (!existingNames.has(primary)) return primary;
   const ts = String(Math.max(0, Math.trunc(timestampMs))).padStart(13, "0");
   for (let i = 0; i < hashHex.length - 8; i += 1) {
     const candidate = `${ts}-${hashHex.slice(0, 8 + i + 1)}.enc`;
     if (!existingNames.has(candidate)) return candidate;
   }
-  return `${ts}-${randomBytes5(8).toString("hex")}.enc`;
+  return `${ts}-${randomBytes6(8).toString("hex")}.enc`;
 }
 async function exportEncryptedArchive(vaultDir, vaultKey, exportPassphrase, outPath) {
   assertKeyBuffer(vaultKey);
@@ -7385,7 +9723,7 @@ async function exportEncryptedArchive(vaultDir, vaultKey, exportPassphrase, outP
     transcripts
   };
   const compressed = gzipSync(Buffer.from(JSON.stringify(bundle), "utf8"));
-  const salt = randomBytes5(SALT_BYTES);
+  const salt = randomBytes6(SALT_BYTES);
   const header = {
     v: ARCHIVE_VERSION,
     kdf: "scrypt",
@@ -7419,8 +9757,8 @@ async function exportEncryptedArchive(vaultDir, vaultKey, exportPassphrase, outP
   } finally {
     kek.fill(0);
   }
-  const resolvedOut = path12.resolve(outPath);
-  await mkdir7(path12.dirname(resolvedOut), { recursive: true });
+  const resolvedOut = path14.resolve(outPath);
+  await mkdir8(path14.dirname(resolvedOut), { recursive: true });
   await writeFileAtomic4(resolvedOut, archiveBytes);
   return {
     recordCount: records.length,
@@ -7489,9 +9827,9 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
     });
   }
   const bundle = parseBundle(decompressed);
-  const resolvedVaultDir = path12.resolve(targetVaultDir);
-  const eventsDir = path12.join(resolvedVaultDir, "events");
-  const transcriptsDir = path12.join(resolvedVaultDir, "transcripts");
+  const resolvedVaultDir = path14.resolve(targetVaultDir);
+  const eventsDir = path14.join(resolvedVaultDir, "events");
+  const transcriptsDir = path14.join(resolvedVaultDir, "transcripts");
   if (mode === "restore") {
     const [hasEvents, hasTranscripts] = await Promise.all([
       hasAnyEntries2(eventsDir),
@@ -7511,7 +9849,7 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
     const existingHashes = new Set(
       existingRevs.map((rev) => sha256Hex(canonicalJson(rev)))
     );
-    const recordDir = path12.join(eventsDir, record.kind, record.id);
+    const recordDir = path14.join(eventsDir, record.kind, record.id);
     assertInsideDir4(eventsDir, recordDir);
     let wroteAny = false;
     for (const rev of record.revisions) {
@@ -7526,7 +9864,7 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
         rev.timestamp_ms,
         hashHex
       );
-      const targetPath = path12.join(recordDir, filename);
+      const targetPath = path14.join(recordDir, filename);
       const revAad = `${record.id}|${record.kind}|${filename}|${SCHEMA_VER}`;
       const ciphertext = encryptEnvelope(
         targetVaultKey,
@@ -7561,7 +9899,7 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
     const parsedTs = Date.parse(transcript.started_at);
     const tsMs = Number.isFinite(parsedTs) && parsedTs >= 0 ? parsedTs : 0;
     const filename = await chooseAvailableFilename(sessionDir, tsMs, hashHex);
-    const targetPath = path12.join(sessionDir, filename);
+    const targetPath = path14.join(sessionDir, filename);
     const chunkAad = `${platform}/${opaqueSessionId}|transcript|${filename}|${SCHEMA_VER}`;
     const ciphertext = encryptEnvelope(
       targetVaultKey,
@@ -7576,14 +9914,14 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
 }
 
 // src/portability/transcripts.ts
-import { createHash as createHash3 } from "node:crypto";
-import { constants as fsConstants4 } from "node:fs";
-import { lstat as lstat8, open as open6, readdir as readdir7, realpath as realpath3, unlink as unlink8 } from "node:fs/promises";
-import os7 from "node:os";
-import path14 from "node:path";
+import { createHash as createHash4 } from "node:crypto";
+import { constants as fsConstants5 } from "node:fs";
+import { lstat as lstat9, open as open7, readdir as readdir8, realpath as realpath3, unlink as unlink9 } from "node:fs/promises";
+import os8 from "node:os";
+import path16 from "node:path";
 
 // src/portability/parsers.ts
-import path13 from "node:path";
+import path15 from "node:path";
 var DATA_URL_BASE64_REGEX = /data:[a-zA-Z0-9.+/-]+;base64,[A-Za-z0-9+/=_-]+/g;
 var LONG_BASE64_REGEX = /(?<![A-Za-z0-9_/-])[A-Za-z0-9+/]{160,}={0,2}(?![A-Za-z0-9_/-])/g;
 var PERRY_TOOL_REGEX = /(?:^|[^a-z0-9_]|__)perry_[a-z0-9_]+/i;
@@ -7989,23 +10327,23 @@ function parseCodexTranscript(jsonl, sessionId) {
 function isPerrySession(transcript, approvedPersonalDirs) {
   const workspace = asNonEmptyString(transcript.workspace);
   if (workspace) {
-    const posixNormalized = path13.posix.normalize(workspace.replaceAll("\\", "/"));
-    const resolvedNormalized = path13.isAbsolute(posixNormalized) ? path13.resolve(posixNormalized).replaceAll("\\", "/") : posixNormalized;
+    const posixNormalized = path15.posix.normalize(workspace.replaceAll("\\", "/"));
+    const resolvedNormalized = path15.isAbsolute(posixNormalized) ? path15.resolve(posixNormalized).replaceAll("\\", "/") : posixNormalized;
     const segments = resolvedNormalized.split("/").filter((s) => s.length > 0);
     if (segments.includes("my-perry")) {
       return true;
     }
-    if (path13.isAbsolute(posixNormalized)) {
-      const resolvedWs = path13.resolve(posixNormalized);
+    if (path15.isAbsolute(posixNormalized)) {
+      const resolvedWs = path15.resolve(posixNormalized);
       for (const rawDir of approvedPersonalDirs) {
         const dir = asNonEmptyString(rawDir);
         if (!dir) continue;
-        const normalizedDir = path13.posix.normalize(dir.replaceAll("\\", "/"));
+        const normalizedDir = path15.posix.normalize(dir.replaceAll("\\", "/"));
         if (/^[A-Za-z]:\/?$/.test(normalizedDir) || normalizedDir === "/") continue;
-        if (!path13.isAbsolute(normalizedDir)) continue;
-        const resolvedDir = path13.resolve(normalizedDir);
-        if (resolvedDir === path13.parse(resolvedDir).root) continue;
-        const prefix = resolvedDir.endsWith(path13.sep) ? resolvedDir : resolvedDir + path13.sep;
+        if (!path15.isAbsolute(normalizedDir)) continue;
+        const resolvedDir = path15.resolve(normalizedDir);
+        if (resolvedDir === path15.parse(resolvedDir).root) continue;
+        const prefix = resolvedDir.endsWith(path15.sep) ? resolvedDir : resolvedDir + path15.sep;
         if (resolvedWs === resolvedDir || resolvedWs.startsWith(prefix)) {
           return true;
         }
@@ -8027,13 +10365,13 @@ function isPerrySession(transcript, approvedPersonalDirs) {
 var CODEX_MAX_DEPTH = 6;
 var CODEX_ROLLOUT_REGEX = /^rollout-.*\.jsonl$/;
 var MAX_TRANSCRIPT_FILE_BYTES = 32 * 1024 * 1024;
-function isEnoent4(err) {
+function isEnoent5(err) {
   return typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT";
 }
 function isInsideRoot(rootDir, filePath) {
-  const resolvedRoot = path14.resolve(rootDir);
-  const resolvedFile = path14.resolve(filePath);
-  const prefix = resolvedRoot.endsWith(path14.sep) ? resolvedRoot : resolvedRoot + path14.sep;
+  const resolvedRoot = path16.resolve(rootDir);
+  const resolvedFile = path16.resolve(filePath);
+  const prefix = resolvedRoot.endsWith(path16.sep) ? resolvedRoot : resolvedRoot + path16.sep;
   return resolvedFile.startsWith(prefix);
 }
 function canonicalJson2(value) {
@@ -8054,7 +10392,7 @@ function canonicalJson2(value) {
   return `{${entries.join(",")}}`;
 }
 function sha256Hex2(input) {
-  return createHash3("sha256").update(input, "utf8").digest("hex");
+  return createHash4("sha256").update(input, "utf8").digest("hex");
 }
 function makeOpaqueSessionId(platform, sessionId) {
   return sha256Hex2(`${platform}:${sessionId}`).slice(0, 32);
@@ -8063,16 +10401,16 @@ async function resolveRealRoot(rootDir) {
   try {
     return await realpath3(rootDir);
   } catch (err) {
-    if (isEnoent4(err)) return null;
+    if (isEnoent5(err)) return null;
     throw err;
   }
 }
 async function verifyParentInsideRealRoot(rootReal, filePath) {
   let parentReal;
   try {
-    parentReal = await realpath3(path14.dirname(filePath));
+    parentReal = await realpath3(path16.dirname(filePath));
   } catch (err) {
-    if (isEnoent4(err)) return null;
+    if (isEnoent5(err)) return null;
     throw err;
   }
   if (parentReal !== rootReal && !isInsideRoot(rootReal, parentReal)) {
@@ -8082,42 +10420,42 @@ async function verifyParentInsideRealRoot(rootReal, filePath) {
 }
 async function isRealDirectory(dirPath) {
   try {
-    const st = await lstat8(dirPath);
+    const st = await lstat9(dirPath);
     return st.isDirectory() && !st.isSymbolicLink();
   } catch (err) {
-    if (isEnoent4(err)) return false;
+    if (isEnoent5(err)) return false;
     throw err;
   }
 }
 async function discoverAntigravity(rootDir) {
   let entries;
   try {
-    entries = await readdir7(rootDir, { withFileTypes: true });
+    entries = await readdir8(rootDir, { withFileTypes: true });
   } catch (err) {
-    if (isEnoent4(err)) return [];
+    if (isEnoent5(err)) return [];
     throw err;
   }
   const found = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-    const sysDir = path14.join(rootDir, entry.name, ".system_generated");
+    const sysDir = path16.join(rootDir, entry.name, ".system_generated");
     if (!isInsideRoot(rootDir, sysDir) || !await isRealDirectory(sysDir)) continue;
-    const logsDir = path14.join(sysDir, "logs");
+    const logsDir = path16.join(sysDir, "logs");
     if (!isInsideRoot(rootDir, logsDir) || !await isRealDirectory(logsDir)) continue;
-    const filePath = path14.join(logsDir, "transcript.jsonl");
+    const filePath = path16.join(logsDir, "transcript.jsonl");
     if (!isInsideRoot(rootDir, filePath)) continue;
     try {
-      const st = await lstat8(filePath);
+      const st = await lstat9(filePath);
       if (!st.isFile() || st.isSymbolicLink()) continue;
     } catch (err) {
-      if (isEnoent4(err)) continue;
+      if (isEnoent5(err)) continue;
       throw err;
     }
     found.push({
       platform: "antigravity",
       rootDir,
       filePath,
-      relPath: path14.relative(rootDir, filePath),
+      relPath: path16.relative(rootDir, filePath),
       rawSessionId: entry.name
     });
   }
@@ -8126,34 +10464,34 @@ async function discoverAntigravity(rootDir) {
 async function discoverClaude(rootDir) {
   let projectEntries;
   try {
-    projectEntries = await readdir7(rootDir, { withFileTypes: true });
+    projectEntries = await readdir8(rootDir, { withFileTypes: true });
   } catch (err) {
-    if (isEnoent4(err)) return [];
+    if (isEnoent5(err)) return [];
     throw err;
   }
   const found = [];
   for (const projectEntry of projectEntries) {
     if (!projectEntry.isDirectory() || projectEntry.isSymbolicLink()) continue;
-    const projectDir = path14.join(rootDir, projectEntry.name);
+    const projectDir = path16.join(rootDir, projectEntry.name);
     if (!isInsideRoot(rootDir, projectDir)) continue;
     let fileEntries;
     try {
-      fileEntries = await readdir7(projectDir, { withFileTypes: true });
+      fileEntries = await readdir8(projectDir, { withFileTypes: true });
     } catch (err) {
-      if (isEnoent4(err)) continue;
+      if (isEnoent5(err)) continue;
       throw err;
     }
     for (const fileEntry of fileEntries) {
       if (!fileEntry.isFile() || fileEntry.isSymbolicLink() || !fileEntry.name.endsWith(".jsonl")) {
         continue;
       }
-      const filePath = path14.join(projectDir, fileEntry.name);
+      const filePath = path16.join(projectDir, fileEntry.name);
       if (!isInsideRoot(rootDir, filePath)) continue;
       found.push({
         platform: "claude",
         rootDir,
         filePath,
-        relPath: path14.relative(rootDir, filePath),
+        relPath: path16.relative(rootDir, filePath),
         rawSessionId: fileEntry.name.slice(0, -".jsonl".length)
       });
     }
@@ -8166,14 +10504,14 @@ async function discoverCodex(rootDir) {
     if (depth > CODEX_MAX_DEPTH) return;
     let entries;
     try {
-      entries = await readdir7(currentDir, { withFileTypes: true });
+      entries = await readdir8(currentDir, { withFileTypes: true });
     } catch (err) {
-      if (isEnoent4(err)) return;
+      if (isEnoent5(err)) return;
       throw err;
     }
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
-      const fullPath = path14.join(currentDir, entry.name);
+      const fullPath = path16.join(currentDir, entry.name);
       if (!isInsideRoot(rootDir, fullPath)) continue;
       if (entry.isDirectory()) {
         await walk(fullPath, depth + 1);
@@ -8182,7 +10520,7 @@ async function discoverCodex(rootDir) {
           platform: "codex",
           rootDir,
           filePath: fullPath,
-          relPath: path14.relative(rootDir, fullPath),
+          relPath: path16.relative(rootDir, fullPath),
           rawSessionId: entry.name.slice(0, -".jsonl".length)
         });
       }
@@ -8216,11 +10554,11 @@ async function syncHostTranscripts(store, opts) {
   }
   const approvedPersonalDirs = opts?.approvedPersonalDirs ?? [];
   const shouldPurge = opts?.purgeSource === true && opts?.confirmedPurge === true;
-  const home = os7.homedir();
+  const home = os8.homedir();
   const roots = {
-    antigravityDir: opts?.roots?.antigravityDir ?? path14.join(home, ".gemini", "antigravity", "brain"),
-    claudeDir: opts?.roots?.claudeDir ?? path14.join(home, ".claude", "projects"),
-    codexDir: opts?.roots?.codexDir ?? path14.join(home, ".codex", "sessions")
+    antigravityDir: opts?.roots?.antigravityDir ?? path16.join(home, ".gemini", "antigravity", "brain"),
+    claudeDir: opts?.roots?.claudeDir ?? path16.join(home, ".claude", "projects"),
+    codexDir: opts?.roots?.codexDir ?? path16.join(home, ".codex", "sessions")
   };
   const discovered = [
     ...await discoverAntigravity(roots.antigravityDir),
@@ -8243,7 +10581,7 @@ async function syncHostTranscripts(store, opts) {
     );
     return existingHashes;
   };
-  const openFlags = fsConstants4.O_RDONLY | (fsConstants4.O_NOFOLLOW ?? 0);
+  const openFlags = fsConstants5.O_RDONLY | (fsConstants5.O_NOFOLLOW ?? 0);
   let synced = 0;
   let skippedWorkSessions = 0;
   let purged = 0;
@@ -8254,9 +10592,9 @@ async function syncHostTranscripts(store, opts) {
     if (!parentReal) continue;
     let leafStat;
     try {
-      leafStat = await lstat8(item.filePath);
+      leafStat = await lstat9(item.filePath);
     } catch (err) {
-      if (isEnoent4(err)) continue;
+      if (isEnoent5(err)) continue;
       throw err;
     }
     if (!leafStat.isFile() || leafStat.isSymbolicLink()) continue;
@@ -8264,10 +10602,10 @@ async function syncHostTranscripts(store, opts) {
     try {
       realFilePath = await realpath3(item.filePath);
     } catch (err) {
-      if (isEnoent4(err)) continue;
+      if (isEnoent5(err)) continue;
       throw err;
     }
-    if (!isInsideRoot(rootReal, realFilePath) || path14.dirname(realFilePath) !== parentReal) {
+    if (!isInsideRoot(rootReal, realFilePath) || path16.dirname(realFilePath) !== parentReal) {
       continue;
     }
     let fh;
@@ -8276,9 +10614,9 @@ async function syncHostTranscripts(store, opts) {
     let openedIno;
     try {
       try {
-        fh = await open6(item.filePath, openFlags);
+        fh = await open7(item.filePath, openFlags);
       } catch (err) {
-        if (isEnoent4(err)) continue;
+        if (isEnoent5(err)) continue;
         const code = err?.code;
         if (code === "ELOOP") continue;
         throw err;
@@ -8324,18 +10662,18 @@ async function syncHostTranscripts(store, opts) {
       const purgeParentReal = await verifyParentInsideRealRoot(rootReal, item.filePath);
       if (!purgeParentReal) continue;
       try {
-        const currentStat = await lstat8(item.filePath);
+        const currentStat = await lstat9(item.filePath);
         if (!currentStat.isFile() || currentStat.isSymbolicLink() || currentStat.dev !== openedDev || currentStat.ino !== openedIno) {
           continue;
         }
         const currentReal = await realpath3(item.filePath);
-        if (!isInsideRoot(rootReal, currentReal) || path14.dirname(currentReal) !== purgeParentReal) {
+        if (!isInsideRoot(rootReal, currentReal) || path16.dirname(currentReal) !== purgeParentReal) {
           continue;
         }
-        await unlink8(item.filePath);
+        await unlink9(item.filePath);
         purged += 1;
       } catch (err) {
-        if (isEnoent4(err)) continue;
+        if (isEnoent5(err)) continue;
         throw err;
       }
     }
@@ -8344,7 +10682,7 @@ async function syncHostTranscripts(store, opts) {
 }
 
 // src/security/out-of-band.ts
-import { randomBytes as randomBytes6, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
+import { randomBytes as randomBytes7, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
 import http from "node:http";
 import { StringDecoder } from "node:string_decoder";
 var DEFAULT_TIMEOUT_MS = 5 * 60 * 1e3;
@@ -8492,7 +10830,7 @@ function parseSingleFormField(params, field) {
   return values[0];
 }
 function promptViaWeb(opts, timeoutMs) {
-  const expectedToken = randomBytes6(32).toString("hex");
+  const expectedToken = randomBytes7(32).toString("hex");
   return new Promise((resolve, reject) => {
     let settled = false;
     let listeningPort = 0;
@@ -8925,7 +11263,11 @@ var BOOLEAN_FLAGS = /* @__PURE__ */ new Set([
   "no-push",
   "no-pull",
   "merge",
-  "read-only"
+  "read-only",
+  "watcher-mode",
+  "enabled-only",
+  "event-only",
+  "include-event-covered"
 ]);
 var VAULT_COMMANDS = /* @__PURE__ */ new Set([
   "mcp",
@@ -8946,7 +11288,76 @@ var VAULT_COMMANDS = /* @__PURE__ */ new Set([
   "handoff",
   "transcripts",
   "notify",
-  "schedule"
+  "schedule",
+  "watchers"
+]);
+var WATCHER_SOURCE_KINDS2 = [
+  "calendar",
+  "email",
+  "web",
+  "github",
+  "tasks",
+  "custom"
+];
+var WATCHER_PLATFORMS = ["antigravity", "claude", "codex"];
+var WATCHER_ACTION_MODES2 = ["notify_only", "auto_act"];
+var WATCHER_ACTIVE_HOURS_ALLOWED_KEYS = /* @__PURE__ */ new Set(["start", "end"]);
+var WATCHER_AUTO_ACTION_ALLOWED_KEYS = /* @__PURE__ */ new Set([
+  "category",
+  "instruction",
+  "target_scope",
+  "allowed_tools",
+  "max_actions_per_hour",
+  "notify_on_action"
+]);
+var WATCHER_UPSERT_ALLOWED_KEYS = /* @__PURE__ */ new Set([
+  "id",
+  "title",
+  "enabled",
+  "source_kind",
+  "condition",
+  "trigger_mode",
+  "interval_minutes",
+  "active_hours",
+  "urgency",
+  "action_mode",
+  "suggested_action",
+  "auto_action",
+  "confirmed_auto_act",
+  "seed_seen_keys"
+]);
+var WATCHER_SET_MODE_ALLOWED_KEYS = /* @__PURE__ */ new Set([
+  "id",
+  "action_mode",
+  "auto_action",
+  "confirmed_auto_act"
+]);
+var WATCHER_RECORD_CHECK_ALLOWED_KEYS = /* @__PURE__ */ new Set([
+  "id",
+  "status",
+  "new_seen_keys",
+  "deferred_alerts",
+  "notified_count",
+  "executed_actions",
+  "error",
+  "checked_at",
+  "force_touch_checked_at"
+]);
+var WATCHER_DEFERRED_ALERT_ALLOWED_KEYS = /* @__PURE__ */ new Set([
+  "item_key",
+  "title",
+  "summary",
+  "suggested_action",
+  "urgency",
+  "detected_at"
+]);
+var WATCHER_EXECUTED_ACTION_ALLOWED_KEYS = /* @__PURE__ */ new Set([
+  "status",
+  "target",
+  "preview",
+  "item_key",
+  "executed_at",
+  "note"
 ]);
 var OPTIONAL_BOOLEAN_FLAGS = /* @__PURE__ */ new Set([
   "sidecar-enabled",
@@ -9090,6 +11501,227 @@ function assertTrustMode2(raw) {
   }
   return raw;
 }
+function assertWatcherSourceKind(raw) {
+  if (!WATCHER_SOURCE_KINDS2.includes(raw)) {
+    throw new Error(
+      `Invalid watcher source kind "${raw}". Expected one of: ${WATCHER_SOURCE_KINDS2.join(", ")}`
+    );
+  }
+  return raw;
+}
+function assertWatcherPlatform(raw) {
+  if (!WATCHER_PLATFORMS.includes(raw)) {
+    throw new Error(
+      `Invalid platform "${raw}". Expected one of: ${WATCHER_PLATFORMS.join(", ")}`
+    );
+  }
+  return raw;
+}
+function assertWatcherActionMode(raw) {
+  if (!WATCHER_ACTION_MODES2.includes(raw)) {
+    throw new Error(
+      `Invalid watcher action mode "${raw}". Expected one of: ${WATCHER_ACTION_MODES2.join(", ")}`
+    );
+  }
+  return raw;
+}
+function isPlainObject7(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function assertAllowedKeys2(obj, allowed, label) {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw new Error(`Unexpected property "${key}" in ${label}`);
+    }
+  }
+}
+function optionalJsonString(obj, field, label) {
+  const value = obj[field];
+  if (value === void 0) return void 0;
+  if (typeof value !== "string") {
+    throw new Error(`Invalid ${label}.${field}: expected string`);
+  }
+  return value;
+}
+function optionalJsonBoolean(obj, field, label) {
+  const value = obj[field];
+  if (value === void 0) return void 0;
+  if (typeof value !== "boolean") {
+    throw new Error(`Invalid ${label}.${field}: expected boolean`);
+  }
+  return value;
+}
+function optionalJsonNumber(obj, field, label) {
+  const value = obj[field];
+  if (value === void 0) return void 0;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`Invalid ${label}.${field}: expected finite number`);
+  }
+  return value;
+}
+function optionalJsonStringArray(obj, field, label) {
+  const value = obj[field];
+  if (value === void 0) return void 0;
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
+    throw new Error(`Invalid ${label}.${field}: expected array of strings`);
+  }
+  return value;
+}
+function parseWatcherActiveHours(raw, label) {
+  if (!isPlainObject7(raw)) {
+    throw new Error(`Invalid ${label}: expected object`);
+  }
+  assertAllowedKeys2(raw, WATCHER_ACTIVE_HOURS_ALLOWED_KEYS, label);
+  const start = optionalJsonString(raw, "start", label);
+  const end = optionalJsonString(raw, "end", label);
+  return { start, end };
+}
+function parseWatcherAutoAction(raw, label) {
+  if (!isPlainObject7(raw)) {
+    throw new Error(`Invalid ${label}: expected object`);
+  }
+  assertAllowedKeys2(raw, WATCHER_AUTO_ACTION_ALLOWED_KEYS, label);
+  if (Object.hasOwn(raw, "category") && raw.category !== void 0) {
+    if (raw.category === "payments") {
+      throw new Error('auto_act is permanently forbidden for category "payments"');
+    }
+    if (typeof raw.category !== "string") {
+      throw new Error(`Invalid ${label}.category: expected string`);
+    }
+  }
+  const category = optionalJsonString(raw, "category", label);
+  const instruction = optionalJsonString(raw, "instruction", label);
+  const target_scope = optionalJsonString(raw, "target_scope", label);
+  const allowed_tools = optionalJsonStringArray(raw, "allowed_tools", label);
+  const max_actions_per_hour = optionalJsonNumber(raw, "max_actions_per_hour", label);
+  const notify_on_action = optionalJsonBoolean(raw, "notify_on_action", label);
+  return {
+    ...category !== void 0 ? { category } : {},
+    ...instruction !== void 0 ? { instruction } : {},
+    ...target_scope !== void 0 ? { target_scope } : {},
+    ...allowed_tools !== void 0 ? { allowed_tools } : {},
+    ...max_actions_per_hour !== void 0 ? { max_actions_per_hour } : {},
+    ...notify_on_action !== void 0 ? { notify_on_action } : {}
+  };
+}
+function parseWatcherUpsertPayload(d) {
+  const label = "watchers.upsert";
+  assertAllowedKeys2(d, WATCHER_UPSERT_ALLOWED_KEYS, label);
+  if (d.confirmed_auto_act !== void 0 && d.confirmed_auto_act !== false) {
+    throw new Error(
+      "confirmed_auto_act is not accepted by `perry watchers upsert`; use interactive MCP chat or `perry watchers set-mode <id> auto_act --interactive`."
+    );
+  }
+  const id = optionalJsonString(d, "id", label);
+  const title = optionalJsonString(d, "title", label);
+  const enabled = optionalJsonBoolean(d, "enabled", label);
+  const source_kind = optionalJsonString(d, "source_kind", label);
+  const condition = optionalJsonString(d, "condition", label);
+  const trigger_mode = optionalJsonString(d, "trigger_mode", label);
+  const interval_minutes = optionalJsonNumber(d, "interval_minutes", label);
+  const active_hours = d.active_hours !== void 0 ? parseWatcherActiveHours(d.active_hours, `${label}.active_hours`) : void 0;
+  const urgency = optionalJsonString(d, "urgency", label);
+  const action_mode = optionalJsonString(d, "action_mode", label);
+  const suggested_action = optionalJsonString(d, "suggested_action", label);
+  const auto_action = d.auto_action !== void 0 ? parseWatcherAutoAction(d.auto_action, `${label}.auto_action`) : void 0;
+  const seed_seen_keys = optionalJsonStringArray(d, "seed_seen_keys", label);
+  return {
+    ...id !== void 0 ? { id } : {},
+    title,
+    ...enabled !== void 0 ? { enabled } : {},
+    source_kind,
+    condition,
+    ...trigger_mode !== void 0 ? { trigger_mode } : {},
+    ...interval_minutes !== void 0 ? { interval_minutes } : {},
+    ...active_hours !== void 0 ? { active_hours } : {},
+    ...urgency !== void 0 ? { urgency } : {},
+    ...action_mode !== void 0 ? { action_mode } : {},
+    ...suggested_action !== void 0 ? { suggested_action } : {},
+    ...auto_action !== void 0 ? { auto_action } : {},
+    confirmed_auto_act: false,
+    ...seed_seen_keys !== void 0 ? { seed_seen_keys } : {}
+  };
+}
+function parseWatcherRecordCheckPayload(d) {
+  const label = "watchers.record_check";
+  assertAllowedKeys2(d, WATCHER_RECORD_CHECK_ALLOWED_KEYS, label);
+  const id = optionalJsonString(d, "id", label);
+  const status = optionalJsonString(d, "status", label);
+  const new_seen_keys = optionalJsonStringArray(d, "new_seen_keys", label);
+  let deferred_alerts;
+  if (d.deferred_alerts !== void 0) {
+    if (!Array.isArray(d.deferred_alerts)) {
+      throw new Error(`Invalid ${label}.deferred_alerts: expected array`);
+    }
+    deferred_alerts = d.deferred_alerts.map((item, idx) => {
+      const itemLabel = `${label}.deferred_alerts[${idx}]`;
+      if (!isPlainObject7(item)) {
+        throw new Error(`Invalid ${itemLabel}: expected object`);
+      }
+      assertAllowedKeys2(item, WATCHER_DEFERRED_ALERT_ALLOWED_KEYS, itemLabel);
+      const item_key = optionalJsonString(item, "item_key", itemLabel);
+      const title = optionalJsonString(item, "title", itemLabel);
+      const summary = optionalJsonString(item, "summary", itemLabel);
+      const suggested_action = optionalJsonString(item, "suggested_action", itemLabel);
+      const urgency = optionalJsonString(item, "urgency", itemLabel);
+      const detected_at = optionalJsonString(item, "detected_at", itemLabel);
+      return {
+        item_key,
+        title,
+        summary,
+        ...suggested_action !== void 0 ? { suggested_action } : {},
+        ...urgency !== void 0 ? { urgency } : {},
+        ...detected_at !== void 0 ? { detected_at } : {}
+      };
+    });
+  }
+  const notified_count = optionalJsonNumber(d, "notified_count", label);
+  let executed_actions;
+  if (d.executed_actions !== void 0) {
+    if (!Array.isArray(d.executed_actions)) {
+      throw new Error(`Invalid ${label}.executed_actions: expected array`);
+    }
+    executed_actions = d.executed_actions.map((item, idx) => {
+      const itemLabel = `${label}.executed_actions[${idx}]`;
+      if (!isPlainObject7(item)) {
+        throw new Error(`Invalid ${itemLabel}: expected object`);
+      }
+      assertAllowedKeys2(item, WATCHER_EXECUTED_ACTION_ALLOWED_KEYS, itemLabel);
+      const execStatus = optionalJsonString(item, "status", itemLabel);
+      const target = optionalJsonString(item, "target", itemLabel);
+      const preview = optionalJsonString(item, "preview", itemLabel);
+      const item_key = optionalJsonString(item, "item_key", itemLabel);
+      const executed_at = optionalJsonString(item, "executed_at", itemLabel);
+      const note = optionalJsonString(item, "note", itemLabel);
+      return {
+        status: execStatus,
+        target,
+        preview,
+        ...item_key !== void 0 ? { item_key } : {},
+        ...executed_at !== void 0 ? { executed_at } : {},
+        ...note !== void 0 ? { note } : {}
+      };
+    });
+  }
+  const error = optionalJsonString(d, "error", label);
+  const checked_at = optionalJsonString(d, "checked_at", label);
+  const force_touch_checked_at = optionalJsonBoolean(
+    d,
+    "force_touch_checked_at",
+    label
+  );
+  return {
+    id,
+    status,
+    ...new_seen_keys !== void 0 ? { new_seen_keys } : {},
+    ...deferred_alerts !== void 0 ? { deferred_alerts } : {},
+    ...notified_count !== void 0 ? { notified_count } : {},
+    ...executed_actions !== void 0 ? { executed_actions } : {},
+    ...error !== void 0 ? { error } : {},
+    ...checked_at !== void 0 ? { checked_at } : {},
+    ...force_touch_checked_at !== void 0 ? { force_touch_checked_at } : {}
+  };
+}
 function normalizeAction(raw) {
   return (raw ?? "").trim().toLowerCase().replaceAll("-", "_");
 }
@@ -9111,7 +11743,7 @@ async function confirmOnTty(promptText, expectedPhrase, stdin, stderr) {
 }
 async function createWorkspaceEngine(opts) {
   const env = opts?.env ?? process.env;
-  const workspaceDir = path15.resolve(
+  const workspaceDir = path17.resolve(
     opts?.workspaceDir ?? env.PERRY_AGENT_HOME ?? process.cwd()
   );
   const { key, source } = await resolveMasterKey({
@@ -9119,7 +11751,7 @@ async function createWorkspaceEngine(opts) {
     socketPath: opts?.socketPath,
     keychain: opts?.keychain
   });
-  const store = new VaultStore(path15.join(workspaceDir, "vault"), key);
+  const store = new VaultStore(path17.join(workspaceDir, "vault"), key);
   key.fill(0);
   const trust = new TrustManager(store);
   const engine = new PerryEngine(store, trust, {
@@ -9136,11 +11768,15 @@ async function createWorkspaceEngine(opts) {
     }),
     sendNotification: async (input) => {
       const now = input.now ?? /* @__PURE__ */ new Date();
-      const runs = await store.list("ritual_run");
-      const recentSentTimestampsMs = extractRecentSentTimestampsMs(
-        runs,
-        now.getTime()
-      );
+      const nowMs = now.getTime();
+      const [runs, watcherStates] = await Promise.all([
+        store.list("ritual_run"),
+        store.list("watcher_state")
+      ]);
+      const recentSentTimestampsMs = [
+        ...extractRecentSentTimestampsMs(runs, nowMs),
+        ...extractRecentWatcherNotificationTimestampsMs(watcherStates, nowMs)
+      ];
       return sendOsNotification(input.title, input.body, {
         schedule: input.schedule,
         now,
@@ -9168,9 +11804,10 @@ Domain commands (--json supported):
   transcripts [sync|search|get-digest|archive]
   notify --title <t> --body <b>
   schedule [get|update|record-run|list-runs|apply]
+  watchers [list|get|upsert|set-mode|pause|resume|delete|due|can-auto-act|record-check|ack-deferred|flush-deferred|render-setup]
 
 Runtime & admin commands:
-  mcp [--read-only]                Start stdio JSON-RPC 2.0 MCP server
+  mcp [--read-only|--watcher-mode] Start stdio JSON-RPC 2.0 MCP server
   init                             Initialize workspace and platform adapters
   sync                             Commit & sync encrypted vault/ with git
   vault compact                    Compact vault event histories
@@ -9211,10 +11848,10 @@ ${bullets.map((line) => `- ${line}`).join("\n")}
 `;
 }
 async function isVaultInitialized(workspaceDir) {
-  const vaultDir = path15.join(workspaceDir, "vault");
+  const vaultDir = path17.join(workspaceDir, "vault");
   const [hasManifest, hasKeycheck] = await Promise.all([
-    pathExists(path15.join(vaultDir, "manifest.json")),
-    pathExists(path15.join(vaultDir, "keycheck.enc"))
+    pathExists(path17.join(vaultDir, "manifest.json")),
+    pathExists(path17.join(vaultDir, "keycheck.enc"))
   ]);
   return hasManifest && hasKeycheck;
 }
@@ -9254,7 +11891,7 @@ async function runCli(argv, runtime) {
   const wantJson = getBoolFlag(parsed, "json");
   const cmd = parsed.positionals[0]?.toLowerCase() ?? "";
   const canonicalCmd = normalizeAction(cmd);
-  const workspaceDir = path15.resolve(
+  const workspaceDir = path17.resolve(
     getStringFlag(parsed, "workspace") ?? getStringFlag(parsed, "home") ?? env.PERRY_AGENT_HOME ?? runtime?.cwd ?? process.cwd()
   );
   const emit = (label, result) => {
@@ -9409,7 +12046,7 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
           );
         }
         confirmedDeleteVault = await confirmOnTty(
-          `Type "DELETE VAULT" to permanently delete ${path15.join(workspaceDir, "vault")}: `,
+          `Type "DELETE VAULT" to permanently delete ${path17.join(workspaceDir, "vault")}: `,
           "DELETE VAULT",
           stdin,
           stderr
@@ -9468,7 +12105,9 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
               allowed: DEFAULT_TRUST_POLICIES[cat] === "auto"
             })
           };
-          decision = await evaluateGuardHook(payload, defaultChecker);
+          decision = await evaluateGuardHook(payload, defaultChecker, {
+            allowWatcherGrants: false
+          });
         } else {
           try {
             const ctx2 = await createWorkspaceEngine({
@@ -9486,7 +12125,9 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
                 return { mode, allowed: false };
               }
             };
-            decision = await evaluateGuardHook(payload, lockedChecker);
+            decision = await evaluateGuardHook(payload, lockedChecker, {
+              allowWatcherGrants: false
+            });
           }
         }
         emitPreToolUseDecision(stdout, platform, decision);
@@ -9548,7 +12189,7 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
           label: "Master key (perry_v1_...)"
         });
       }
-      const keycheckPath = path15.join(workspaceDir, "vault", "keycheck.enc");
+      const keycheckPath = path17.join(workspaceDir, "vault", "keycheck.enc");
       const keyBuf = parseMasterKey(masterKey);
       try {
         let blob = null;
@@ -9602,7 +12243,7 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
           confirm: true
         });
         const res = await exportEncryptedArchive(
-          path15.join(workspaceDir, "vault"),
+          path17.join(workspaceDir, "vault"),
           key,
           passphrase,
           outPath
@@ -9638,7 +12279,7 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
         const res = await importEncryptedArchive(
           inPath,
           passphrase,
-          path15.join(workspaceDir, "vault"),
+          path17.join(workspaceDir, "vault"),
           key,
           { mode: modeRaw }
         );
@@ -9667,7 +12308,10 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
           output: stdout,
           error: stderr
         },
-        { readOnly: getBoolFlag(parsed, "read-only") }
+        {
+          readOnly: getBoolFlag(parsed, "read-only"),
+          watcherMode: getBoolFlag(parsed, "watcher-mode")
+        }
       );
       server.start();
       await server.waitForClose();
@@ -10305,12 +12949,194 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
           platform,
           dryRun: getBoolFlag(parsed, "dry-run"),
           configRoot: getStringFlag(parsed, "config-root"),
-          perryBin: getStringFlag(parsed, "perry-bin")
+          perryBin: getStringFlag(parsed, "perry-bin"),
+          workspaceDir
         });
         emit("schedule", res);
         return 0;
       }
       throw new Error(`Unknown schedule action "${parsed.positionals[1]}"`);
+    }
+    if (canonicalCmd === "watchers") {
+      const sub = normalizeAction(parsed.positionals[1] || "list");
+      if (sub === "list") {
+        const sourceKind = parsed.flags.has("source") ? assertWatcherSourceKind(getStringFlag(parsed, "source") ?? "") : void 0;
+        emit(
+          "watchers",
+          await engine.watchers.list({
+            enabled_only: getBoolFlag(parsed, "enabled-only"),
+            ...sourceKind !== void 0 ? { source_kind: sourceKind } : {}
+          })
+        );
+        return 0;
+      }
+      if (sub === "get") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        emit("watchers", await engine.watchers.get(id));
+        return 0;
+      }
+      if (sub === "upsert") {
+        const d = parseJsonFlag(parsed);
+        const input = parseWatcherUpsertPayload(d);
+        emit(
+          "watchers",
+          await engine.watchers.upsert(input, { allowAutoAct: false })
+        );
+        return 0;
+      }
+      if (sub === "set_mode") {
+        const d = parseJsonFlag(parsed);
+        assertAllowedKeys2(d, WATCHER_SET_MODE_ALLOWED_KEYS, "watchers.set_mode");
+        const dataId = optionalJsonString(d, "id", "watchers.set_mode");
+        const dataMode = optionalJsonString(d, "action_mode", "watchers.set_mode");
+        optionalJsonBoolean(d, "confirmed_auto_act", "watchers.set_mode");
+        const autoAction = d.auto_action !== void 0 ? parseWatcherAutoAction(d.auto_action, "watchers.set_mode.auto_action") : void 0;
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? dataId ?? "";
+        const mode = assertWatcherActionMode(
+          parsed.positionals[3] ?? dataMode ?? ""
+        );
+        if (mode === "auto_act") {
+          if (autoAction && autoAction.category === "payments") {
+            throw new Error(
+              'auto_act is permanently forbidden for category "payments"'
+            );
+          }
+          if (!getBoolFlag(parsed, "interactive")) {
+            throw new Error(
+              "Refusing `watchers set-mode <id> auto_act` without --interactive. Enabling auto_act via non-interactive CLI is forbidden."
+            );
+          }
+          if (!isTTY && !runtime?.outOfBandConfirmed) {
+            throw new Error(
+              "Refusing `watchers set-mode <id> auto_act --interactive` in non-interactive mode (requires TTY or out-of-band confirmation)."
+            );
+          }
+          const existing = await engine.watchers.get(id);
+          const validatedAutoAction = sanitizeAutoActionFields(
+            autoAction,
+            existing.watcher.auto_action
+          );
+          if (!runtime?.outOfBandConfirmed) {
+            const promptSecret = runtime?.promptSecret ?? promptSecretOutOfBand;
+            const toolsSummary = validatedAutoAction.allowed_tools && validatedAutoAction.allowed_tools.length > 0 ? validatedAutoAction.allowed_tools.join(", ") : "(none)";
+            const scopeLabel = [
+              `Type YES to enable auto_act for watcher "${existing.watcher.title}" (${id})`,
+              `category=${validatedAutoAction.category}`,
+              `target_scope=${JSON.stringify(validatedAutoAction.target_scope)}`,
+              `instruction=${JSON.stringify(validatedAutoAction.instruction)}`,
+              `allowed_tools=[${toolsSummary}]`,
+              `max_actions_per_hour=${validatedAutoAction.max_actions_per_hour}`
+            ].join(" | ");
+            const confirmed = await promptSecret({
+              title: "Confirm watcher auto_act activation",
+              label: scopeLabel
+            });
+            if (confirmed.trim().toUpperCase() !== "YES") {
+              throw new Error(
+                "Watcher auto_act change aborted: confirmation was not YES."
+              );
+            }
+          }
+        }
+        emit(
+          "watchers",
+          await engine.watchers.set_mode(
+            {
+              id,
+              action_mode: mode,
+              ...autoAction !== void 0 ? { auto_action: autoAction } : {},
+              confirmed_auto_act: mode === "auto_act"
+            },
+            {
+              allowAutoAct: mode === "auto_act",
+              ...mode === "auto_act" ? { approvedVia: "cli_tty" } : {}
+            }
+          )
+        );
+        return 0;
+      }
+      if (sub === "pause") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        emit("watchers", await engine.watchers.pause(id));
+        return 0;
+      }
+      if (sub === "resume") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        emit("watchers", await engine.watchers.resume(id));
+        return 0;
+      }
+      if (sub === "delete") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        emit("watchers", await engine.watchers.delete(id));
+        return 0;
+      }
+      if (sub === "due") {
+        const platform = parsed.flags.has("platform") ? assertWatcherPlatform(getStringFlag(parsed, "platform") ?? "") : void 0;
+        const sourceKind = parsed.flags.has("source") ? assertWatcherSourceKind(getStringFlag(parsed, "source") ?? "") : void 0;
+        const watcherId = parsed.flags.has("id") ? getStringFlag(parsed, "id") ?? "" : void 0;
+        emit(
+          "watchers",
+          await engine.watchers.due({
+            ...platform !== void 0 ? { platform } : {},
+            ...sourceKind !== void 0 ? { source_kind: sourceKind } : {},
+            ...getBoolFlag(parsed, "event-only") ? { event_only: true } : {},
+            ...getBoolFlag(parsed, "include-event-covered") ? { include_event_covered: true } : {},
+            ...watcherId !== void 0 ? { watcher_id: watcherId } : {}
+          })
+        );
+        return 0;
+      }
+      if (sub === "can_auto_act") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        emit("watchers", await engine.watchers.can_auto_act(id));
+        return 0;
+      }
+      if (sub === "record_check") {
+        const d = parseJsonFlag(parsed);
+        const input = parseWatcherRecordCheckPayload(d);
+        emit("watchers", await engine.watchers.record_check(input));
+        return 0;
+      }
+      if (sub === "ack_deferred") {
+        const id = getStringFlag(parsed, "id") ?? parsed.positionals[2] ?? "";
+        const hashes = parsed.flags.has("hashes") ? getStringArrayFlag(parsed, "hashes") : void 0;
+        if (parsed.flags.has("hashes") && (!hashes || hashes.length === 0)) {
+          throw new Error(
+            "Invalid --hashes value: expected one or more comma-separated SHA-256 hashes."
+          );
+        }
+        emit("watchers", await engine.watchers.ack_deferred(id, hashes));
+        return 0;
+      }
+      if (sub === "flush_deferred") {
+        emit("watchers", await flushDeferredWatcherAlerts(store, trust));
+        return 0;
+      }
+      if (sub === "render_setup") {
+        const platform = assertWatcherPlatform(
+          getStringFlag(parsed, "platform") ?? ""
+        );
+        let watcherId;
+        if (parsed.flags.has("id")) {
+          const rawId = getStringFlag(parsed, "id");
+          if (typeof rawId !== "string" || rawId.trim().length === 0) {
+            throw new Error(
+              "Invalid --id value: expected a valid watcher UUID."
+            );
+          }
+          watcherId = rawId.trim();
+        } else {
+          watcherId = parsed.positionals[2];
+        }
+        emit(
+          "watchers",
+          await engine.watchers.render_setup(platform, watcherId, {
+            workspaceDir
+          })
+        );
+        return 0;
+      }
+      throw new Error(`Unknown watchers action "${parsed.positionals[1]}"`);
     }
     throw new Error(`Unknown command "${cmd}". Run \`perry --help\` for usage.`);
   } catch (err) {

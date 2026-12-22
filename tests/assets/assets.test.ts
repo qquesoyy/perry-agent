@@ -245,6 +245,19 @@ describe("modular skills (assets/skills)", () => {
     assert.match(content, /module 2/i);
   });
 
+  it("implements perry-briefing schedule contract accurately (enabled_rituals vs ritual_type, apply vs sync)", async () => {
+    const content = await readFile(path.join(SKILLS_DIR, "perry-briefing", "SKILL.md"), "utf8");
+    const updateLine = content.split(/\r?\n/).find((line) => line.includes("`update`"));
+    assert.ok(updateLine, "Expected `update` line in perry-briefing/SKILL.md");
+    assert.match(updateLine, /\benabled_rituals\b/);
+    assert.doesNotMatch(updateLine, /\britual_type\b/);
+    assert.match(content, /`list_runs`[^\n]*\britual_type\b/);
+    assert.match(content, /`record_run`[^\n]*\britual_type\b/);
+    assert.doesNotMatch(content, /perry schedule apply`?\s*\(or\s*`?perry sync/i);
+    assert.match(content, /`perry schedule apply`/);
+    assert.match(content, /`perry sync` only syncs/i);
+  });
+
   it("implements perry-migrate handoff, perry-only archive purge CLI, and out-of-band .perry archive", async () => {
     const content = await readFile(path.join(SKILLS_DIR, "perry-migrate", "SKILL.md"), "utf8");
 

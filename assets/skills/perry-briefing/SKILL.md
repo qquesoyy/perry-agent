@@ -25,10 +25,10 @@ Use this skill when opening a session inside `my-perry` (or approved personal wo
 ## Rituals & Schedule (No Telegram / No 24/7 Daemon)
 - Manage ritual settings via `perry_schedule`:
   - `get` — inspect current timezone, `morning_time`, `evening_time`, `weekly_day`, `weekly_time`, `quiet_hours_start`, `quiet_hours_end`, `max_notifications_per_hour`, `enabled_rituals`, `approved_background_connectors`, `sidecar_enabled`.
-  - `update` — save changes requested by the user (`ritual_type` values: `morning`, `evening`, `weekly`, `deadline`, `reminders`).
-  - `list_runs` — verify whether a ritual already ran for `local_date`.
-  - `record_run` — record idempotent run state (`started`, `completed`, `skipped`, `failed`) when executing a ritual interactively.
-- On desktop, remind the user to run `perry schedule apply` (or `perry sync`) after schedule edits so local OS schedulers / Antigravity sidecar configs update.
+  - `update` — save changes requested by the user (use `enabled_rituals` with values from `morning`, `evening`, `weekly`, `deadline`, `reminders`).
+  - `list_runs` — verify whether a ritual already ran for `local_date` (filter by `ritual_type`, `local_date`, `limit`).
+  - `record_run` — record idempotent run state (`ritual_type`, `local_date`, `status`: `started`, `completed`, `skipped`, `failed`) when executing a ritual interactively.
+- On desktop, remind the user to run `perry schedule apply` after schedule edits so local OS schedulers and Antigravity sidecar templates update (`perry sync` only syncs the encrypted `vault/` via git — after mobile edits, run `perry sync` first, then `perry schedule apply`).
 - Keep `sidecar_enabled` explicit; remind them honestly that scheduled pushes require an active host (PC/home machine) in v1.
 
 ## Notifications & Handoff

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 // src/cli/commands.ts
-import { readFile as readFile5 } from "node:fs/promises";
+import { readFile as readFile4 } from "node:fs/promises";
 import path15 from "node:path";
 import { createInterface as createInterface2 } from "node:readline/promises";
 
@@ -274,12 +274,12 @@ function resolvePerryMcpCommand(perryBin) {
   }
   return { command: bin, args: ["mcp"] };
 }
-function quoteShellArg(value) {
+function quoteShellArg(value, platform = process.platform) {
   if (/^[A-Za-z0-9_./:-]+$/.test(value)) {
     return value;
   }
-  if (process.platform === "win32") {
-    if (/["\r\n\0]/.test(value)) {
+  if (platform === "win32") {
+    if (/["\r\n\0%!$`]/.test(value)) {
       throw new Error("Unsafe characters in hook command path");
     }
     return `"${value}"`;
@@ -368,8 +368,7 @@ var PERRY_TOOL_ACTIONS = {
   perry_approvals: {
     list_pending: "read_only",
     audit_log: "read_only",
-    request: "drafts_and_vault",
-    record_outcome: "drafts_and_vault"
+    request: "drafts_and_vault"
   },
   perry_handoff: {
     latest: "read_only",
@@ -377,13 +376,11 @@ var PERRY_TOOL_ACTIONS = {
   },
   perry_transcripts: {
     search: "read_only",
-    get_digest: "read_only",
-    sync: "drafts_and_vault"
+    get_digest: "read_only"
   },
   perry_schedule: {
     get: "read_only",
     list_runs: "read_only",
-    update: "drafts_and_vault",
     record_run: "drafts_and_vault"
   }
 };
@@ -406,80 +403,6 @@ var CALENDAR_PHRASES = [
 var FILE_DELETE_PHRASES = ["delete_file", "remove_file", "trash_file"];
 var FILE_ORGANIZE_PHRASES = ["move_file", "rename_file"];
 var WEB_SUBMIT_PHRASES = ["submit_form", "browser_submit", "post_form"];
-var READ_ONLY_PREFIXES = [
-  "list_",
-  "get_",
-  "read_",
-  "search_",
-  "find_",
-  "fetch_",
-  "lookup_"
-];
-var MUTATING_TOKENS = /* @__PURE__ */ new Set([
-  "write",
-  "create",
-  "update",
-  "upsert",
-  "delete",
-  "remove",
-  "trash",
-  "erase",
-  "unlink",
-  "rm",
-  "send",
-  "reply",
-  "deliver",
-  "dm",
-  "post",
-  "put",
-  "patch",
-  "submit",
-  "move",
-  "rename",
-  "organize",
-  "cancel",
-  "reschedule",
-  "book",
-  "exec",
-  "execute",
-  "shell",
-  "bash",
-  "eval",
-  "run",
-  "push",
-  "drop",
-  "set",
-  "edit",
-  "modify",
-  "save",
-  "add",
-  "append",
-  "overwrite",
-  "merge",
-  "publish",
-  "share",
-  "invite",
-  "grant",
-  "approve",
-  "deploy",
-  "install",
-  "reset",
-  "wipe",
-  "clear",
-  "transfer",
-  "archive",
-  "forward",
-  "upload",
-  "copy",
-  "change",
-  "revoke",
-  "truncate",
-  "destroy",
-  "broadcast",
-  "and",
-  "or",
-  "then"
-]);
 function splitIdentifierTokens(name) {
   return name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 }
@@ -532,7 +455,6 @@ function classifyToolCategory(toolName, toolInput) {
   if (allTokensList.length === 0) return null;
   const allTokens = new Set(allTokensList);
   const snake = allTokensList.join("_");
-  const actionSeg = getActionSegment(normalized);
   if (allTokensList.some((tok) => PAYMENT_TOKENS.has(tok))) {
     return "payments";
   }
@@ -562,9 +484,6 @@ function classifyToolCategory(toolName, toolInput) {
   }
   if (hasAnyPhrase(snake, FILE_ORGANIZE_PHRASES) || allTokens.has("organize")) {
     return "file_organize";
-  }
-  if (READ_ONLY_PREFIXES.some((prefix) => actionSeg.startsWith(prefix)) && !allTokensList.some((tok) => MUTATING_TOKENS.has(tok))) {
-    return "read_only";
   }
   return null;
 }
@@ -597,14 +516,7 @@ async function evaluateGuardHook(payload, trust) {
   };
 }
 function extractApprovalId(payload) {
-  const candidates = [
-    payload.approval_id,
-    payload.approvalId,
-    payload.tool_input?.approval_id,
-    payload.tool_input?.approvalId,
-    payload.toolInput?.approval_id,
-    payload.toolInput?.approvalId
-  ];
+  const candidates = [payload.approval_id, payload.approvalId];
   for (const val of candidates) {
     if (typeof val === "string" && val.trim().length > 0) {
       return val.trim();
@@ -630,24 +542,34 @@ function detectOutcome(payload) {
 async function handlePostToolUseHook(payload, trust) {
   const toolName = getToolName(payload);
   const { status, note } = detectOutcome(payload);
-  const explicitId = extractApprovalId(payload);
-  if (explicitId) {
-    await trust.recordOutcome(explicitId, status, note);
-    return { recorded: true, approval_id: explicitId, status };
-  }
   const toolInput = payload.tool_input ?? payload.toolInput;
   const category = classifyToolCategory(toolName, toolInput);
   if (!category) {
     return { recorded: false };
   }
-  const pending = (await trust.listPending()).filter((rec) => rec.category === category);
+  const actionSeg = getActionSegment(toolName);
+  const toolLower = toolName.toLowerCase();
+  const matchesAction = (recAction) => {
+    const normalized = recAction.toLowerCase();
+    return normalized === actionSeg || normalized === toolLower;
+  };
+  const pendingList = await trust.listPending();
+  const explicitId = extractApprovalId(payload);
+  if (explicitId) {
+    const matched = pendingList.find(
+      (rec) => rec.approval_id === explicitId && rec.category === category && matchesAction(rec.action)
+    );
+    if (!matched) {
+      return { recorded: false };
+    }
+    await trust.recordOutcome(explicitId, status, note);
+    return { recorded: true, approval_id: explicitId, status };
+  }
+  const pending = pendingList.filter((rec) => rec.category === category);
   if (pending.length === 0) {
     return { recorded: false };
   }
-  const actionSeg = getActionSegment(toolName);
-  const exactActionMatches = pending.filter(
-    (rec) => rec.action.toLowerCase() === actionSeg || rec.action.toLowerCase() === toolName.toLowerCase()
-  );
+  const exactActionMatches = pending.filter((rec) => matchesAction(rec.action));
   const target = exactActionMatches.length === 1 ? exactActionMatches[0] : null;
   if (!target) {
     return { recorded: false };
@@ -657,14 +579,14 @@ async function handlePostToolUseHook(payload, trust) {
 }
 
 // src/adapters/installer.ts
-import { copyFile as copyFile2, mkdir as mkdir5, readdir as readdir4, readFile as readFile3, rm as rm3 } from "node:fs/promises";
+import { copyFile as copyFile2, mkdir as mkdir6, readdir as readdir5, readFile as readFile2, rm as rm3 } from "node:fs/promises";
 import os6 from "node:os";
 import path10 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/proactive/runner.ts
 import { createHash } from "node:crypto";
-import { lstat as lstat2, open as open2, unlink as unlink2 } from "node:fs/promises";
+import { lstat as lstat2, mkdir as mkdir2, open as open2, unlink as unlink2 } from "node:fs/promises";
 import os2 from "node:os";
 import path2 from "node:path";
 
@@ -916,25 +838,33 @@ function sanitizeBody(body) {
   const cleaned = body.replace(/\r\n|\r/g, "\n").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]+/g, "").trim();
   return cleaned.length <= MAX_BODY_LENGTH ? cleaned : `${cleaned.slice(0, MAX_BODY_LENGTH - 1).trimEnd()}\u2026`;
 }
+var NOTIFY_TIMEOUT_MS = 1e4;
 async function defaultOsTransport(title, body) {
   switch (process.platform) {
     case "darwin":
-      await execFileAsync("osascript", [
-        "-e",
-        "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
-        "--",
-        title,
-        body
-      ]);
+      await execFileAsync(
+        "osascript",
+        [
+          "-e",
+          "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+          "--",
+          title,
+          body
+        ],
+        { timeout: NOTIFY_TIMEOUT_MS }
+      );
       return;
     case "linux":
-      await execFileAsync("notify-send", ["--", title, body]);
+      await execFileAsync("notify-send", ["--", title, body], {
+        timeout: NOTIFY_TIMEOUT_MS
+      });
       return;
     case "win32":
       await execFileAsync(
         "powershell.exe",
         ["-NoProfile", "-NonInteractive", "-Command", POWERSHELL_TOAST_SCRIPT],
         {
+          timeout: NOTIFY_TIMEOUT_MS,
           env: {
             ...process.env,
             PERRY_NOTIFY_TITLE: title,
@@ -1028,9 +958,7 @@ var ALLOWED_READ_ONLY_VERBS = /* @__PURE__ */ new Set([
   "read",
   "search",
   "find",
-  "fetch",
   "lookup",
-  "query",
   "view",
   "show",
   "count",
@@ -1042,8 +970,13 @@ var ALLOWED_READ_ONLY_VERBS = /* @__PURE__ */ new Set([
 var FORBIDDEN_TOOL_TOKENS = /* @__PURE__ */ new Set([
   "write",
   "send",
+  "sendmail",
   "deliver",
   "dm",
+  "mail",
+  "email",
+  "message",
+  "comment",
   "delete",
   "del",
   "remove",
@@ -1054,8 +987,19 @@ var FORBIDDEN_TOOL_TOKENS = /* @__PURE__ */ new Set([
   "trash",
   "destroy",
   "drop",
+  "dropdb",
+  "truncate",
+  "alter",
+  "replace",
   "cancel",
   "reschedule",
+  "close",
+  "reopen",
+  "complete",
+  "resolve",
+  "assign",
+  "mark",
+  "flag",
   "pay",
   "payment",
   "payments",
@@ -1065,6 +1009,9 @@ var FORBIDDEN_TOOL_TOKENS = /* @__PURE__ */ new Set([
   "charge",
   "purchase",
   "buy",
+  "sell",
+  "order",
+  "withdraw",
   "transfer",
   "refund",
   "exec",
@@ -1100,6 +1047,17 @@ var FORBIDDEN_TOOL_TOKENS = /* @__PURE__ */ new Set([
   "invite",
   "publish",
   "merge",
+  "commit",
+  "apply",
+  "deploy",
+  "sign",
+  "import",
+  "export",
+  "subscribe",
+  "unsubscribe",
+  "trigger",
+  "dispatch",
+  "invoke",
   "decline",
   "share",
   "enable",
@@ -1129,6 +1087,33 @@ var FORBIDDEN_TOOL_TOKENS = /* @__PURE__ */ new Set([
   "chmod",
   "chown"
 ]);
+var FORBIDDEN_TOOL_SUBSTRINGS = [
+  "sendmail",
+  "dropdb",
+  "checkout",
+  "removetask",
+  "deletetask",
+  "deletemail",
+  "deletefile",
+  "removefile",
+  "removeitem",
+  "deleteitem",
+  "sendemail",
+  "sendmessage",
+  "writefile",
+  "unsubscribe",
+  "withdraw",
+  "truncate",
+  "uninstall",
+  "reschedule",
+  "overwrite",
+  "dispatch",
+  "broadcast",
+  "remove",
+  "delete",
+  "destroy",
+  "unlink"
+];
 var RITUAL_TITLES = {
   morning: "Morning plan",
   evening: "Evening check-in",
@@ -1159,6 +1144,10 @@ function isSafeApprovedTool(rawName) {
   const allTokens = splitIdentifierTokens2(name);
   if (allTokens.length === 0) return false;
   if (allTokens.some((tok) => FORBIDDEN_TOOL_TOKENS.has(tok))) {
+    return false;
+  }
+  const compact = name.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (FORBIDDEN_TOOL_SUBSTRINGS.some((sub) => compact.includes(sub))) {
     return false;
   }
   const segments = name.split(/[:/.]|__/).filter(Boolean);
@@ -1217,15 +1206,52 @@ async function withInProcessLock(key, fn) {
     }
   }
 }
+function getPerUserLockDir(env = process.env) {
+  if (process.platform === "win32") {
+    const localAppData = env.LOCALAPPDATA || path2.join(os2.homedir(), "AppData", "Local");
+    return path2.join(localAppData, "perry-agent", "locks");
+  }
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  if (env.XDG_RUNTIME_DIR && env.XDG_RUNTIME_DIR.length > 0 && path2.isAbsolute(env.XDG_RUNTIME_DIR)) {
+    return path2.join(env.XDG_RUNTIME_DIR, "perry-agent");
+  }
+  return path2.join(os2.tmpdir(), `perry-agent-${uid}`);
+}
+async function ensurePerUserLockDir() {
+  const lockDir = getPerUserLockDir();
+  await mkdir2(lockDir, { recursive: true, mode: 448 });
+  const dirStat = await lstat2(lockDir);
+  if (!dirStat.isDirectory()) {
+    throw new Error(`Ritual lock directory is not a real directory: ${lockDir}`);
+  }
+  if (process.platform !== "win32") {
+    if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) {
+      throw new Error(`Ritual lock directory is not owned by current user: ${lockDir}`);
+    }
+    if ((dirStat.mode & 63) !== 0) {
+      throw new Error(
+        `Ritual lock directory must not be accessible to group/others: ${lockDir}`
+      );
+    }
+  }
+  return lockDir;
+}
 async function withFileLock(lockKey, fn) {
+  const lockDir = await ensurePerUserLockDir();
   const lockHash = createHash("sha256").update(lockKey).digest("hex").slice(0, 32);
-  const lockPath = path2.join(os2.tmpdir(), `perry-ritual-${lockHash}.lock`);
+  const lockPath = path2.join(lockDir, `perry-ritual-${lockHash}.lock`);
   const deadline = Date.now() + LOCK_MAX_WAIT_MS;
   let acquired = false;
   while (!acquired) {
     try {
       const fh = await open2(lockPath, "wx", 384);
-      await fh.close();
+      try {
+        await fh.close();
+      } catch (closeErr) {
+        await unlink2(lockPath).catch(() => {
+        });
+        throw closeErr;
+      }
       acquired = true;
     } catch (err) {
       const code = err.code;
@@ -1262,9 +1288,9 @@ async function withVaultRitualLock(vaultId, fn) {
 }
 function buildHeadlessPrompt(ritual, localDate) {
   return [
-    `Run the ${ritual} ritual for ${localDate} using read-only tools only.`,
+    `Run the ${ritual} ritual for ${localDate} using read-only MCP access (perry mcp --read-only) and read-only tools only.`,
     "Summarize concisely for mobile (short bullets, no wide tables).",
-    "Never send messages, modify external systems, delete files, or loosen trust policies."
+    "Never send messages, modify external systems, delete files, write to perry_schedule/perry_approvals/perry_memory, or loosen trust policies; runRitual records ritual_run automatically."
   ].join(" ");
 }
 function formatDeterministicSummary(ritual, briefing, localDate, fallbackFrom) {
@@ -1297,7 +1323,7 @@ function formatDeterministicSummary(ritual, briefing, localDate, fallbackFrom) {
 function extractRecentSentTimestampsMs(runs, nowMs) {
   const timestamps = [];
   for (const env of runs) {
-    if (env.data.status !== "completed") continue;
+    if (env.data.status !== "completed" && env.data.status !== "started") continue;
     if (env.data.delivered_via === "quiet_hours" || env.data.delivered_via === "rate_limited" || env.data.delivered_via === "suppressed") {
       continue;
     }
@@ -1329,9 +1355,10 @@ async function runRitual(store, trust, ritual, opts) {
   const ranAt = now.toISOString();
   const gate = await withVaultRitualLock(manifest.vault_id, async () => {
     const existingRuns = await store.list("ritual_run");
-    const alreadyRan = existingRuns.some(
-      (env) => canonicalRitualType(env.data.ritual_type) === canonicalRitual && env.data.local_date === localDate && env.data.status !== "failed"
-    );
+    const alreadyRan = existingRuns.some((env) => {
+      if (!VALID_RITUAL_TYPES.has(env.data.ritual_type)) return false;
+      return canonicalRitualType(env.data.ritual_type) === canonicalRitual && env.data.local_date === localDate && env.data.status !== "failed";
+    });
     if (alreadyRan) {
       return { proceed: false, result: { status: "skipped_duplicate" } };
     }
@@ -1471,11 +1498,478 @@ async function runRitual(store, trust, ritual, opts) {
   return { status: resultStatus, summary };
 }
 
+// src/proactive/scheduler.ts
+import { execFile as execFile2 } from "node:child_process";
+import { randomBytes as randomBytes2 } from "node:crypto";
+import { constants } from "node:fs";
+import { access as access2, lstat as lstat3, mkdir as mkdir3, open as open3, readdir as readdir2, rename as rename2, unlink as unlink3 } from "node:fs/promises";
+import os3 from "node:os";
+import path3 from "node:path";
+import { promisify as promisify2 } from "node:util";
+var execFileAsync2 = promisify2(execFile2);
+var HH_MM_REGEX2 = /^([01]\d|2[0-3]):[0-5]\d$/;
+var SAFE_TIMEZONE_REGEX = /^[A-Za-z0-9_+\-/]+$/;
+var WEEKDAYS_SYSTEMD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+var WEEKDAYS_WIN = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+function parseTime(value, label) {
+  if (typeof value !== "string" || !HH_MM_REGEX2.test(value)) {
+    throw new Error(`Invalid ${label}: "${String(value)}" (expected HH:MM)`);
+  }
+  const [hourStr, minStr] = value.split(":");
+  return { hour: Number(hourStr), minute: Number(minStr), text: value };
+}
+function assertValidWeeklyDay(day) {
+  if (!Number.isInteger(day) || day < 0 || day > 6) {
+    throw new Error(`Invalid weekly_day: "${String(day)}" (expected integer 0..6)`);
+  }
+  return day;
+}
+function assertValidTimezone(timezone) {
+  if (typeof timezone !== "string" || timezone.length === 0 || !SAFE_TIMEZONE_REGEX.test(timezone)) {
+    throw new Error(`Invalid timezone: "${String(timezone)}"`);
+  }
+  new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+  return timezone;
+}
+function assertSafePerryBin(perryBin) {
+  if (typeof perryBin !== "string" || perryBin.trim().length === 0 || /[\0\r\n]/.test(perryBin)) {
+    throw new Error("Invalid perryBin: must be non-empty without control characters");
+  }
+  return perryBin;
+}
+function isJsScriptPath(bin) {
+  return /\.(mjs|cjs|js)$/i.test(bin);
+}
+function isAbsolutePerryBin(bin, platform) {
+  if (platform === "win32") {
+    return /^[A-Za-z]:[\\/]/.test(bin) || /^\\\\/.test(bin);
+  }
+  return path3.posix.isAbsolute(bin);
+}
+async function resolveDefaultPerryBin(platform) {
+  if (process.platform === platform) {
+    const binName = platform === "win32" ? "perry.exe" : "perry";
+    const mode = platform === "win32" ? constants.F_OK : constants.X_OK;
+    const dirs = (process.env.PATH ?? "").split(path3.delimiter).filter(Boolean);
+    for (const dir of dirs) {
+      const candidate = path3.join(dir, binName);
+      if (!isAbsolutePerryBin(candidate, platform)) continue;
+      try {
+        await access2(candidate, mode);
+        return candidate;
+      } catch {
+      }
+    }
+    const argv1 = process.argv[1];
+    if (argv1 && isAbsolutePerryBin(argv1, platform) && /^(perry|index)\.(mjs|cjs|js)$/i.test(path3.basename(argv1))) {
+      if (platform === "win32" || isJsScriptPath(argv1)) {
+        return argv1;
+      }
+      try {
+        await access2(argv1, constants.X_OK);
+        return argv1;
+      } catch {
+      }
+    }
+  }
+  return platform === "win32" ? "C:\\Program Files\\perry-agent\\perry.exe" : "/usr/local/bin/perry";
+}
+function escapeXml(value) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+}
+function escapeSystemdArg(value) {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%").replace(/\$/g, () => "$$");
+}
+function assertInsideDir2(baseDir, targetPath) {
+  const resolvedBase = path3.resolve(baseDir);
+  const resolvedTarget = path3.resolve(targetPath);
+  if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(resolvedBase + path3.sep)) {
+    throw new Error("Scheduled artifact path escapes configRoot");
+  }
+}
+async function writeFileAtomic2(targetPath, content) {
+  await mkdir3(path3.dirname(targetPath), { recursive: true });
+  const rand = randomBytes2(4).toString("hex");
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${rand}`;
+  let fh;
+  try {
+    fh = await open3(tmpPath, "w", 420);
+    await fh.writeFile(content, "utf8");
+    await fh.sync();
+    await fh.close();
+    fh = void 0;
+    await rename2(tmpPath, targetPath);
+  } catch (err) {
+    if (fh) {
+      await fh.close().catch(() => {
+      });
+    }
+    await unlink3(tmpPath).catch(() => {
+    });
+    throw err;
+  }
+}
+function resolveRitualTime(ritual, schedule) {
+  switch (ritual) {
+    case "morning":
+      return { kind: "daily", time: parseTime(schedule.morning_time, "morning_time") };
+    case "evening":
+      return { kind: "daily", time: parseTime(schedule.evening_time, "evening_time") };
+    case "weekly":
+      return {
+        kind: "weekly",
+        weekday: assertValidWeeklyDay(schedule.weekly_day),
+        time: parseTime(schedule.weekly_time, "weekly_time")
+      };
+    case "reminders":
+      return { kind: "hourly" };
+  }
+}
+function generateLaunchdPlist(ritual, schedule, perryBin) {
+  const canonical = canonicalRitualType(ritual);
+  const bin = assertSafePerryBin(perryBin);
+  const spec = resolveRitualTime(canonical, schedule);
+  const calendarLines = [];
+  if (spec.kind === "daily") {
+    calendarLines.push(
+      `    <key>Hour</key>`,
+      `    <integer>${spec.time.hour}</integer>`,
+      `    <key>Minute</key>`,
+      `    <integer>${spec.time.minute}</integer>`
+    );
+  } else if (spec.kind === "weekly") {
+    calendarLines.push(
+      `    <key>Weekday</key>`,
+      `    <integer>${spec.weekday}</integer>`,
+      `    <key>Hour</key>`,
+      `    <integer>${spec.time.hour}</integer>`,
+      `    <key>Minute</key>`,
+      `    <integer>${spec.time.minute}</integer>`
+    );
+  } else {
+    calendarLines.push(`    <key>Minute</key>`, `    <integer>0</integer>`);
+  }
+  const programArgs = isJsScriptPath(bin) ? [assertSafePerryBin(process.execPath), bin, "run-ritual", canonical] : [bin, "run-ritual", canonical];
+  return [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">`,
+    `<plist version="1.0">`,
+    `<dict>`,
+    `  <key>Label</key>`,
+    `  <string>io.perry-agent.${escapeXml(canonical)}</string>`,
+    `  <key>ProgramArguments</key>`,
+    `  <array>`,
+    ...programArgs.map((arg) => `    <string>${escapeXml(arg)}</string>`),
+    `  </array>`,
+    `  <key>StartCalendarInterval</key>`,
+    `  <dict>`,
+    ...calendarLines,
+    `  </dict>`,
+    `  <key>RunAtLoad</key>`,
+    `  <false/>`,
+    `  <key>ProcessType</key>`,
+    `  <string>Background</string>`,
+    `</dict>`,
+    `</plist>`,
+    ""
+  ].join("\n");
+}
+function generateSystemdUnits(ritual, schedule, perryBin) {
+  const canonical = canonicalRitualType(ritual);
+  const bin = assertSafePerryBin(perryBin);
+  const spec = resolveRitualTime(canonical, schedule);
+  let onCalendar;
+  if (spec.kind === "daily") {
+    onCalendar = `*-*-* ${spec.time.text}:00`;
+  } else if (spec.kind === "weekly") {
+    onCalendar = `${WEEKDAYS_SYSTEMD[spec.weekday]} *-*-* ${spec.time.text}:00`;
+  } else {
+    onCalendar = "hourly";
+  }
+  const execStartCmd = isJsScriptPath(bin) ? `"${escapeSystemdArg(assertSafePerryBin(process.execPath))}" "${escapeSystemdArg(bin)}"` : `"${escapeSystemdArg(bin)}"`;
+  const service = [
+    "[Unit]",
+    `Description=Perry Agent ${canonical} ritual`,
+    "",
+    "[Service]",
+    "Type=oneshot",
+    `ExecStart=${execStartCmd} run-ritual ${canonical}`,
+    ""
+  ].join("\n");
+  const timer = [
+    "[Unit]",
+    `Description=Perry Agent ${canonical} ritual timer`,
+    "",
+    "[Timer]",
+    `OnCalendar=${onCalendar}`,
+    "Persistent=true",
+    "",
+    "[Install]",
+    "WantedBy=timers.target",
+    ""
+  ].join("\n");
+  return { service, timer };
+}
+function generateWindowsSchtasksArgs(ritual, schedule, perryBin) {
+  const canonical = canonicalRitualType(ritual);
+  const bin = assertSafePerryBin(perryBin);
+  if (bin.includes('"')) {
+    throw new Error("Invalid perryBin for Windows schtasks: double quotes are forbidden");
+  }
+  const spec = resolveRitualTime(canonical, schedule);
+  const execPath = isJsScriptPath(bin) ? assertSafePerryBin(process.execPath) : null;
+  if (execPath && execPath.includes('"')) {
+    throw new Error("Invalid process.execPath for Windows schtasks: double quotes are forbidden");
+  }
+  const taskRun = execPath ? `"${execPath}" "${bin}" run-ritual ${canonical}` : `"${bin}" run-ritual ${canonical}`;
+  const base = [
+    "/Create",
+    "/F",
+    "/TN",
+    `PerryAgent\\${canonical}`,
+    "/TR",
+    taskRun
+  ];
+  if (spec.kind === "daily") {
+    return [...base, "/SC", "DAILY", "/ST", spec.time.text];
+  }
+  if (spec.kind === "weekly") {
+    return [...base, "/SC", "WEEKLY", "/D", WEEKDAYS_WIN[spec.weekday], "/ST", spec.time.text];
+  }
+  return [...base, "/SC", "HOURLY", "/MO", "1"];
+}
+function generateAntigravitySidecar(ritual, schedule, timezone) {
+  const canonical = canonicalRitualType(ritual);
+  const tz = assertValidTimezone(timezone);
+  const spec = resolveRitualTime(canonical, schedule);
+  let cronExpr;
+  if (spec.kind === "daily") {
+    cronExpr = `${spec.time.minute} ${spec.time.hour} * * *`;
+  } else if (spec.kind === "weekly") {
+    cronExpr = `${spec.time.minute} ${spec.time.hour} * * ${spec.weekday}`;
+  } else {
+    cronExpr = "0 * * * *";
+  }
+  const quietStart = parseTime(schedule.quiet_hours_start, "quiet_hours_start").text;
+  const quietEnd = parseTime(schedule.quiet_hours_end, "quiet_hours_end").text;
+  const accessGrants = buildHeadlessAllowlist(schedule.approved_background_connectors);
+  const quietRule = `Respect quiet hours (${quietStart}-${quietEnd} ${tz}) and do not send notifications during quiet hours.`;
+  const silenceRule = canonical === "reminders" ? " Follow the silence rule: if there are zero due/overdue tasks and zero pending approvals, stay silent and do not notify." : "";
+  const prompt = [
+    `Run the Perry "${canonical}" ritual using read-only MCP access (perry mcp --read-only).`,
+    `First check perry_schedule (list_runs) for today's local date in ${tz} to avoid duplicate runs.`,
+    `${quietRule}${silenceRule}`,
+    "Use read-only tools only, produce a concise mobile-first summary, and never write to perry_schedule, perry_approvals, or perry_memory; ritual run recording is handled out-of-band by perry run-ritual."
+  ].join(" ");
+  return {
+    builtin: "schedule",
+    restart_policy: "always",
+    args: [`CRON_TZ=${tz} ${cronExpr}`, "agentapi", "new-conversation", "--", prompt],
+    agent_permissions: {
+      access_grants: accessGrants
+    }
+  };
+}
+function validateScheduleConfig(schedule, effectiveTz) {
+  const tz = assertValidTimezone(effectiveTz);
+  parseTime(schedule.morning_time, "morning_time");
+  parseTime(schedule.evening_time, "evening_time");
+  parseTime(schedule.weekly_time, "weekly_time");
+  parseTime(schedule.quiet_hours_start, "quiet_hours_start");
+  parseTime(schedule.quiet_hours_end, "quiet_hours_end");
+  assertValidWeeklyDay(schedule.weekly_day);
+  return tz;
+}
+async function applyLocalSchedules(store, opts) {
+  const { platform } = opts;
+  if (platform !== "darwin" && platform !== "linux" && platform !== "win32") {
+    throw new Error(`Unsupported scheduler platform: ${platform}`);
+  }
+  const perryBin = assertSafePerryBin(
+    opts.perryBin ?? await resolveDefaultPerryBin(platform)
+  );
+  if (!isAbsolutePerryBin(perryBin, platform)) {
+    throw new Error(
+      `Invalid perryBin for ${platform}: expected an absolute path`
+    );
+  }
+  if (platform === "win32" && perryBin.includes('"')) {
+    throw new Error("Invalid perryBin for Windows schtasks: double quotes are forbidden");
+  }
+  const [schedule, profileTz] = await Promise.all([
+    readScheduleConfig(store),
+    readProfileTimezone(store)
+  ]);
+  const timezone = validateScheduleConfig(
+    schedule,
+    profileTz?.trim() || schedule.timezone
+  );
+  const uniqueRituals = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const rawRitual of schedule.enabled_rituals) {
+    const canonical = canonicalRitualType(rawRitual);
+    if (!seen.has(canonical)) {
+      seen.add(canonical);
+      uniqueRituals.push(canonical);
+    }
+  }
+  const root = opts.configRoot ? path3.resolve(opts.configRoot) : os3.homedir();
+  const artifacts = [];
+  const schtasksArgsList = [];
+  for (const ritual of uniqueRituals) {
+    if (platform === "darwin") {
+      artifacts.push({
+        targetPath: path3.join(root, "Library", "LaunchAgents", `io.perry-agent.${ritual}.plist`),
+        content: generateLaunchdPlist(ritual, schedule, perryBin)
+      });
+    } else if (platform === "linux") {
+      const units = generateSystemdUnits(ritual, schedule, perryBin);
+      const systemdDir = path3.join(root, ".config", "systemd", "user");
+      artifacts.push(
+        {
+          targetPath: path3.join(systemdDir, `perry-agent-${ritual}.service`),
+          content: units.service
+        },
+        {
+          targetPath: path3.join(systemdDir, `perry-agent-${ritual}.timer`),
+          content: units.timer
+        }
+      );
+    } else {
+      const args = generateWindowsSchtasksArgs(ritual, schedule, perryBin);
+      schtasksArgsList.push(args);
+      artifacts.push({
+        targetPath: path3.join(root, ".perry-agent", "schedules", `perry-agent-${ritual}.schtasks.json`),
+        content: `${JSON.stringify({ args }, null, 2)}
+`
+      });
+    }
+    const sidecar = generateAntigravitySidecar(ritual, schedule, timezone);
+    artifacts.push({
+      targetPath: path3.join(root, ".gemini", "config", "sidecars", `perry-agent-${ritual}`, "sidecar.json"),
+      content: `${JSON.stringify(sidecar, null, 2)}
+`
+    });
+  }
+  for (const artifact of artifacts) {
+    assertInsideDir2(root, artifact.targetPath);
+  }
+  const applied = artifacts.map((artifact) => artifact.targetPath);
+  if (opts.dryRun) {
+    return { applied };
+  }
+  for (const artifact of artifacts) {
+    await writeFileAtomic2(artifact.targetPath, artifact.content);
+  }
+  if (!opts.configRoot && platform === process.platform) {
+    if (platform === "darwin") {
+      for (const ritual of uniqueRituals) {
+        const plistPath = path3.join(
+          root,
+          "Library",
+          "LaunchAgents",
+          `io.perry-agent.${ritual}.plist`
+        );
+        await execFileAsync2("launchctl", ["unload", plistPath]).catch(() => {
+        });
+        await execFileAsync2("launchctl", ["load", "-w", plistPath]);
+      }
+    } else if (platform === "linux") {
+      await execFileAsync2("systemctl", ["--user", "daemon-reload"]);
+      for (const ritual of uniqueRituals) {
+        await execFileAsync2("systemctl", [
+          "--user",
+          "enable",
+          "--now",
+          `perry-agent-${ritual}.timer`
+        ]);
+      }
+    } else {
+      for (const args of schtasksArgsList) {
+        await execFileAsync2("schtasks", args);
+      }
+    }
+  }
+  return { applied };
+}
+function isEnoentErr(err) {
+  return typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT";
+}
+var LAUNCHD_PLIST_RE = /^io\.perry-agent\.[A-Za-z0-9_-]+\.plist$/;
+var SYSTEMD_UNIT_RE = /^perry-agent-[A-Za-z0-9_-]+\.(service|timer)$/;
+var SCHTASKS_SPEC_RE = /^perry-agent-([A-Za-z0-9_-]+)\.schtasks\.json$/;
+async function removeLocalSchedules(opts) {
+  const { platform } = opts;
+  if (platform !== "darwin" && platform !== "linux" && platform !== "win32") {
+    return { removed: [] };
+  }
+  const root = opts.homeDir ? path3.resolve(opts.homeDir) : os3.homedir();
+  const isRealHome = path3.resolve(root) === path3.resolve(os3.homedir());
+  const runOsCommands = !opts.dryRun && platform === process.platform && isRealHome;
+  const removed = [];
+  const targetDir = platform === "darwin" ? path3.join(root, "Library", "LaunchAgents") : platform === "linux" ? path3.join(root, ".config", "systemd", "user") : path3.join(root, ".perry-agent", "schedules");
+  let entries;
+  try {
+    entries = await readdir2(targetDir, { withFileTypes: true });
+  } catch (err) {
+    if (isEnoentErr(err)) return { removed };
+    throw err;
+  }
+  const matchedNames = entries.map((entry) => entry.name).filter(
+    (name) => platform === "darwin" ? LAUNCHD_PLIST_RE.test(name) : platform === "linux" ? SYSTEMD_UNIT_RE.test(name) : SCHTASKS_SPEC_RE.test(name)
+  ).sort();
+  for (const name of matchedNames) {
+    const filePath = path3.join(targetDir, name);
+    assertInsideDir2(targetDir, filePath);
+    let st;
+    try {
+      st = await lstat3(filePath);
+    } catch (err) {
+      if (isEnoentErr(err)) continue;
+      throw err;
+    }
+    if (!st.isFile() || st.isSymbolicLink()) continue;
+    if (runOsCommands) {
+      if (platform === "darwin") {
+        await execFileAsync2("launchctl", ["unload", filePath]).catch(() => {
+        });
+      } else if (platform === "linux" && name.endsWith(".timer")) {
+        await execFileAsync2("systemctl", ["--user", "disable", "--now", name]).catch(
+          () => {
+          }
+        );
+      } else if (platform === "win32") {
+        const match = SCHTASKS_SPEC_RE.exec(name);
+        if (match) {
+          await execFileAsync2("schtasks", [
+            "/Delete",
+            "/F",
+            "/TN",
+            `PerryAgent\\${match[1]}`
+          ]).catch(() => {
+          });
+        }
+      }
+    }
+    if (!opts.dryRun) {
+      await unlink3(filePath).catch((err) => {
+        if (!isEnoentErr(err)) throw err;
+      });
+    }
+    removed.push(filePath);
+  }
+  if (runOsCommands && platform === "linux" && removed.length > 0) {
+    await execFileAsync2("systemctl", ["--user", "daemon-reload"]).catch(() => {
+    });
+  }
+  return { removed };
+}
+
 // src/vault/crypto.ts
 import {
   createCipheriv,
   createDecipheriv,
-  randomBytes as randomBytes2,
+  randomBytes as randomBytes3,
   scryptSync,
   timingSafeEqual
 } from "node:crypto";
@@ -1488,7 +1982,9 @@ var AUTH_TAG_BYTES = 16;
 var HEADER_BYTES = 1 + IV_BYTES + AUTH_TAG_BYTES;
 var KEYCHECK_AAD = "perry-vault|keycheck|1";
 var KEYCHECK_PLAINTEXT = Buffer.from("perry-vault-keycheck-v1", "utf8");
+var MAX_WRAP_HEADER_BYTES = 16 * 1024;
 var SCRYPT_MAXMEM = 256 * 1024 * 1024;
+var MAX_SCRYPT_WORK = 1048576 * 4;
 var DEFAULT_SCRYPT_PARAMS = {
   N: 131072,
   r: 8,
@@ -1500,7 +1996,7 @@ function assertKeyLength(key) {
   }
 }
 function generateMasterKey() {
-  return `${KEY_PREFIX}${randomBytes2(KEY_BYTES).toString("base64url")}`;
+  return `${KEY_PREFIX}${randomBytes3(KEY_BYTES).toString("base64url")}`;
 }
 function parseMasterKey(encoded) {
   if (typeof encoded !== "string" || !KEY_REGEX.test(encoded)) {
@@ -1517,7 +2013,7 @@ function parseMasterKey(encoded) {
 }
 function encryptEnvelope(key, plaintext, aad) {
   assertKeyLength(key);
-  const iv = randomBytes2(IV_BYTES);
+  const iv = randomBytes3(IV_BYTES);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   cipher.setAAD(Buffer.from(aad, "utf8"));
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
@@ -1553,18 +2049,19 @@ function verifyKeyCheck(key, blob) {
 }
 
 // src/vault/keychain.ts
-import { execFile as execFile2 } from "node:child_process";
+import { execFile as execFile3 } from "node:child_process";
 import { constants as fsConstants2 } from "node:fs";
-import { access as access2, unlink as unlink4 } from "node:fs/promises";
-import os4 from "node:os";
-import path4 from "node:path";
+import { access as access3, unlink as unlink5 } from "node:fs/promises";
+import os5 from "node:os";
+import path5 from "node:path";
 
 // src/vault/unlock-agent.ts
-import { chmod, lstat as lstat3, mkdir as mkdir2, unlink as unlink3 } from "node:fs/promises";
+import { chmod, lstat as lstat4, mkdir as mkdir4, unlink as unlink4 } from "node:fs/promises";
 import net from "node:net";
-import os3 from "node:os";
-import path3 from "node:path";
+import os4 from "node:os";
+import path4 from "node:path";
 var DEFAULT_TTL_MS = 8 * 60 * 60 * 1e3;
+var MAX_TTL_MS = 2147483647;
 var REQUEST_TIMEOUT_MS = 500;
 var PROBE_TIMEOUT_MS = 200;
 var MAX_REQUEST_BYTES = 64;
@@ -1581,10 +2078,10 @@ function defaultUnlockSocketPath(env = process.env) {
     return `\\\\.\\pipe\\perry-agent-unlock-${user}`;
   }
   const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
-  if (env.XDG_RUNTIME_DIR && env.XDG_RUNTIME_DIR.length > 0 && path3.isAbsolute(env.XDG_RUNTIME_DIR)) {
-    return path3.join(env.XDG_RUNTIME_DIR, "perry-agent", "unlock.sock");
+  if (env.XDG_RUNTIME_DIR && env.XDG_RUNTIME_DIR.length > 0 && path4.isAbsolute(env.XDG_RUNTIME_DIR)) {
+    return path4.join(env.XDG_RUNTIME_DIR, "perry-agent", "unlock.sock");
   }
-  return path3.join(os3.tmpdir(), `perry-agent-${uid}`, "unlock.sock");
+  return path4.join(os4.tmpdir(), `perry-agent-${uid}`, "unlock.sock");
 }
 function canConnect(socketPath, timeoutMs) {
   return new Promise((resolve) => {
@@ -1603,9 +2100,9 @@ function canConnect(socketPath, timeoutMs) {
 }
 async function prepareSocketPath(socketPath) {
   if (isNamedPipe(socketPath)) return;
-  const parentDir = path3.dirname(socketPath);
-  await mkdir2(parentDir, { recursive: true, mode: 448 });
-  const parentStat = await lstat3(parentDir);
+  const parentDir = path4.dirname(socketPath);
+  await mkdir4(parentDir, { recursive: true, mode: 448 });
+  const parentStat = await lstat4(parentDir);
   if (!parentStat.isDirectory()) {
     throw new Error(`Unlock agent socket parent path is not a real directory: ${parentDir}`);
   }
@@ -1619,7 +2116,7 @@ async function prepareSocketPath(socketPath) {
   }
   let existing;
   try {
-    existing = await lstat3(socketPath);
+    existing = await lstat4(socketPath);
   } catch (err) {
     if (isErrno(err, "ENOENT")) return;
     throw err;
@@ -1630,7 +2127,7 @@ async function prepareSocketPath(socketPath) {
   if (await canConnect(socketPath, PROBE_TIMEOUT_MS)) {
     throw new Error(`Unlock agent is already listening on ${socketPath}`);
   }
-  await unlink3(socketPath);
+  await unlink4(socketPath);
 }
 async function startUnlockAgent(masterKey, opts) {
   let keyBuf = parseMasterKey(masterKey);
@@ -1638,6 +2135,12 @@ async function startUnlockAgent(masterKey, opts) {
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
     keyBuf.fill(0);
     throw new Error("Unlock agent TTL must be a positive finite number of milliseconds");
+  }
+  if (ttlMs > MAX_TTL_MS) {
+    keyBuf.fill(0);
+    throw new Error(
+      `Unlock agent TTL exceeds maximum supported timer delay (${MAX_TTL_MS} ms)`
+    );
   }
   const socketPath = opts?.socketPath ?? defaultUnlockSocketPath();
   try {
@@ -1702,30 +2205,33 @@ async function startUnlockAgent(masterKey, opts) {
   const close = () => {
     if (closePromise !== null) return closePromise;
     closePromise = (async () => {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (keyBuf !== null) {
-        keyBuf.fill(0);
-        keyBuf = null;
-      }
-      for (const client of clients) {
-        client.destroy();
-      }
-      clients.clear();
-      if (didListen) {
-        didListen = false;
-        await new Promise((resolve) => {
-          server.close(() => resolve());
-        });
-        if (!isNamedPipe(socketPath)) {
-          await unlink3(socketPath).catch((err) => {
-            if (!isErrno(err, "ENOENT")) throw err;
-          });
+      try {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
         }
+        if (keyBuf !== null) {
+          keyBuf.fill(0);
+          keyBuf = null;
+        }
+        for (const client of clients) {
+          client.destroy();
+        }
+        clients.clear();
+        if (didListen) {
+          didListen = false;
+          await new Promise((resolve) => {
+            server.close(() => resolve());
+          });
+          if (!isNamedPipe(socketPath)) {
+            await unlink4(socketPath).catch((err) => {
+              if (!isErrno(err, "ENOENT")) throw err;
+            });
+          }
+        }
+      } finally {
+        opts?.onClose?.();
       }
-      opts?.onClose?.();
     })();
     return closePromise;
   };
@@ -1748,7 +2254,8 @@ async function startUnlockAgent(masterKey, opts) {
     throw err;
   }
   timer = setTimeout(() => {
-    void close();
+    void close().catch(() => {
+    });
   }, ttlMs);
   timer.unref();
   return { socketPath, close };
@@ -1798,7 +2305,7 @@ var EXEC_MAX_BUFFER = 64 * 1024;
 var MACOS_SECURITY_BIN = "/usr/bin/security";
 function execFileSafe(file, args, opts) {
   return new Promise((resolve) => {
-    const child = execFile2(
+    const child = execFile3(
       file,
       args,
       {
@@ -1830,7 +2337,7 @@ function execFileSafe(file, args, opts) {
 }
 async function isExecutable(filePath) {
   try {
-    await access2(filePath, fsConstants2.X_OK);
+    await access3(filePath, fsConstants2.X_OK);
     return true;
   } catch {
     return false;
@@ -1838,9 +2345,9 @@ async function isExecutable(filePath) {
 }
 async function findExecutable(name, env = process.env) {
   const pathVar = env.PATH ?? env.Path ?? "";
-  const dirs = pathVar.split(path4.delimiter).filter((d) => d.length > 0);
+  const dirs = pathVar.split(path5.delimiter).filter((d) => d.length > 0);
   for (const dir of dirs) {
-    if (await isExecutable(path4.join(dir, name))) return true;
+    if (await isExecutable(path5.join(dir, name))) return true;
   }
   return false;
 }
@@ -1860,7 +2367,7 @@ function splitCommandArgs(command, platform = process.platform) {
       continue;
     }
     if (quote === '"') {
-      if (ch === "\\") {
+      if (ch === "\\" && platform !== "win32") {
         if (i + 1 >= command.length) {
           throw new Error("PERRY_AGENT_KEY_CMD has a trailing escape character");
         }
@@ -1922,18 +2429,22 @@ function validateResolvedKey(raw, sourceLabel) {
     );
   }
 }
-function createMacOSKeychain() {
+function createMacOSKeychain(env = process.env) {
   return {
     isAvailable: () => isExecutable(MACOS_SECURITY_BIN),
     async get() {
-      const res = await execFileSafe(MACOS_SECURITY_BIN, [
-        "find-generic-password",
-        "-s",
-        SERVICE_NAME,
-        "-a",
-        ACCOUNT_NAME,
-        "-w"
-      ]);
+      const res = await execFileSafe(
+        MACOS_SECURITY_BIN,
+        [
+          "find-generic-password",
+          "-s",
+          SERVICE_NAME,
+          "-a",
+          ACCOUNT_NAME,
+          "-w"
+        ],
+        { env }
+      );
       if (res.code === 44) return null;
       if (res.code !== 0) {
         throw new Error(`Failed to read master key from macOS Keychain (code: ${String(res.code)})`);
@@ -1944,6 +2455,7 @@ function createMacOSKeychain() {
     async set(key) {
       parseMasterKey(key);
       const res = await execFileSafe(MACOS_SECURITY_BIN, ["-i"], {
+        env,
         input: `add-generic-password -U -s ${SERVICE_NAME} -a ${ACCOUNT_NAME} -w ${key}
 `
       });
@@ -1952,30 +2464,38 @@ function createMacOSKeychain() {
       }
     },
     async delete() {
-      const res = await execFileSafe(MACOS_SECURITY_BIN, [
-        "delete-generic-password",
-        "-s",
-        SERVICE_NAME,
-        "-a",
-        ACCOUNT_NAME
-      ]);
+      const res = await execFileSafe(
+        MACOS_SECURITY_BIN,
+        [
+          "delete-generic-password",
+          "-s",
+          SERVICE_NAME,
+          "-a",
+          ACCOUNT_NAME
+        ],
+        { env }
+      );
       if (res.code !== 0 && res.code !== 44) {
         throw new Error(`Failed to delete master key from macOS Keychain (code: ${String(res.code)})`);
       }
     }
   };
 }
-function createLinuxKeychain() {
+function createLinuxKeychain(env = process.env) {
   return {
-    isAvailable: () => findExecutable("secret-tool"),
+    isAvailable: () => findExecutable("secret-tool", env),
     async get() {
-      const res = await execFileSafe("secret-tool", [
-        "lookup",
-        "service",
-        SERVICE_NAME,
-        "account",
-        ACCOUNT_NAME
-      ]);
+      const res = await execFileSafe(
+        "secret-tool",
+        [
+          "lookup",
+          "service",
+          SERVICE_NAME,
+          "account",
+          ACCOUNT_NAME
+        ],
+        { env }
+      );
       if (res.code === 1 && res.stdout.length === 0) return null;
       if (res.code !== 0) {
         throw new Error(`Failed to read master key from secret-tool (code: ${String(res.code)})`);
@@ -1995,31 +2515,35 @@ function createLinuxKeychain() {
           "account",
           ACCOUNT_NAME
         ],
-        { input: key }
+        { env, input: key }
       );
       if (res.code !== 0) {
         throw new Error(`Failed to store master key in secret-tool (code: ${String(res.code)})`);
       }
     },
     async delete() {
-      const res = await execFileSafe("secret-tool", [
-        "clear",
-        "service",
-        SERVICE_NAME,
-        "account",
-        ACCOUNT_NAME
-      ]);
+      const res = await execFileSafe(
+        "secret-tool",
+        [
+          "clear",
+          "service",
+          SERVICE_NAME,
+          "account",
+          ACCOUNT_NAME
+        ],
+        { env }
+      );
       if (res.code !== 0 && res.code !== 1) {
         throw new Error(`Failed to delete master key from secret-tool (code: ${String(res.code)})`);
       }
     }
   };
 }
-function createWindowsKeychain() {
-  const localAppData = process.env.LOCALAPPDATA || path4.join(os4.homedir(), "AppData", "Local");
-  const dpapiPath = path4.join(localAppData, SERVICE_NAME, "key.dpapi");
-  const systemRoot = process.env.SystemRoot || "C:\\Windows";
-  const defaultPs = path4.join(
+function createWindowsKeychain(env = process.env) {
+  const localAppData = env.LOCALAPPDATA || path5.join(os5.homedir(), "AppData", "Local");
+  const dpapiPath = path5.join(localAppData, SERVICE_NAME, "key.dpapi");
+  const systemRoot = env.SystemRoot || "C:\\Windows";
+  const defaultPs = path5.join(
     systemRoot,
     "System32",
     "WindowsPowerShell",
@@ -2028,8 +2552,8 @@ function createWindowsKeychain() {
   );
   const resolvePowerShell = async () => {
     if (await isExecutable(defaultPs)) return defaultPs;
-    if (await findExecutable("pwsh.exe")) return "pwsh.exe";
-    if (await findExecutable("powershell.exe")) return "powershell.exe";
+    if (await findExecutable("pwsh.exe", env)) return "pwsh.exe";
+    if (await findExecutable("powershell.exe", env)) return "powershell.exe";
     return null;
   };
   return {
@@ -2050,7 +2574,7 @@ function createWindowsKeychain() {
       const res = await execFileSafe(
         ps,
         ["-NoProfile", "-NonInteractive", "-Command", script],
-        { env: { ...process.env, PERRY_DPAPI_PATH: dpapiPath } }
+        { env: { ...env, PERRY_DPAPI_PATH: dpapiPath } }
       );
       if (res.code !== 0) {
         throw new Error(`Failed to read master key from Windows DPAPI store (code: ${String(res.code)})`);
@@ -2073,20 +2597,21 @@ function createWindowsKeychain() {
         "Add-Type -AssemblyName System.Security",
         "$bytes = [System.Text.Encoding]::UTF8.GetBytes($k)",
         "$enc = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)",
-        "[System.IO.File]::WriteAllBytes($p, $enc)"
+        "$tmp = $p + '.tmp.' + $PID + '.' + [System.Guid]::NewGuid().ToString('N')",
+        "try { [System.IO.File]::WriteAllBytes($tmp, $enc); Move-Item -LiteralPath $tmp -Destination $p -Force } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }"
       ].join("; ");
       const res = await execFileSafe(
         ps,
         ["-NoProfile", "-NonInteractive", "-Command", script],
         { input: `${key}
-`, env: { ...process.env, PERRY_DPAPI_PATH: dpapiPath } }
+`, env: { ...env, PERRY_DPAPI_PATH: dpapiPath } }
       );
       if (res.code !== 0) {
         throw new Error(`Failed to store master key in Windows DPAPI store (code: ${String(res.code)})`);
       }
     },
     async delete() {
-      await unlink4(dpapiPath).catch((err) => {
+      await unlink5(dpapiPath).catch((err) => {
         if (typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT") {
           return;
         }
@@ -2095,10 +2620,10 @@ function createWindowsKeychain() {
     }
   };
 }
-function createPlatformKeychain(platform = process.platform) {
-  if (platform === "darwin") return createMacOSKeychain();
-  if (platform === "linux") return createLinuxKeychain();
-  if (platform === "win32") return createWindowsKeychain();
+function createPlatformKeychain(platform = process.platform, env = process.env) {
+  if (platform === "darwin") return createMacOSKeychain(env);
+  if (platform === "linux") return createLinuxKeychain(env);
+  if (platform === "win32") return createWindowsKeychain(env);
   return {
     isAvailable: async () => false,
     get: async () => null,
@@ -2127,7 +2652,7 @@ async function resolveMasterKey(opts) {
       source: "unlock-agent"
     };
   }
-  const keychain = opts?.keychain ?? createPlatformKeychain();
+  const keychain = opts?.keychain ?? createPlatformKeychain(process.platform, env);
   if (await keychain.isAvailable()) {
     const keychainKey = await keychain.get();
     if (keychainKey !== null && keychainKey.length > 0) {
@@ -2161,17 +2686,18 @@ async function resolveMasterKey(opts) {
 }
 
 // src/vault/store.ts
-import { randomBytes as randomBytes3, randomUUID } from "node:crypto";
+import { randomBytes as randomBytes4, randomUUID } from "node:crypto";
+import { constants as fsConstants3 } from "node:fs";
 import {
-  mkdir as mkdir3,
-  open as open3,
-  readdir as readdir2,
-  readFile as readFile2,
-  rename as rename2,
-  stat as stat2,
-  unlink as unlink5
+  lstat as lstat5,
+  mkdir as mkdir5,
+  open as open4,
+  readdir as readdir3,
+  realpath,
+  rename as rename3,
+  unlink as unlink6
 } from "node:fs/promises";
-import path5 from "node:path";
+import path6 from "node:path";
 
 // src/types.ts
 var RECORD_KINDS = [
@@ -2271,24 +2797,93 @@ function assertSafeSegment(value, label) {
   }
   return value;
 }
-function assertInsideDir2(baseDir, targetPath) {
-  const resolvedBase = path5.resolve(baseDir);
-  const resolvedTarget = path5.resolve(targetPath);
-  if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(resolvedBase + path5.sep)) {
+function assertInsideDir3(baseDir, targetPath) {
+  const resolvedBase = path6.resolve(baseDir);
+  const resolvedTarget = path6.resolve(targetPath);
+  if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(resolvedBase + path6.sep)) {
     throw new Error("Resolved path escapes vault directory");
   }
 }
 function makeRevisionFilename(timestampMs) {
   const ts = String(Math.max(0, Math.trunc(timestampMs))).padStart(13, "0");
-  const rand = randomBytes3(4).toString("hex");
+  const rand = randomBytes4(4).toString("hex");
   return `${ts}-${rand}.enc`;
 }
 function isEnoent2(err) {
   return typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT";
 }
-async function readFileOrNull(filePath) {
+function isErrno2(err, code) {
+  return typeof err === "object" && err !== null && "code" in err && err.code === code;
+}
+async function assertRealDir(dirPath, baseReal) {
+  const st = await lstat5(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new VaultIntegrityError(`Refusing symlink or non-directory in vault: ${dirPath}`);
+  }
+  const realDir = await realpath(dirPath);
+  if (baseReal !== void 0) {
+    assertInsideDir3(baseReal, realDir);
+  }
+  return realDir;
+}
+async function ensureSafeSubdir(vaultDir, baseDir, segments) {
+  const vaultReal = await assertRealDir(vaultDir);
   try {
-    return await readFile2(filePath);
+    await mkdir5(baseDir);
+  } catch (err) {
+    if (!isErrno2(err, "EEXIST")) throw err;
+  }
+  const baseReal = await assertRealDir(baseDir, vaultReal);
+  let current = baseDir;
+  for (const segment of segments) {
+    current = path6.join(current, segment);
+    assertInsideDir3(baseDir, current);
+    try {
+      await mkdir5(current);
+    } catch (err) {
+      if (!isErrno2(err, "EEXIST")) throw err;
+    }
+    await assertRealDir(current, baseReal);
+  }
+  return current;
+}
+async function readFileNoSymlink(filePath, expectedParentReal) {
+  const st = await lstat5(filePath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new VaultIntegrityError(`Refusing symlink or non-regular file in vault: ${filePath}`);
+  }
+  const realFile = await realpath(filePath);
+  if (path6.dirname(realFile) !== expectedParentReal) {
+    throw new VaultIntegrityError(`Resolved vault file escapes parent directory: ${filePath}`);
+  }
+  const openFlags = fsConstants3.O_RDONLY | (fsConstants3.O_NOFOLLOW ?? 0);
+  let fh;
+  try {
+    try {
+      fh = await open4(filePath, openFlags);
+    } catch (err) {
+      if (isErrno2(err, "ELOOP")) {
+        throw new VaultIntegrityError(`Refusing symlink in vault: ${filePath}`, {
+          cause: err
+        });
+      }
+      throw err;
+    }
+    const fstat = await fh.stat();
+    if (!fstat.isFile() || fstat.dev !== st.dev || fstat.ino !== st.ino) {
+      throw new VaultIntegrityError(`Vault file changed during open: ${filePath}`);
+    }
+    return await fh.readFile();
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => {
+      });
+    }
+  }
+}
+async function readFileOrNull(filePath, expectedParentReal) {
+  try {
+    return await readFileNoSymlink(filePath, expectedParentReal);
   } catch (err) {
     if (isEnoent2(err)) return null;
     throw err;
@@ -2296,30 +2891,30 @@ async function readFileOrNull(filePath) {
 }
 async function hasAnyEntries(dirPath) {
   try {
-    const entries = await readdir2(dirPath);
+    const entries = await readdir3(dirPath);
     return entries.length > 0;
   } catch (err) {
     if (isEnoent2(err)) return false;
     throw err;
   }
 }
-async function writeFileAtomic2(targetPath, data) {
-  const rand = randomBytes3(4).toString("hex");
+async function writeFileAtomic3(targetPath, data) {
+  const rand = randomBytes4(4).toString("hex");
   const tmpPath = `${targetPath}.tmp.${process.pid}.${rand}`;
   let fh;
   try {
-    fh = await open3(tmpPath, "w", 384);
+    fh = await open4(tmpPath, "wx", 384);
     await fh.writeFile(data);
     await fh.sync();
     await fh.close();
     fh = void 0;
-    await rename2(tmpPath, targetPath);
+    await rename3(tmpPath, targetPath);
   } catch (err) {
     if (fh) {
       await fh.close().catch(() => {
       });
     }
-    await unlink5(tmpPath).catch(() => {
+    await unlink6(tmpPath).catch(() => {
     });
     throw err;
   }
@@ -2520,7 +3115,7 @@ function reduceRevisions(kind, revisions) {
     }
     for (const [field, value] of Object.entries(rev.envelope.data)) {
       if (value === void 0 || isUnsafeKey(field)) continue;
-      const fieldTs = rev.envelope.field_timestamps?.[field] ?? rev.envelope.timestamp_ms;
+      const fieldTs = rev.envelope.field_timestamps && Object.hasOwn(rev.envelope.field_timestamps, field) ? rev.envelope.field_timestamps[field] : rev.envelope.timestamp_ms;
       const prev = mergedMeta.get(field);
       if (!prev || fieldTs > prev.ts || fieldTs === prev.ts && compareLex(rev.filename, prev.filename) > 0) {
         mergedData[field] = value;
@@ -2562,9 +3157,9 @@ var VaultStore = class {
     if (!Buffer.isBuffer(key) || key.length !== KEY_BYTES2) {
       throw new Error(`Invalid master key length: expected ${KEY_BYTES2} bytes`);
     }
-    this.vaultDir = path5.resolve(vaultDir);
-    this.eventsDir = path5.join(this.vaultDir, "events");
-    this.transcriptsDir = path5.join(this.vaultDir, "transcripts");
+    this.vaultDir = path6.resolve(vaultDir);
+    this.eventsDir = path6.join(this.vaultDir, "events");
+    this.transcriptsDir = path6.join(this.vaultDir, "transcripts");
     this.key = Buffer.from(key);
   }
   async ensureInitialized() {
@@ -2609,15 +3204,16 @@ var VaultStore = class {
         envelope.merge_fields = false;
       }
     }
-    const recordDir = path5.join(this.eventsDir, kind, id);
-    assertInsideDir2(this.eventsDir, recordDir);
-    await mkdir3(recordDir, { recursive: true });
+    const recordDir = await ensureSafeSubdir(this.vaultDir, this.eventsDir, [
+      kind,
+      id
+    ]);
     const filename = makeRevisionFilename(timestampMs);
-    const targetPath = path5.join(recordDir, filename);
+    const targetPath = path6.join(recordDir, filename);
     const aad = `${id}|${kind}|${filename}|${SCHEMA_VER}`;
     const plaintext = Buffer.from(JSON.stringify(envelope), "utf8");
     const ciphertext = encryptEnvelope(this.key, plaintext, aad);
-    await writeFileAtomic2(targetPath, ciphertext);
+    await writeFileAtomic3(targetPath, ciphertext);
     this.cache.delete(kind);
     return structuredClone(envelope);
   }
@@ -2625,8 +3221,8 @@ var VaultStore = class {
     assertRecordKind(kind);
     assertSafeSegment(id, "id");
     await this.ensureInitialized();
-    const recordDir = path5.join(this.eventsDir, kind, id);
-    assertInsideDir2(this.eventsDir, recordDir);
+    const recordDir = path6.join(this.eventsDir, kind, id);
+    assertInsideDir3(this.eventsDir, recordDir);
     const cached = this.cache.get(kind);
     if (cached) {
       const currentFp = await this.fingerprintRecordWithRetry(recordDir, id);
@@ -2671,8 +3267,8 @@ var VaultStore = class {
     assertRecordKind(kind);
     assertSafeSegment(id, "id");
     await this.ensureInitialized();
-    const recordDir = path5.join(this.eventsDir, kind, id);
-    assertInsideDir2(this.eventsDir, recordDir);
+    const recordDir = path6.join(this.eventsDir, kind, id);
+    assertInsideDir3(this.eventsDir, recordDir);
     const revisions = await this.withConcurrentRetry(
       () => this.readRecordRevisions(kind, id, recordDir)
     );
@@ -2683,45 +3279,55 @@ var VaultStore = class {
     assertSafeSegment(platform, "platform");
     assertSafeSegment(sessionId, "sessionId");
     await this.ensureInitialized();
-    const sessionDir = path5.join(this.transcriptsDir, platform, sessionId);
-    assertInsideDir2(this.transcriptsDir, sessionDir);
-    await mkdir3(sessionDir, { recursive: true });
+    const sessionDir = await ensureSafeSubdir(this.vaultDir, this.transcriptsDir, [
+      platform,
+      sessionId
+    ]);
     const filename = makeRevisionFilename(this.nextTimestampMs());
-    const targetPath = path5.join(sessionDir, filename);
+    const targetPath = path6.join(sessionDir, filename);
     const aad = `${platform}/${sessionId}|transcript|${filename}|${SCHEMA_VER}`;
     const plaintext = Buffer.from(JSON.stringify(chunk), "utf8");
     const ciphertext = encryptEnvelope(this.key, plaintext, aad);
-    await writeFileAtomic2(targetPath, ciphertext);
+    await writeFileAtomic3(targetPath, ciphertext);
     return targetPath;
   }
   async listTranscripts() {
     await this.ensureInitialized();
+    let transcriptsReal;
     let platformEntries;
     try {
-      platformEntries = await readdir2(this.transcriptsDir, {
+      transcriptsReal = await assertRealDir(
+        this.transcriptsDir,
+        await assertRealDir(this.vaultDir)
+      );
+      platformEntries = await readdir3(this.transcriptsDir, {
         withFileTypes: true
       });
     } catch (err) {
       if (isEnoent2(err)) return [];
       throw err;
     }
-    const platforms = platformEntries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort(compareLex);
+    const platforms = platformEntries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => entry.name).sort(compareLex);
     const results = [];
     for (const platform of platforms) {
       assertSafeSegment(platform, "platform");
-      const platformDir = path5.join(this.transcriptsDir, platform);
-      assertInsideDir2(this.transcriptsDir, platformDir);
-      const sessionEntries = await readdir2(platformDir, { withFileTypes: true });
-      const sessionIds = sessionEntries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort(compareLex);
+      const platformDir = path6.join(this.transcriptsDir, platform);
+      assertInsideDir3(this.transcriptsDir, platformDir);
+      const platformReal = await assertRealDir(platformDir, transcriptsReal);
+      const sessionEntries = await readdir3(platformDir, { withFileTypes: true });
+      const sessionIds = sessionEntries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => entry.name).sort(compareLex);
       for (const sessionId of sessionIds) {
         assertSafeSegment(sessionId, "sessionId");
-        const sessionDir = path5.join(platformDir, sessionId);
-        assertInsideDir2(this.transcriptsDir, sessionDir);
-        const fileEntries = await readdir2(sessionDir, { withFileTypes: true });
-        const files = fileEntries.filter((entry) => entry.isFile() && entry.name.endsWith(".enc")).map((entry) => entry.name).sort(compareLex);
+        const sessionDir = path6.join(platformDir, sessionId);
+        assertInsideDir3(this.transcriptsDir, sessionDir);
+        const sessionReal = await assertRealDir(sessionDir, platformReal);
+        const fileEntries = await readdir3(sessionDir, { withFileTypes: true });
+        const files = fileEntries.filter(
+          (entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".enc")
+        ).map((entry) => entry.name).sort(compareLex);
         for (const filename of files) {
-          const fullPath = path5.join(sessionDir, filename);
-          const raw = await readFile2(fullPath);
+          const fullPath = path6.join(sessionDir, filename);
+          const raw = await readFileNoSymlink(fullPath, sessionReal);
           const aad = `${platform}/${sessionId}|transcript|${filename}|${SCHEMA_VER}`;
           let plaintext;
           try {
@@ -2746,20 +3352,27 @@ var VaultStore = class {
     let compactedRecords = 0;
     let removedFiles = 0;
     for (const kind of RECORD_KINDS) {
-      const kindDir = path5.join(this.eventsDir, kind);
+      const kindDir = path6.join(this.eventsDir, kind);
+      let kindReal;
       let idEntries;
       try {
-        idEntries = await readdir2(kindDir, { withFileTypes: true });
+        const eventsReal = await assertRealDir(
+          this.eventsDir,
+          await assertRealDir(this.vaultDir)
+        );
+        kindReal = await assertRealDir(kindDir, eventsReal);
+        idEntries = await readdir3(kindDir, { withFileTypes: true });
       } catch (err) {
         if (isEnoent2(err)) continue;
         throw err;
       }
       let kindModified = false;
-      const ids = idEntries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort(compareLex);
+      const ids = idEntries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => entry.name).sort(compareLex);
       for (const id of ids) {
         assertSafeSegment(id, "id");
-        const recordDir = path5.join(kindDir, id);
-        assertInsideDir2(this.eventsDir, recordDir);
+        const recordDir = path6.join(kindDir, id);
+        assertInsideDir3(this.eventsDir, recordDir);
+        await assertRealDir(recordDir, kindReal);
         const revisions = await this.withConcurrentRetry(
           () => this.readRecordRevisions(kind, id, recordDir)
         );
@@ -2770,16 +3383,16 @@ var VaultStore = class {
         do {
           snapshotFilename = makeRevisionFilename(snapshot.timestamp_ms);
         } while (existingNames.has(snapshotFilename));
-        const snapshotPath = path5.join(recordDir, snapshotFilename);
+        const snapshotPath = path6.join(recordDir, snapshotFilename);
         const aad = `${id}|${kind}|${snapshotFilename}|${SCHEMA_VER}`;
         const ciphertext = encryptEnvelope(
           this.key,
           Buffer.from(JSON.stringify(snapshot), "utf8"),
           aad
         );
-        await writeFileAtomic2(snapshotPath, ciphertext);
+        await writeFileAtomic3(snapshotPath, ciphertext);
         for (const rev of revisions) {
-          await unlink5(path5.join(recordDir, rev.filename));
+          await unlink6(path6.join(recordDir, rev.filename));
           removedFiles += 1;
         }
         compactedRecords += 1;
@@ -2792,11 +3405,17 @@ var VaultStore = class {
     return { compactedRecords, removedFiles };
   }
   async initialize() {
-    const manifestPath = path5.join(this.vaultDir, "manifest.json");
-    const keycheckPath = path5.join(this.vaultDir, "keycheck.enc");
-    const [manifestBytes, keycheckBytes] = await Promise.all([
-      readFileOrNull(manifestPath),
-      readFileOrNull(keycheckPath)
+    const manifestPath = path6.join(this.vaultDir, "manifest.json");
+    const keycheckPath = path6.join(this.vaultDir, "keycheck.enc");
+    let vaultReal = null;
+    try {
+      vaultReal = await assertRealDir(this.vaultDir);
+    } catch (err) {
+      if (!isEnoent2(err)) throw err;
+    }
+    const [manifestBytes, keycheckBytes] = vaultReal === null ? [null, null] : await Promise.all([
+      readFileOrNull(manifestPath, vaultReal),
+      readFileOrNull(keycheckPath, vaultReal)
     ]);
     if (manifestBytes !== null && keycheckBytes === null) {
       throw new VaultIntegrityError(
@@ -2825,16 +3444,28 @@ var VaultStore = class {
         "Vault metadata is missing for a non-empty vault directory"
       );
     }
-    await mkdir3(this.eventsDir, { recursive: true });
-    await mkdir3(this.transcriptsDir, { recursive: true });
+    await mkdir5(this.vaultDir, { recursive: true });
+    const initializedVaultReal = await assertRealDir(this.vaultDir);
+    try {
+      await mkdir5(this.eventsDir);
+    } catch (err) {
+      if (!isErrno2(err, "EEXIST")) throw err;
+    }
+    try {
+      await mkdir5(this.transcriptsDir);
+    } catch (err) {
+      if (!isErrno2(err, "EEXIST")) throw err;
+    }
+    await assertRealDir(this.eventsDir, initializedVaultReal);
+    await assertRealDir(this.transcriptsDir, initializedVaultReal);
     const manifest = {
       schema_ver: SCHEMA_VER,
       vault_id: randomUUID(),
       created_at: (/* @__PURE__ */ new Date()).toISOString(),
       cipher: "aes-256-gcm"
     };
-    await writeFileAtomic2(keycheckPath, createKeyCheck(this.key));
-    await writeFileAtomic2(
+    await writeFileAtomic3(keycheckPath, createKeyCheck(this.key));
+    await writeFileAtomic3(
       manifestPath,
       Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf8")
     );
@@ -2863,21 +3494,33 @@ var VaultStore = class {
     let dirStat;
     let fileEntries;
     try {
+      const eventsReal = await assertRealDir(
+        this.eventsDir,
+        await assertRealDir(this.vaultDir)
+      );
+      await assertRealDir(recordDir, eventsReal);
       [dirStat, fileEntries] = await Promise.all([
-        stat2(recordDir, { bigint: true }),
-        readdir2(recordDir, { withFileTypes: true })
+        lstat5(recordDir, { bigint: true }),
+        readdir3(recordDir, { withFileTypes: true })
       ]);
     } catch (err) {
       if (isEnoent2(err)) return null;
       throw err;
     }
-    const files = fileEntries.filter((entry) => entry.isFile() && entry.name.endsWith(".enc")).map((entry) => entry.name).sort(compareLex);
+    const files = fileEntries.filter(
+      (entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".enc")
+    ).map((entry) => entry.name).sort(compareLex);
     const fileParts = await mapWithConcurrency(
       files,
       STAT_CONCURRENCY,
       async (file) => {
         try {
-          const st = await stat2(path5.join(recordDir, file), { bigint: true });
+          const st = await lstat5(path6.join(recordDir, file), { bigint: true });
+          if (st.isSymbolicLink() || !st.isFile()) {
+            throw new VaultIntegrityError(
+              `Refusing symlink or non-regular file in vault: ${path6.join(recordDir, file)}`
+            );
+          }
           return `${file}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
         } catch (err) {
           if (isEnoent2(err)) {
@@ -2899,24 +3542,29 @@ var VaultStore = class {
     let kindStat;
     let idEntries;
     try {
+      const eventsReal = await assertRealDir(
+        this.eventsDir,
+        await assertRealDir(this.vaultDir)
+      );
+      await assertRealDir(kindDir, eventsReal);
       [kindStat, idEntries] = await Promise.all([
-        stat2(kindDir, { bigint: true }),
-        readdir2(kindDir, { withFileTypes: true })
+        lstat5(kindDir, { bigint: true }),
+        readdir3(kindDir, { withFileTypes: true })
       ]);
     } catch (err) {
       if (isEnoent2(err)) return null;
       throw err;
     }
-    const ids = idEntries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort(compareLex);
+    const ids = idEntries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => entry.name).sort(compareLex);
     for (const id of ids) {
       assertSafeSegment(id, "id");
-      assertInsideDir2(this.eventsDir, path5.join(kindDir, id));
+      assertInsideDir3(this.eventsDir, path6.join(kindDir, id));
     }
     const entries = await mapWithConcurrency(
       ids,
       STAT_CONCURRENCY,
       async (id) => {
-        const recordDir = path5.join(kindDir, id);
+        const recordDir = path6.join(kindDir, id);
         const fp = await this.fingerprintRecordWithRetry(recordDir, id);
         return { id, fp };
       }
@@ -2948,7 +3596,7 @@ var VaultStore = class {
     });
   }
   async loadKind(kind) {
-    const kindDir = path5.join(this.eventsDir, kind);
+    const kindDir = path6.join(this.eventsDir, kind);
     return this.withConcurrentRetry(async () => {
       const snapshot = await this.fingerprintKind(kindDir);
       if (!snapshot) {
@@ -2962,7 +3610,7 @@ var VaultStore = class {
       const records = /* @__PURE__ */ new Map();
       for (const [id, files] of snapshot.recordFiles.entries()) {
         if (files.length === 0) continue;
-        const recordDir = path5.join(kindDir, id);
+        const recordDir = path6.join(kindDir, id);
         const revisions = await this.readSpecificRevisions(
           kind,
           id,
@@ -2982,21 +3630,33 @@ var VaultStore = class {
   async readRecordRevisions(kind, id, recordDir) {
     let entries;
     try {
-      entries = await readdir2(recordDir, { withFileTypes: true });
+      const eventsReal = await assertRealDir(
+        this.eventsDir,
+        await assertRealDir(this.vaultDir)
+      );
+      await assertRealDir(recordDir, eventsReal);
+      entries = await readdir3(recordDir, { withFileTypes: true });
     } catch (err) {
       if (isEnoent2(err)) return [];
       throw err;
     }
-    const files = entries.filter((entry) => entry.isFile() && entry.name.endsWith(".enc")).map((entry) => entry.name).sort(compareLex);
+    const files = entries.filter(
+      (entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".enc")
+    ).map((entry) => entry.name).sort(compareLex);
     return this.readSpecificRevisions(kind, id, recordDir, files);
   }
   async readSpecificRevisions(kind, id, recordDir, files) {
+    const eventsReal = await assertRealDir(
+      this.eventsDir,
+      await assertRealDir(this.vaultDir)
+    );
+    const recordReal = await assertRealDir(recordDir, eventsReal);
     const revisions = [];
     for (const filename of files) {
-      const fullPath = path5.join(recordDir, filename);
+      const fullPath = path6.join(recordDir, filename);
       let raw;
       try {
-        raw = await readFile2(fullPath);
+        raw = await readFileNoSymlink(fullPath, recordReal);
       } catch (err) {
         if (isEnoent2(err)) {
           throw new ConcurrentModificationError();
@@ -3023,390 +3683,8 @@ var VaultStore = class {
 };
 
 // src/adapters/antigravity.ts
-import { lstat as lstat4, readdir as readdir3, rm as rm2 } from "node:fs/promises";
+import { lstat as lstat6, readdir as readdir4, rm as rm2 } from "node:fs/promises";
 import path7 from "node:path";
-
-// src/proactive/scheduler.ts
-import { execFile as execFile3 } from "node:child_process";
-import { randomBytes as randomBytes4 } from "node:crypto";
-import { constants } from "node:fs";
-import { access as access3, mkdir as mkdir4, open as open4, rename as rename3, unlink as unlink6 } from "node:fs/promises";
-import os5 from "node:os";
-import path6 from "node:path";
-import { promisify as promisify2 } from "node:util";
-var execFileAsync2 = promisify2(execFile3);
-var HH_MM_REGEX2 = /^([01]\d|2[0-3]):[0-5]\d$/;
-var SAFE_TIMEZONE_REGEX = /^[A-Za-z0-9_+\-/]+$/;
-var WEEKDAYS_SYSTEMD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-var WEEKDAYS_WIN = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
-function parseTime(value, label) {
-  if (typeof value !== "string" || !HH_MM_REGEX2.test(value)) {
-    throw new Error(`Invalid ${label}: "${String(value)}" (expected HH:MM)`);
-  }
-  const [hourStr, minStr] = value.split(":");
-  return { hour: Number(hourStr), minute: Number(minStr), text: value };
-}
-function assertValidWeeklyDay(day) {
-  if (!Number.isInteger(day) || day < 0 || day > 6) {
-    throw new Error(`Invalid weekly_day: "${String(day)}" (expected integer 0..6)`);
-  }
-  return day;
-}
-function assertValidTimezone(timezone) {
-  if (typeof timezone !== "string" || timezone.length === 0 || !SAFE_TIMEZONE_REGEX.test(timezone)) {
-    throw new Error(`Invalid timezone: "${String(timezone)}"`);
-  }
-  new Intl.DateTimeFormat("en-US", { timeZone: timezone });
-  return timezone;
-}
-function assertSafePerryBin(perryBin) {
-  if (typeof perryBin !== "string" || perryBin.trim().length === 0 || /[\0\r\n]/.test(perryBin)) {
-    throw new Error("Invalid perryBin: must be non-empty without control characters");
-  }
-  return perryBin;
-}
-function isAbsolutePerryBin(bin, platform) {
-  if (platform === "win32") {
-    return /^[A-Za-z]:[\\/]/.test(bin) || /^\\\\/.test(bin);
-  }
-  return path6.posix.isAbsolute(bin);
-}
-async function resolveDefaultPerryBin(platform) {
-  if (process.platform === platform) {
-    const binName = platform === "win32" ? "perry.exe" : "perry";
-    const mode = platform === "win32" ? constants.F_OK : constants.X_OK;
-    const dirs = (process.env.PATH ?? "").split(path6.delimiter).filter(Boolean);
-    for (const dir of dirs) {
-      const candidate = path6.join(dir, binName);
-      if (!isAbsolutePerryBin(candidate, platform)) continue;
-      try {
-        await access3(candidate, mode);
-        return candidate;
-      } catch {
-      }
-    }
-    const argv1 = process.argv[1];
-    if (argv1 && isAbsolutePerryBin(argv1, platform) && /^(perry|index)\.(mjs|js|ts)$/i.test(path6.basename(argv1))) {
-      return argv1;
-    }
-  }
-  return platform === "win32" ? "C:\\Program Files\\perry-agent\\perry.exe" : "/usr/local/bin/perry";
-}
-function escapeXml(value) {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
-}
-function escapeSystemdArg(value) {
-  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%").replace(/\$/g, () => "$$");
-}
-function assertInsideDir3(baseDir, targetPath) {
-  const resolvedBase = path6.resolve(baseDir);
-  const resolvedTarget = path6.resolve(targetPath);
-  if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(resolvedBase + path6.sep)) {
-    throw new Error("Scheduled artifact path escapes configRoot");
-  }
-}
-async function writeFileAtomic3(targetPath, content) {
-  await mkdir4(path6.dirname(targetPath), { recursive: true });
-  const rand = randomBytes4(4).toString("hex");
-  const tmpPath = `${targetPath}.tmp.${process.pid}.${rand}`;
-  let fh;
-  try {
-    fh = await open4(tmpPath, "w", 420);
-    await fh.writeFile(content, "utf8");
-    await fh.sync();
-    await fh.close();
-    fh = void 0;
-    await rename3(tmpPath, targetPath);
-  } catch (err) {
-    if (fh) {
-      await fh.close().catch(() => {
-      });
-    }
-    await unlink6(tmpPath).catch(() => {
-    });
-    throw err;
-  }
-}
-function resolveRitualTime(ritual, schedule) {
-  switch (ritual) {
-    case "morning":
-      return { kind: "daily", time: parseTime(schedule.morning_time, "morning_time") };
-    case "evening":
-      return { kind: "daily", time: parseTime(schedule.evening_time, "evening_time") };
-    case "weekly":
-      return {
-        kind: "weekly",
-        weekday: assertValidWeeklyDay(schedule.weekly_day),
-        time: parseTime(schedule.weekly_time, "weekly_time")
-      };
-    case "reminders":
-      return { kind: "hourly" };
-  }
-}
-function generateLaunchdPlist(ritual, schedule, perryBin) {
-  const canonical = canonicalRitualType(ritual);
-  const bin = assertSafePerryBin(perryBin);
-  const spec = resolveRitualTime(canonical, schedule);
-  const calendarLines = [];
-  if (spec.kind === "daily") {
-    calendarLines.push(
-      `    <key>Hour</key>`,
-      `    <integer>${spec.time.hour}</integer>`,
-      `    <key>Minute</key>`,
-      `    <integer>${spec.time.minute}</integer>`
-    );
-  } else if (spec.kind === "weekly") {
-    calendarLines.push(
-      `    <key>Weekday</key>`,
-      `    <integer>${spec.weekday}</integer>`,
-      `    <key>Hour</key>`,
-      `    <integer>${spec.time.hour}</integer>`,
-      `    <key>Minute</key>`,
-      `    <integer>${spec.time.minute}</integer>`
-    );
-  } else {
-    calendarLines.push(`    <key>Minute</key>`, `    <integer>0</integer>`);
-  }
-  return [
-    `<?xml version="1.0" encoding="UTF-8"?>`,
-    `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">`,
-    `<plist version="1.0">`,
-    `<dict>`,
-    `  <key>Label</key>`,
-    `  <string>io.perry-agent.${escapeXml(canonical)}</string>`,
-    `  <key>ProgramArguments</key>`,
-    `  <array>`,
-    `    <string>${escapeXml(bin)}</string>`,
-    `    <string>run-ritual</string>`,
-    `    <string>${escapeXml(canonical)}</string>`,
-    `  </array>`,
-    `  <key>StartCalendarInterval</key>`,
-    `  <dict>`,
-    ...calendarLines,
-    `  </dict>`,
-    `  <key>RunAtLoad</key>`,
-    `  <false/>`,
-    `  <key>ProcessType</key>`,
-    `  <string>Background</string>`,
-    `</dict>`,
-    `</plist>`,
-    ""
-  ].join("\n");
-}
-function generateSystemdUnits(ritual, schedule, perryBin) {
-  const canonical = canonicalRitualType(ritual);
-  const bin = assertSafePerryBin(perryBin);
-  const spec = resolveRitualTime(canonical, schedule);
-  let onCalendar;
-  if (spec.kind === "daily") {
-    onCalendar = `*-*-* ${spec.time.text}:00`;
-  } else if (spec.kind === "weekly") {
-    onCalendar = `${WEEKDAYS_SYSTEMD[spec.weekday]} *-*-* ${spec.time.text}:00`;
-  } else {
-    onCalendar = "hourly";
-  }
-  const service = [
-    "[Unit]",
-    `Description=Perry Agent ${canonical} ritual`,
-    "",
-    "[Service]",
-    "Type=oneshot",
-    `ExecStart="${escapeSystemdArg(bin)}" run-ritual ${canonical}`,
-    ""
-  ].join("\n");
-  const timer = [
-    "[Unit]",
-    `Description=Perry Agent ${canonical} ritual timer`,
-    "",
-    "[Timer]",
-    `OnCalendar=${onCalendar}`,
-    "Persistent=true",
-    "",
-    "[Install]",
-    "WantedBy=timers.target",
-    ""
-  ].join("\n");
-  return { service, timer };
-}
-function generateWindowsSchtasksArgs(ritual, schedule, perryBin) {
-  const canonical = canonicalRitualType(ritual);
-  const bin = assertSafePerryBin(perryBin);
-  if (bin.includes('"')) {
-    throw new Error("Invalid perryBin for Windows schtasks: double quotes are forbidden");
-  }
-  const spec = resolveRitualTime(canonical, schedule);
-  const base = [
-    "/Create",
-    "/F",
-    "/TN",
-    `PerryAgent\\${canonical}`,
-    "/TR",
-    `"${bin}" run-ritual ${canonical}`
-  ];
-  if (spec.kind === "daily") {
-    return [...base, "/SC", "DAILY", "/ST", spec.time.text];
-  }
-  if (spec.kind === "weekly") {
-    return [...base, "/SC", "WEEKLY", "/D", WEEKDAYS_WIN[spec.weekday], "/ST", spec.time.text];
-  }
-  return [...base, "/SC", "HOURLY", "/MO", "1"];
-}
-function generateAntigravitySidecar(ritual, schedule, timezone) {
-  const canonical = canonicalRitualType(ritual);
-  const tz = assertValidTimezone(timezone);
-  const spec = resolveRitualTime(canonical, schedule);
-  let cronExpr;
-  if (spec.kind === "daily") {
-    cronExpr = `${spec.time.minute} ${spec.time.hour} * * *`;
-  } else if (spec.kind === "weekly") {
-    cronExpr = `${spec.time.minute} ${spec.time.hour} * * ${spec.weekday}`;
-  } else {
-    cronExpr = "0 * * * *";
-  }
-  const quietStart = parseTime(schedule.quiet_hours_start, "quiet_hours_start").text;
-  const quietEnd = parseTime(schedule.quiet_hours_end, "quiet_hours_end").text;
-  const accessGrants = buildHeadlessAllowlist(schedule.approved_background_connectors);
-  const quietRule = `Respect quiet hours (${quietStart}-${quietEnd} ${tz}) and do not send notifications during quiet hours.`;
-  const silenceRule = canonical === "reminders" ? " Follow the silence rule: if there are zero due/overdue tasks and zero pending approvals, stay silent and do not notify." : "";
-  const prompt = [
-    `Run the Perry "${canonical}" ritual.`,
-    `First check perry_schedule (list_runs) for today's local date in ${tz} to avoid duplicate runs.`,
-    `${quietRule}${silenceRule}`,
-    "Use read-only tools only, produce a concise mobile-first summary, and record completion via perry_schedule (record_run)."
-  ].join(" ");
-  return {
-    builtin: "schedule",
-    restart_policy: "always",
-    args: [`CRON_TZ=${tz} ${cronExpr}`, "agentapi", "new-conversation", "--", prompt],
-    agent_permissions: {
-      access_grants: accessGrants
-    }
-  };
-}
-function validateScheduleConfig(schedule, effectiveTz) {
-  const tz = assertValidTimezone(effectiveTz);
-  parseTime(schedule.morning_time, "morning_time");
-  parseTime(schedule.evening_time, "evening_time");
-  parseTime(schedule.weekly_time, "weekly_time");
-  parseTime(schedule.quiet_hours_start, "quiet_hours_start");
-  parseTime(schedule.quiet_hours_end, "quiet_hours_end");
-  assertValidWeeklyDay(schedule.weekly_day);
-  return tz;
-}
-async function applyLocalSchedules(store, opts) {
-  const { platform } = opts;
-  if (platform !== "darwin" && platform !== "linux" && platform !== "win32") {
-    throw new Error(`Unsupported scheduler platform: ${platform}`);
-  }
-  const perryBin = assertSafePerryBin(
-    opts.perryBin ?? await resolveDefaultPerryBin(platform)
-  );
-  if (!isAbsolutePerryBin(perryBin, platform)) {
-    throw new Error(
-      `Invalid perryBin for ${platform}: expected an absolute path`
-    );
-  }
-  if (platform === "win32" && perryBin.includes('"')) {
-    throw new Error("Invalid perryBin for Windows schtasks: double quotes are forbidden");
-  }
-  const [schedule, profileTz] = await Promise.all([
-    readScheduleConfig(store),
-    readProfileTimezone(store)
-  ]);
-  const timezone = validateScheduleConfig(
-    schedule,
-    profileTz?.trim() || schedule.timezone
-  );
-  const uniqueRituals = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (const rawRitual of schedule.enabled_rituals) {
-    const canonical = canonicalRitualType(rawRitual);
-    if (!seen.has(canonical)) {
-      seen.add(canonical);
-      uniqueRituals.push(canonical);
-    }
-  }
-  const root = opts.configRoot ? path6.resolve(opts.configRoot) : os5.homedir();
-  const artifacts = [];
-  const schtasksArgsList = [];
-  for (const ritual of uniqueRituals) {
-    if (platform === "darwin") {
-      artifacts.push({
-        targetPath: path6.join(root, "Library", "LaunchAgents", `io.perry-agent.${ritual}.plist`),
-        content: generateLaunchdPlist(ritual, schedule, perryBin)
-      });
-    } else if (platform === "linux") {
-      const units = generateSystemdUnits(ritual, schedule, perryBin);
-      const systemdDir = path6.join(root, ".config", "systemd", "user");
-      artifacts.push(
-        {
-          targetPath: path6.join(systemdDir, `perry-agent-${ritual}.service`),
-          content: units.service
-        },
-        {
-          targetPath: path6.join(systemdDir, `perry-agent-${ritual}.timer`),
-          content: units.timer
-        }
-      );
-    } else {
-      const args = generateWindowsSchtasksArgs(ritual, schedule, perryBin);
-      schtasksArgsList.push(args);
-      artifacts.push({
-        targetPath: path6.join(root, ".perry-agent", "schedules", `perry-agent-${ritual}.schtasks.json`),
-        content: `${JSON.stringify({ args }, null, 2)}
-`
-      });
-    }
-    const sidecar = generateAntigravitySidecar(ritual, schedule, timezone);
-    artifacts.push({
-      targetPath: path6.join(root, ".gemini", "config", "sidecars", `perry-agent-${ritual}`, "sidecar.json"),
-      content: `${JSON.stringify(sidecar, null, 2)}
-`
-    });
-  }
-  for (const artifact of artifacts) {
-    assertInsideDir3(root, artifact.targetPath);
-  }
-  const applied = artifacts.map((artifact) => artifact.targetPath);
-  if (opts.dryRun) {
-    return { applied };
-  }
-  for (const artifact of artifacts) {
-    await writeFileAtomic3(artifact.targetPath, artifact.content);
-  }
-  if (!opts.configRoot && platform === process.platform) {
-    if (platform === "darwin") {
-      for (const ritual of uniqueRituals) {
-        const plistPath = path6.join(
-          root,
-          "Library",
-          "LaunchAgents",
-          `io.perry-agent.${ritual}.plist`
-        );
-        await execFileAsync2("launchctl", ["unload", plistPath]).catch(() => {
-        });
-        await execFileAsync2("launchctl", ["load", "-w", plistPath]);
-      }
-    } else if (platform === "linux") {
-      await execFileAsync2("systemctl", ["--user", "daemon-reload"]);
-      for (const ritual of uniqueRituals) {
-        await execFileAsync2("systemctl", [
-          "--user",
-          "enable",
-          "--now",
-          `perry-agent-${ritual}.timer`
-        ]);
-      }
-    } else {
-      for (const args of schtasksArgsList) {
-        await execFileAsync2("schtasks", args);
-      }
-    }
-  }
-  return { applied };
-}
-
-// src/adapters/antigravity.ts
 var PERRY_SIDECAR_REGEX = /^perry-agent-[A-Za-z0-9_-]+$/;
 function buildCanonicalRituals(schedule) {
   const seen = /* @__PURE__ */ new Set();
@@ -3532,7 +3810,7 @@ async function uninstallAntigravity(opts) {
   const paths = getPlatformPaths(opts?.homeDir);
   const removed = [];
   try {
-    const pluginStat = await lstat4(paths.antigravityPluginDir);
+    const pluginStat = await lstat6(paths.antigravityPluginDir);
     assertInsideDir(paths.antigravityConfigDir, paths.antigravityPluginDir);
     if (pluginStat.isDirectory() && !pluginStat.isSymbolicLink()) {
       if (!opts?.dryRun) {
@@ -3545,7 +3823,7 @@ async function uninstallAntigravity(opts) {
   }
   let sidecarEntries;
   try {
-    sidecarEntries = await readdir3(paths.antigravitySidecarsDir, {
+    sidecarEntries = await readdir4(paths.antigravitySidecarsDir, {
       withFileTypes: true
     });
   } catch (err) {
@@ -3556,7 +3834,7 @@ async function uninstallAntigravity(opts) {
     if (!PERRY_SIDECAR_REGEX.test(entry.name)) continue;
     const sidecarDir = path7.join(paths.antigravitySidecarsDir, entry.name);
     assertInsideDir(paths.antigravitySidecarsDir, sidecarDir);
-    const st = await lstat4(sidecarDir);
+    const st = await lstat6(sidecarDir);
     if (!st.isDirectory() || st.isSymbolicLink()) continue;
     if (!opts?.dryRun) {
       await rm2(sidecarDir, { recursive: true, force: true });
@@ -4079,7 +4357,7 @@ function redactSecrets(message) {
 }
 async function listMatchingFiles(dirPath, predicate) {
   try {
-    const entries = await readdir4(dirPath, { withFileTypes: true });
+    const entries = await readdir5(dirPath, { withFileTypes: true });
     return entries.filter((entry) => predicate(entry.name)).map((entry) => path10.join(dirPath, entry.name)).sort();
   } catch (err) {
     if (isEnoent(err)) return [];
@@ -4165,7 +4443,7 @@ async function runDoctor(opts) {
   let vaultError;
   if (hasManifest) {
     try {
-      const raw = JSON.parse(await readFile3(manifestPath, "utf8"));
+      const raw = JSON.parse(await readFile2(manifestPath, "utf8"));
       manifestValid = raw.schema_ver === 1 && typeof raw.vault_id === "string" && raw.cipher === "aes-256-gcm";
       if (!manifestValid) {
         vaultError = "Invalid vault manifest schema";
@@ -4193,7 +4471,7 @@ async function runDoctor(opts) {
   }
   try {
     if (resolvedKey && hasKeycheck) {
-      const blob = await readFile3(keycheckPath);
+      const blob = await readFile2(keycheckPath);
       keyMatch = verifyKeyCheck(resolvedKey, blob);
     }
   } catch (err) {
@@ -4269,7 +4547,7 @@ async function runUpgrade(opts) {
   if (sourceBundle && await pathExists(sourceBundle)) {
     const targetBundle = path10.join(workspaceDir, ".perry", "bin", "perry.mjs");
     if (!opts?.dryRun) {
-      await mkdir5(path10.dirname(targetBundle), { recursive: true });
+      await mkdir6(path10.dirname(targetBundle), { recursive: true });
       await copyFile2(sourceBundle, targetBundle);
     }
     upgradedBundle = true;
@@ -4335,17 +4613,23 @@ async function runUninstall(opts) {
   const workspaceDir = path10.resolve(
     opts?.workspaceDir ?? process.env.PERRY_AGENT_HOME ?? process.cwd()
   );
-  const [agRes, claudeRes, codexRes] = await Promise.all([
+  const [agRes, claudeRes, codexRes, schedRes] = await Promise.all([
     uninstallAntigravity({ homeDir, dryRun: opts?.dryRun }),
     uninstallClaude({ homeDir, dryRun: opts?.dryRun }),
-    uninstallCodex({ homeDir, dryRun: opts?.dryRun })
+    uninstallCodex({ homeDir, dryRun: opts?.dryRun }),
+    removeLocalSchedules({
+      platform: process.platform,
+      homeDir,
+      dryRun: opts?.dryRun
+    })
   ]);
   const removed = [
     ...agRes.removed,
     ...claudeRes.updatedFiles,
     ...claudeRes.removedSkills,
     ...codexRes.updatedFiles,
-    ...codexRes.removedSkills
+    ...codexRes.removedSkills,
+    ...schedRes.removed
   ];
   let vaultDeleted = false;
   if (opts?.deleteVault === true && opts?.confirmedDeleteVault === true) {
@@ -4365,7 +4649,7 @@ import { randomUUID as randomUUID2 } from "node:crypto";
 
 // src/vault/git-sync.ts
 import { execFile as execFile4 } from "node:child_process";
-import { stat as stat3 } from "node:fs/promises";
+import { stat as stat2 } from "node:fs/promises";
 import path11 from "node:path";
 var SECRET_TOKEN_REGEX = /perry_v1_[A-Za-z0-9_-]{16,}/;
 var COMMIT_MESSAGE_REGEX = /^perry: sync \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
@@ -4400,12 +4684,12 @@ async function execGitText(repoDir, args) {
   return buf.toString("utf8");
 }
 function isForbiddenFilename(filePath) {
-  const base = path11.posix.basename(filePath);
+  const base = path11.posix.basename(filePath).toLowerCase();
   return base === ".env" || base.startsWith(".env.") || base.endsWith(".key");
 }
-async function pathExists3(targetPath) {
+async function pathExists2(targetPath) {
   try {
-    await stat3(targetPath);
+    await stat2(targetPath);
     return true;
   } catch {
     return false;
@@ -4417,14 +4701,19 @@ async function assertNoSecretLeaks(repoDir) {
     "--cached",
     "--name-only",
     "-z",
-    "--diff-filter=ACMR"
+    "--diff-filter=ACMRT"
   ]);
   const stagedFiles = rawList.split("\0").filter((entry) => entry.length > 0);
   for (const filePath of stagedFiles) {
     if (isForbiddenFilename(filePath)) {
       throw new Error(`Refusing to commit forbidden secret file: ${filePath}`);
     }
-    const blob = await execGitBuffer(repoDir, ["show", `:${filePath}`]);
+    if (SECRET_TOKEN_REGEX.test(filePath)) {
+      throw new Error(
+        "Refusing to commit staged path matching perry_v1_* secret token pattern"
+      );
+    }
+    const blob = await execGitBuffer(repoDir, ["show", `:0:${filePath}`]);
     if (SECRET_TOKEN_REGEX.test(blob.toString("latin1"))) {
       throw new Error(
         `Refusing to commit secret token matching perry_v1_* in staged file: ${filePath}`
@@ -4433,7 +4722,7 @@ async function assertNoSecretLeaks(repoDir) {
   }
 }
 async function commitVaultChanges(repoDir, now = /* @__PURE__ */ new Date()) {
-  const hasVaultDir = await pathExists3(path11.join(repoDir, "vault"));
+  const hasVaultDir = await pathExists2(path11.join(repoDir, "vault"));
   const trackedVault = hasVaultDir ? "" : await execGitText(repoDir, ["ls-files", "-z", "--", "vault/"]);
   if (hasVaultDir || trackedVault.length > 0) {
     await execGitBuffer(repoDir, ["add", "--", "vault/"]);
@@ -4534,7 +4823,7 @@ function collectSearchText(value, parts) {
 }
 function searchRecords(records, query, opts) {
   const limit = opts?.limit;
-  if (limit !== void 0 && limit <= 0) {
+  if (limit !== void 0 && (!Number.isFinite(limit) || limit <= 0)) {
     return [];
   }
   const sinceMs = opts?.sinceMs;
@@ -4575,6 +4864,59 @@ var VALID_RITUAL_TYPES2 = /* @__PURE__ */ new Set([
   "deadline",
   "reminders"
 ]);
+var VALID_TASK_STATUSES = /* @__PURE__ */ new Set([
+  "open",
+  "waiting",
+  "snoozed",
+  "completed"
+]);
+var VALID_TASK_PRIORITIES = /* @__PURE__ */ new Set([
+  "low",
+  "normal",
+  "high",
+  "urgent"
+]);
+var VALID_LIFE_LOG_AREAS = /* @__PURE__ */ new Set([
+  "goal",
+  "habit",
+  "health",
+  "finance",
+  "journal"
+]);
+var VALID_GOAL_AREAS = /* @__PURE__ */ new Set([
+  "health",
+  "finance",
+  "career",
+  "personal",
+  "learning",
+  "relationships",
+  "other"
+]);
+var VALID_GOAL_STATUSES = /* @__PURE__ */ new Set([
+  "active",
+  "paused",
+  "completed",
+  "archived"
+]);
+var VALID_RESEARCH_STATUSES = /* @__PURE__ */ new Set([
+  "active",
+  "monitoring",
+  "archived"
+]);
+var VALID_RITUAL_RUN_STATUSES = /* @__PURE__ */ new Set([
+  "started",
+  "completed",
+  "skipped",
+  "failed"
+]);
+function assertEnumValue(value, allowed, label) {
+  if (typeof value !== "string" || !allowed.has(value)) {
+    throw new Error(
+      `Invalid ${label}: "${String(value)}". Expected one of: ${[...allowed].join(", ")}`
+    );
+  }
+  return value;
+}
 var SAFE_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 var UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 var HH_MM_REGEX3 = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -4806,13 +5148,23 @@ var PerryEngine = class {
   tasks = {
     list: async (filter) => {
       let records = await this.store.list("task");
-      if (filter?.status) {
-        records = records.filter((env) => env.data.status === filter.status);
+      if (filter?.status !== void 0) {
+        const status = assertEnumValue(
+          filter.status,
+          VALID_TASK_STATUSES,
+          "task status"
+        );
+        records = records.filter((env) => env.data.status === status);
       } else if (!filter?.includeCompleted) {
         records = records.filter((env) => env.data.status !== "completed");
       }
-      if (filter?.priority) {
-        records = records.filter((env) => env.data.priority === filter.priority);
+      if (filter?.priority !== void 0) {
+        const priority = assertEnumValue(
+          filter.priority,
+          VALID_TASK_PRIORITIES,
+          "task priority"
+        );
+        records = records.filter((env) => env.data.priority === priority);
       }
       if (filter?.project) {
         const needle = filter.project.toLowerCase();
@@ -4826,6 +5178,12 @@ var PerryEngine = class {
       const id = resolveRecordId(input.id);
       if (input.due_at !== void 0 && !Number.isFinite(Date.parse(input.due_at))) {
         throw new Error("Invalid due_at timestamp");
+      }
+      if (input.status !== void 0) {
+        assertEnumValue(input.status, VALID_TASK_STATUSES, "task status");
+      }
+      if (input.priority !== void 0) {
+        assertEnumValue(input.priority, VALID_TASK_PRIORITIES, "task priority");
       }
       const existing = input.id !== void 0 ? await this.store.get("task", id) : null;
       const base = existing?.data;
@@ -4882,10 +5240,11 @@ var PerryEngine = class {
   lifeTracker = {
     log: async (input) => {
       const id = resolveRecordId(input.id);
+      const area = assertEnumValue(input.area, VALID_LIFE_LOG_AREAS, "life log area");
       const profile = await this.profile.get();
       const date = input.date ?? getLocalDateAndTime(/* @__PURE__ */ new Date(), profile.timezone).localDate;
       const data = {
-        area: input.area,
+        area,
         date,
         summary: assertNonEmpty(input.summary, "summary"),
         ...input.value !== void 0 ? { value: input.value } : {},
@@ -4899,6 +5258,9 @@ var PerryEngine = class {
       return saved;
     },
     summary: async (opts) => {
+      if (opts?.area !== void 0) {
+        assertEnumValue(opts.area, VALID_LIFE_LOG_AREAS, "life log area");
+      }
       const [logs, goals, habits] = await Promise.all([
         this.store.list("life_log"),
         this.store.list("goal"),
@@ -4923,12 +5285,16 @@ var PerryEngine = class {
     },
     upsert_goal: async (input) => {
       const id = resolveRecordId(input.id);
+      const area = assertEnumValue(input.area, VALID_GOAL_AREAS, "goal area");
+      if (input.status !== void 0) {
+        assertEnumValue(input.status, VALID_GOAL_STATUSES, "goal status");
+      }
       const existing = input.id !== void 0 ? await this.store.get("goal", id) : null;
       const base = existing?.data;
       const data = {
         ...base,
         title: assertNonEmpty(input.title, "title"),
-        area: input.area,
+        area,
         status: input.status ?? base?.status ?? "active",
         ...input.target_date !== void 0 ? { target_date: input.target_date } : {},
         ...input.progress !== void 0 ? { progress: input.progress } : {},
@@ -4982,13 +5348,21 @@ var PerryEngine = class {
   research = {
     list: async (filter) => {
       let records = await this.store.list("research");
-      if (filter?.status) {
-        records = records.filter((env) => env.data.status === filter.status);
+      if (filter?.status !== void 0) {
+        const status = assertEnumValue(
+          filter.status,
+          VALID_RESEARCH_STATUSES,
+          "research status"
+        );
+        records = records.filter((env) => env.data.status === status);
       }
       return searchRecords(records, filter?.query ?? "", { limit: filter?.limit });
     },
     upsert: async (input) => {
       const id = resolveRecordId(input.id);
+      if (input.status !== void 0) {
+        assertEnumValue(input.status, VALID_RESEARCH_STATUSES, "research status");
+      }
       const existing = input.id !== void 0 ? await this.store.get("research", id) : null;
       const base = existing?.data;
       const data = {
@@ -5197,9 +5571,23 @@ var PerryEngine = class {
     },
     get_digest: async (sessionId, platform) => {
       const all = await this.store.listTranscripts();
-      return all.find(
+      const matches = all.filter(
         (tx) => tx.session_id === sessionId && (platform === void 0 || tx.source_platform === platform)
-      ) ?? null;
+      );
+      if (matches.length === 0) return null;
+      let latest = matches[0];
+      let latestTs = Date.parse(latest.ended_at ?? latest.started_at);
+      if (!Number.isFinite(latestTs)) latestTs = Number.NEGATIVE_INFINITY;
+      for (let i = 1; i < matches.length; i += 1) {
+        const candidate = matches[i];
+        let candTs = Date.parse(candidate.ended_at ?? candidate.started_at);
+        if (!Number.isFinite(candTs)) candTs = Number.NEGATIVE_INFINITY;
+        if (candTs >= latestTs) {
+          latest = candidate;
+          latestTs = candTs;
+        }
+      }
+      return latest;
     }
   };
   async notify(input) {
@@ -5311,6 +5699,7 @@ var PerryEngine = class {
       if (!VALID_RITUAL_TYPES2.has(input.ritual_type)) {
         throw new Error(`Invalid ritual type: ${String(input.ritual_type)}`);
       }
+      assertEnumValue(input.status, VALID_RITUAL_RUN_STATUSES, "ritual run status");
       if (!ISO_DATE_REGEX.test(input.local_date)) {
         throw new Error("Invalid local_date: expected YYYY-MM-DD");
       }
@@ -5330,7 +5719,10 @@ var PerryEngine = class {
     },
     list_runs: async (filter) => {
       let runs = await this.store.list("ritual_run");
-      if (filter?.ritual_type) {
+      if (filter?.ritual_type !== void 0) {
+        if (!VALID_RITUAL_TYPES2.has(filter.ritual_type)) {
+          throw new Error(`Invalid ritual type: ${String(filter.ritual_type)}`);
+        }
         runs = runs.filter((env) => env.data.ritual_type === filter.ritual_type);
       }
       if (filter?.local_date) {
@@ -5438,8 +5830,9 @@ var TrustManager = class {
   async listPolicies() {
     const policies = { ...DEFAULT_TRUST_POLICIES };
     const storedList = await this.store.list("trust_policy");
-    for (const env of storedList) {
-      if (VALID_CATEGORIES.has(env.data.category)) {
+    for (let i = storedList.length - 1; i >= 0; i -= 1) {
+      const env = storedList[i];
+      if (VALID_CATEGORIES.has(env.data.category) && env.id === env.data.category) {
         assertTrustMode(env.data.mode);
         policies[env.data.category] = env.data.mode;
       }
@@ -5449,21 +5842,23 @@ var TrustManager = class {
   async tighten(category, mode) {
     assertTrustCategory(category);
     assertTrustMode(mode);
-    const current = await this.check(category);
-    if (TRUST_RANK[mode] < TRUST_RANK[current.mode]) {
-      throw new TrustEscalationForbiddenError(category, current.mode, mode);
-    }
-    if (mode === current.mode) {
+    return this.withApprovalLock(`policy:${category}`, async () => {
+      const current = await this.check(category);
+      if (TRUST_RANK[mode] < TRUST_RANK[current.mode]) {
+        throw new TrustEscalationForbiddenError(category, current.mode, mode);
+      }
+      if (mode === current.mode) {
+        return mode;
+      }
+      const data = {
+        category,
+        mode,
+        updated_at: (/* @__PURE__ */ new Date()).toISOString(),
+        updated_by: "agent_tighten"
+      };
+      await this.store.put("trust_policy", category, data, { mergeFields: false });
       return mode;
-    }
-    const data = {
-      category,
-      mode,
-      updated_at: (/* @__PURE__ */ new Date()).toISOString(),
-      updated_by: "agent_tighten"
-    };
-    await this.store.put("trust_policy", category, data, { mergeFields: false });
-    return mode;
+    });
   }
   async setPolicyOutOfBand(category, mode) {
     assertTrustCategory(category);
@@ -5581,6 +5976,27 @@ var GOAL_STATUSES = ["active", "paused", "completed", "archived"];
 var RESEARCH_STATUSES = ["active", "monitoring", "archived"];
 var APPROVAL_OUTCOMES = ["executed", "declined", "failed"];
 var TRANSCRIPT_SCOPES = ["perry-only", "all"];
+var READ_ONLY_MCP_ACTIONS = Object.freeze({
+  perry_session_briefing: /* @__PURE__ */ new Set([""]),
+  perry_tasks: /* @__PURE__ */ new Set(["list"]),
+  perry_life_tracker: /* @__PURE__ */ new Set(["summary", "weekly_review"]),
+  perry_research: /* @__PURE__ */ new Set(["list"]),
+  perry_memory: /* @__PURE__ */ new Set(["search"]),
+  perry_comms_snapshot: /* @__PURE__ */ new Set(["get"]),
+  perry_approvals: /* @__PURE__ */ new Set(["list_pending", "audit_log"]),
+  perry_handoff: /* @__PURE__ */ new Set(["latest"]),
+  perry_schedule: /* @__PURE__ */ new Set(["get", "list_runs"])
+});
+function isReadOnlyMcpCall(name, args) {
+  if (!Object.hasOwn(READ_ONLY_MCP_ACTIONS, name)) {
+    return false;
+  }
+  if (name === "perry_session_briefing") {
+    return Object.keys(args).length === 0;
+  }
+  const action = typeof args.action === "string" ? args.action : "";
+  return READ_ONLY_MCP_ACTIONS[name].has(action);
+}
 var RITUAL_STATUSES = ["started", "completed", "skipped", "failed"];
 var MCP_TOOL_DEFINITIONS = [
   {
@@ -5851,7 +6267,7 @@ var MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "perry_transcripts",
-    description: "Sync (non-destructively), search, or retrieve normalized cross-platform transcript digests.",
+    description: "Sync (non-destructively, perry-only over MCP), search, or retrieve normalized cross-platform transcript digests.",
     inputSchema: {
       type: "object",
       properties: {
@@ -5883,7 +6299,7 @@ var MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "perry_schedule",
-    description: "Get/update ritual schedule config, record an idempotent ritual run, or list ritual runs.",
+    description: "Get/update ritual schedule config (approved_background_connectors and sidecar_enabled require interactive CLI), append a ritual run record (deduplication is handled by runRitual), or list ritual runs.",
     inputSchema: {
       type: "object",
       properties: {
@@ -6055,7 +6471,10 @@ function optionalMeetings(args) {
 function invalidAction(toolName, action) {
   throw new Error(`Invalid action "${action}" for ${toolName}`);
 }
-async function dispatchMcpTool(engine, name, rawArgs) {
+async function dispatchMcpTool(engine, name, rawArgs, opts) {
+  if (opts?.readOnly && !Object.hasOwn(READ_ONLY_MCP_ACTIONS, name)) {
+    throw new Error(`Tool "${name}" is not allowed in read-only MCP mode`);
+  }
   const toolDef = TOOL_BY_NAME.get(name);
   if (!toolDef) {
     throw new Error(`Unknown tool: ${name}`);
@@ -6065,6 +6484,10 @@ async function dispatchMcpTool(engine, name, rawArgs) {
   }
   assertAllowedKeys(rawArgs, toolDef.inputSchema.properties, name);
   const args = rawArgs;
+  if (opts?.readOnly && !isReadOnlyMcpCall(name, args)) {
+    const actionLabel = typeof args.action === "string" ? ` action "${args.action}"` : "";
+    throw new Error(`Tool "${name}"${actionLabel} is not allowed in read-only MCP mode`);
+  }
   switch (name) {
     case "perry_session_briefing":
       return engine.sessionBriefing();
@@ -6335,9 +6758,19 @@ async function dispatchMcpTool(engine, name, rawArgs) {
     case "perry_transcripts": {
       const action = requireString(args, "action");
       if (action === "sync") {
+        const scope = optionalEnum(args, "scope", TRANSCRIPT_SCOPES);
+        if (scope !== void 0 && scope !== "perry-only") {
+          throw new Error(
+            'MCP perry_transcripts sync only permits scope "perry-only". Use CLI for broader scopes.'
+          );
+        }
+        if (Object.hasOwn(args, "approved_personal_dirs")) {
+          throw new Error(
+            "approved_personal_dirs cannot be supplied via MCP perry_transcripts sync. Use CLI out-of-band instead."
+          );
+        }
         return engine.transcripts.sync({
-          scope: optionalEnum(args, "scope", TRANSCRIPT_SCOPES),
-          approvedPersonalDirs: optionalStringArray(args, "approved_personal_dirs"),
+          scope: "perry-only",
           sinceMs: optionalNumber(args, "since_ms")
         });
       }
@@ -6365,6 +6798,11 @@ async function dispatchMcpTool(engine, name, rawArgs) {
       const action = requireString(args, "action");
       if (action === "get") return engine.schedule.get();
       if (action === "update") {
+        if (Object.hasOwn(args, "approved_background_connectors") || Object.hasOwn(args, "sidecar_enabled")) {
+          throw new Error(
+            "approved_background_connectors and sidecar_enabled cannot be modified via MCP. Use `perry schedule update --interactive` in an interactive TTY."
+          );
+        }
         const enabledRaw = args.enabled_rituals;
         let enabled_rituals;
         if (enabledRaw !== void 0) {
@@ -6387,12 +6825,7 @@ async function dispatchMcpTool(engine, name, rawArgs) {
           quiet_hours_start: optionalString(args, "quiet_hours_start"),
           quiet_hours_end: optionalString(args, "quiet_hours_end"),
           max_notifications_per_hour: optionalNumber(args, "max_notifications_per_hour"),
-          enabled_rituals,
-          approved_background_connectors: optionalStringArray(
-            args,
-            "approved_background_connectors"
-          ),
-          sidecar_enabled: optionalBoolean(args, "sidecar_enabled")
+          enabled_rituals
         });
       }
       if (action === "record_run") {
@@ -6445,15 +6878,18 @@ function jsonRpcError(id, code, message) {
 var StdioMcpServer = class {
   engine;
   io;
+  readOnly;
   started = false;
   chain = Promise.resolve();
-  constructor(engine, io) {
+  closePromise = null;
+  constructor(engine, io, opts) {
     this.engine = engine;
     this.io = io ?? {
       input: process.stdin,
       output: process.stdout,
       error: process.stderr
     };
+    this.readOnly = opts?.readOnly === true;
   }
   logError(message) {
     this.io.error.write(`[perry-mcp] ${message}
@@ -6480,6 +6916,16 @@ var StdioMcpServer = class {
     rl.on("error", (err) => {
       this.logError(err instanceof Error ? err.message : String(err));
     });
+    this.closePromise = new Promise((resolve) => {
+      rl.once("close", () => {
+        void this.chain.finally(resolve);
+      });
+    });
+  }
+  async waitForClose() {
+    if (this.closePromise) {
+      await this.closePromise;
+    }
   }
   async handleMessage(rawLine) {
     const trimmed = rawLine.trim();
@@ -6516,8 +6962,12 @@ var StdioMcpServer = class {
         });
       case "ping":
         return jsonRpcResult(id, {});
-      case "tools/list":
-        return jsonRpcResult(id, { tools: MCP_TOOL_DEFINITIONS });
+      case "tools/list": {
+        const tools = this.readOnly ? MCP_TOOL_DEFINITIONS.filter(
+          (tool) => Object.hasOwn(READ_ONLY_MCP_ACTIONS, tool.name)
+        ) : MCP_TOOL_DEFINITIONS;
+        return jsonRpcResult(id, { tools });
+      }
       case "tools/call": {
         const toolName = params?.name;
         if (typeof toolName !== "string" || toolName.trim().length === 0) {
@@ -6528,7 +6978,8 @@ var StdioMcpServer = class {
           const result = await dispatchMcpTool(
             this.engine,
             toolName,
-            toolArgs
+            toolArgs,
+            { readOnly: this.readOnly }
           );
           return jsonRpcResult(id, {
             content: [{ type: "text", text: JSON.stringify(result) }],
@@ -6552,10 +7003,12 @@ var StdioMcpServer = class {
 // src/portability/archive.ts
 import { createHash as createHash2, randomBytes as randomBytes5, scryptSync as scryptSync2 } from "node:crypto";
 import {
-  mkdir as mkdir6,
+  lstat as lstat7,
+  mkdir as mkdir7,
   open as open5,
-  readdir as readdir5,
-  readFile as readFile4,
+  readdir as readdir6,
+  readFile as readFile3,
+  realpath as realpath2,
   rename as rename4,
   unlink as unlink7
 } from "node:fs/promises";
@@ -6570,7 +7023,7 @@ var SCRYPT_MAXMEM2 = 256 * 1024 * 1024;
 var MAX_SCRYPT_N = 262144;
 var MAX_SCRYPT_R = 16;
 var MAX_SCRYPT_P = 4;
-var MAX_SCRYPT_WORK = 1048576 * 4;
+var MAX_SCRYPT_WORK2 = 1048576 * 4;
 var KEY_BYTES3 = 32;
 var SALT_BYTES = 32;
 var VALID_KINDS2 = new Set(RECORD_KINDS);
@@ -6621,7 +7074,7 @@ function assertScryptParams(params) {
       "Archive scrypt parameters exceed maximum allowed memory"
     );
   }
-  if (N * r * p > MAX_SCRYPT_WORK) {
+  if (N * r * p > MAX_SCRYPT_WORK2) {
     throw new VaultIntegrityError(
       "Archive scrypt parameters exceed maximum allowed cost"
     );
@@ -6797,12 +7250,47 @@ function parseBundle(raw) {
     transcripts
   };
 }
+function isErrno3(err, code) {
+  return typeof err === "object" && err !== null && "code" in err && err.code === code;
+}
+async function assertRealDir2(dirPath, baseReal) {
+  const st = await lstat7(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new VaultIntegrityError(`Refusing symlink or non-directory in vault: ${dirPath}`);
+  }
+  const realDir = await realpath2(dirPath);
+  if (baseReal !== void 0) {
+    assertInsideDir4(baseReal, realDir);
+  }
+  return realDir;
+}
+async function ensureSafeSubdir2(vaultDir, baseDir, segments) {
+  const vaultReal = await assertRealDir2(vaultDir);
+  try {
+    await mkdir7(baseDir);
+  } catch (err) {
+    if (!isErrno3(err, "EEXIST")) throw err;
+  }
+  const baseReal = await assertRealDir2(baseDir, vaultReal);
+  let current = baseDir;
+  for (const segment of segments) {
+    current = path12.join(current, segment);
+    assertInsideDir4(baseDir, current);
+    try {
+      await mkdir7(current);
+    } catch (err) {
+      if (!isErrno3(err, "EEXIST")) throw err;
+    }
+    await assertRealDir2(current, baseReal);
+  }
+  return current;
+}
 async function writeFileAtomic4(targetPath, data) {
   const rand = randomBytes5(4).toString("hex");
   const tmpPath = `${targetPath}.tmp.${process.pid}.${rand}`;
   let fh;
   try {
-    fh = await open5(tmpPath, "w", 384);
+    fh = await open5(tmpPath, "wx", 384);
     await fh.writeFile(data);
     await fh.sync();
     await fh.close();
@@ -6823,8 +7311,22 @@ async function assertSourceVaultExists(vaultDir) {
   const manifestPath = path12.join(resolved, "manifest.json");
   const keycheckPath = path12.join(resolved, "keycheck.enc");
   try {
-    await readFile4(manifestPath);
-    await readFile4(keycheckPath);
+    const vaultReal = await assertRealDir2(resolved);
+    for (const filePath of [manifestPath, keycheckPath]) {
+      const st = await lstat7(filePath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new VaultIntegrityError(
+          `Refusing symlink or non-regular file in source vault: ${filePath}`
+        );
+      }
+      const realFile = await realpath2(filePath);
+      if (path12.dirname(realFile) !== vaultReal) {
+        throw new VaultIntegrityError(
+          `Source vault file escapes vault directory: ${filePath}`
+        );
+      }
+      await readFile3(filePath);
+    }
   } catch (err) {
     if (isEnoent3(err)) {
       throw new VaultIntegrityError(
@@ -6837,7 +7339,7 @@ async function assertSourceVaultExists(vaultDir) {
 }
 async function hasAnyEntries2(dirPath) {
   try {
-    const entries = await readdir5(dirPath);
+    const entries = await readdir6(dirPath);
     return entries.length > 0;
   } catch (err) {
     if (isEnoent3(err)) return false;
@@ -6846,7 +7348,7 @@ async function hasAnyEntries2(dirPath) {
 }
 async function chooseAvailableFilename(dir, timestampMs, hashHex) {
   const primary = makeDeterministicFilename(timestampMs, hashHex);
-  const existingNames = new Set(await readdir5(dir));
+  const existingNames = new Set(await readdir6(dir));
   if (!existingNames.has(primary)) return primary;
   const ts = String(Math.max(0, Math.trunc(timestampMs))).padStart(13, "0");
   for (let i = 0; i < hashHex.length - 8; i += 1) {
@@ -6918,7 +7420,7 @@ async function exportEncryptedArchive(vaultDir, vaultKey, exportPassphrase, outP
     kek.fill(0);
   }
   const resolvedOut = path12.resolve(outPath);
-  await mkdir6(path12.dirname(resolvedOut), { recursive: true });
+  await mkdir7(path12.dirname(resolvedOut), { recursive: true });
   await writeFileAtomic4(resolvedOut, archiveBytes);
   return {
     recordCount: records.length,
@@ -6933,7 +7435,7 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
   if (mode !== "restore" && mode !== "merge") {
     throw new Error(`Invalid archive import mode: ${String(mode)}`);
   }
-  const raw = await readFile4(archivePath);
+  const raw = await readFile3(archivePath);
   if (raw.length <= PREFIX_BYTES) {
     throw new VaultIntegrityError("Invalid archive: truncated file header");
   }
@@ -7015,7 +7517,10 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
     for (const rev of record.revisions) {
       const hashHex = sha256Hex(canonicalJson(rev));
       if (existingHashes.has(hashHex)) continue;
-      await mkdir6(recordDir, { recursive: true });
+      await ensureSafeSubdir2(resolvedVaultDir, eventsDir, [
+        record.kind,
+        record.id
+      ]);
       const filename = await chooseAvailableFilename(
         recordDir,
         rev.timestamp_ms,
@@ -7049,9 +7554,10 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
       0,
       32
     );
-    const sessionDir = path12.join(transcriptsDir, platform, opaqueSessionId);
-    assertInsideDir4(transcriptsDir, sessionDir);
-    await mkdir6(sessionDir, { recursive: true });
+    const sessionDir = await ensureSafeSubdir2(resolvedVaultDir, transcriptsDir, [
+      platform,
+      opaqueSessionId
+    ]);
     const parsedTs = Date.parse(transcript.started_at);
     const tsMs = Number.isFinite(parsedTs) && parsedTs >= 0 ? parsedTs : 0;
     const filename = await chooseAvailableFilename(sessionDir, tsMs, hashHex);
@@ -7071,8 +7577,8 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
 
 // src/portability/transcripts.ts
 import { createHash as createHash3 } from "node:crypto";
-import { constants as fsConstants3 } from "node:fs";
-import { lstat as lstat5, open as open6, readdir as readdir6, realpath, unlink as unlink8 } from "node:fs/promises";
+import { constants as fsConstants4 } from "node:fs";
+import { lstat as lstat8, open as open6, readdir as readdir7, realpath as realpath3, unlink as unlink8 } from "node:fs/promises";
 import os7 from "node:os";
 import path14 from "node:path";
 
@@ -7495,8 +8001,10 @@ function isPerrySession(transcript, approvedPersonalDirs) {
         const dir = asNonEmptyString(rawDir);
         if (!dir) continue;
         const normalizedDir = path13.posix.normalize(dir.replaceAll("\\", "/"));
+        if (/^[A-Za-z]:\/?$/.test(normalizedDir) || normalizedDir === "/") continue;
         if (!path13.isAbsolute(normalizedDir)) continue;
         const resolvedDir = path13.resolve(normalizedDir);
+        if (resolvedDir === path13.parse(resolvedDir).root) continue;
         const prefix = resolvedDir.endsWith(path13.sep) ? resolvedDir : resolvedDir + path13.sep;
         if (resolvedWs === resolvedDir || resolvedWs.startsWith(prefix)) {
           return true;
@@ -7518,6 +8026,7 @@ function isPerrySession(transcript, approvedPersonalDirs) {
 // src/portability/transcripts.ts
 var CODEX_MAX_DEPTH = 6;
 var CODEX_ROLLOUT_REGEX = /^rollout-.*\.jsonl$/;
+var MAX_TRANSCRIPT_FILE_BYTES = 32 * 1024 * 1024;
 function isEnoent4(err) {
   return typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT";
 }
@@ -7547,12 +8056,12 @@ function canonicalJson2(value) {
 function sha256Hex2(input) {
   return createHash3("sha256").update(input, "utf8").digest("hex");
 }
-function makeOpaqueSessionId(platform, relPath) {
-  return sha256Hex2(`${platform}:${relPath}`).slice(0, 32);
+function makeOpaqueSessionId(platform, sessionId) {
+  return sha256Hex2(`${platform}:${sessionId}`).slice(0, 32);
 }
 async function resolveRealRoot(rootDir) {
   try {
-    return await realpath(rootDir);
+    return await realpath3(rootDir);
   } catch (err) {
     if (isEnoent4(err)) return null;
     throw err;
@@ -7561,7 +8070,7 @@ async function resolveRealRoot(rootDir) {
 async function verifyParentInsideRealRoot(rootReal, filePath) {
   let parentReal;
   try {
-    parentReal = await realpath(path14.dirname(filePath));
+    parentReal = await realpath3(path14.dirname(filePath));
   } catch (err) {
     if (isEnoent4(err)) return null;
     throw err;
@@ -7573,7 +8082,7 @@ async function verifyParentInsideRealRoot(rootReal, filePath) {
 }
 async function isRealDirectory(dirPath) {
   try {
-    const st = await lstat5(dirPath);
+    const st = await lstat8(dirPath);
     return st.isDirectory() && !st.isSymbolicLink();
   } catch (err) {
     if (isEnoent4(err)) return false;
@@ -7583,7 +8092,7 @@ async function isRealDirectory(dirPath) {
 async function discoverAntigravity(rootDir) {
   let entries;
   try {
-    entries = await readdir6(rootDir, { withFileTypes: true });
+    entries = await readdir7(rootDir, { withFileTypes: true });
   } catch (err) {
     if (isEnoent4(err)) return [];
     throw err;
@@ -7598,7 +8107,7 @@ async function discoverAntigravity(rootDir) {
     const filePath = path14.join(logsDir, "transcript.jsonl");
     if (!isInsideRoot(rootDir, filePath)) continue;
     try {
-      const st = await lstat5(filePath);
+      const st = await lstat8(filePath);
       if (!st.isFile() || st.isSymbolicLink()) continue;
     } catch (err) {
       if (isEnoent4(err)) continue;
@@ -7617,7 +8126,7 @@ async function discoverAntigravity(rootDir) {
 async function discoverClaude(rootDir) {
   let projectEntries;
   try {
-    projectEntries = await readdir6(rootDir, { withFileTypes: true });
+    projectEntries = await readdir7(rootDir, { withFileTypes: true });
   } catch (err) {
     if (isEnoent4(err)) return [];
     throw err;
@@ -7629,7 +8138,7 @@ async function discoverClaude(rootDir) {
     if (!isInsideRoot(rootDir, projectDir)) continue;
     let fileEntries;
     try {
-      fileEntries = await readdir6(projectDir, { withFileTypes: true });
+      fileEntries = await readdir7(projectDir, { withFileTypes: true });
     } catch (err) {
       if (isEnoent4(err)) continue;
       throw err;
@@ -7657,7 +8166,7 @@ async function discoverCodex(rootDir) {
     if (depth > CODEX_MAX_DEPTH) return;
     let entries;
     try {
-      entries = await readdir6(currentDir, { withFileTypes: true });
+      entries = await readdir7(currentDir, { withFileTypes: true });
     } catch (err) {
       if (isEnoent4(err)) return;
       throw err;
@@ -7725,11 +8234,16 @@ async function syncHostTranscripts(store, opts) {
   for (const rootDir of new Set(discovered.map((d) => d.rootDir))) {
     realRoots.set(rootDir, await resolveRealRoot(rootDir));
   }
-  const existingTranscripts = await store.listTranscripts();
-  const existingHashes = new Set(
-    existingTranscripts.map((t) => sha256Hex2(canonicalJson2(t)))
-  );
-  const openFlags = fsConstants3.O_RDONLY | (fsConstants3.O_NOFOLLOW ?? 0);
+  let existingHashes = null;
+  const loadExistingHashes = async () => {
+    if (existingHashes !== null) return existingHashes;
+    const existingTranscripts = await store.listTranscripts();
+    existingHashes = new Set(
+      existingTranscripts.map((t) => sha256Hex2(canonicalJson2(t)))
+    );
+    return existingHashes;
+  };
+  const openFlags = fsConstants4.O_RDONLY | (fsConstants4.O_NOFOLLOW ?? 0);
   let synced = 0;
   let skippedWorkSessions = 0;
   let purged = 0;
@@ -7740,7 +8254,7 @@ async function syncHostTranscripts(store, opts) {
     if (!parentReal) continue;
     let leafStat;
     try {
-      leafStat = await lstat5(item.filePath);
+      leafStat = await lstat8(item.filePath);
     } catch (err) {
       if (isEnoent4(err)) continue;
       throw err;
@@ -7748,7 +8262,7 @@ async function syncHostTranscripts(store, opts) {
     if (!leafStat.isFile() || leafStat.isSymbolicLink()) continue;
     let realFilePath;
     try {
-      realFilePath = await realpath(item.filePath);
+      realFilePath = await realpath3(item.filePath);
     } catch (err) {
       if (isEnoent4(err)) continue;
       throw err;
@@ -7776,6 +8290,9 @@ async function syncHostTranscripts(store, opts) {
       if (opts?.sinceMs !== void 0 && fstat.mtimeMs < opts.sinceMs) {
         continue;
       }
+      if (fstat.size > MAX_TRANSCRIPT_FILE_BYTES) {
+        continue;
+      }
       openedDev = fstat.dev;
       openedIno = fstat.ino;
       rawContent = await fh.readFile("utf8");
@@ -7792,22 +8309,26 @@ async function syncHostTranscripts(store, opts) {
       skippedWorkSessions += 1;
       continue;
     }
+    const hashes = await loadExistingHashes();
     const transcriptHash = sha256Hex2(canonicalJson2(transcript));
-    if (!existingHashes.has(transcriptHash)) {
-      const opaqueSessionId = makeOpaqueSessionId(item.platform, item.relPath);
+    if (!hashes.has(transcriptHash)) {
+      const opaqueSessionId = makeOpaqueSessionId(
+        item.platform,
+        transcript.session_id
+      );
       await store.putTranscriptChunk(item.platform, opaqueSessionId, transcript);
-      existingHashes.add(transcriptHash);
+      hashes.add(transcriptHash);
       synced += 1;
     }
     if (shouldPurge) {
       const purgeParentReal = await verifyParentInsideRealRoot(rootReal, item.filePath);
       if (!purgeParentReal) continue;
       try {
-        const currentStat = await lstat5(item.filePath);
+        const currentStat = await lstat8(item.filePath);
         if (!currentStat.isFile() || currentStat.isSymbolicLink() || currentStat.dev !== openedDev || currentStat.ino !== openedIno) {
           continue;
         }
-        const currentReal = await realpath(item.filePath);
+        const currentReal = await realpath3(item.filePath);
         if (!isInsideRoot(rootReal, currentReal) || path14.dirname(currentReal) !== purgeParentReal) {
           continue;
         }
@@ -8403,7 +8924,29 @@ var BOOLEAN_FLAGS = /* @__PURE__ */ new Set([
   "init-vault",
   "no-push",
   "no-pull",
-  "merge"
+  "merge",
+  "read-only"
+]);
+var VAULT_COMMANDS = /* @__PURE__ */ new Set([
+  "mcp",
+  "vault",
+  "run_ritual",
+  "briefing",
+  "session_briefing",
+  "profile",
+  "onboarding",
+  "memory",
+  "tasks",
+  "life_tracker",
+  "research",
+  "files_index",
+  "comms_snapshot",
+  "trust",
+  "approvals",
+  "handoff",
+  "transcripts",
+  "notify",
+  "schedule"
 ]);
 var OPTIONAL_BOOLEAN_FLAGS = /* @__PURE__ */ new Set([
   "sidecar-enabled",
@@ -8439,7 +8982,7 @@ function parseArgs(argv) {
     }
     const eqIdx = token.indexOf("=");
     const rawFlag = eqIdx === -1 ? token : token.slice(0, eqIdx);
-    if (FORBIDDEN_SECRET_FLAGS.has(rawFlag)) {
+    if (FORBIDDEN_SECRET_FLAGS.has(rawFlag.toLowerCase())) {
       throw new Error(
         `Secrets and passphrases must not be passed as CLI arguments (${rawFlag}). Use env/keychain/unlock-agent or out-of-band prompts.`
       );
@@ -8591,10 +9134,19 @@ async function createWorkspaceEngine(opts) {
       purgeSource: false,
       confirmedPurge: false
     }),
-    sendNotification: (input) => sendOsNotification(input.title, input.body, {
-      schedule: input.schedule,
-      now: input.now
-    })
+    sendNotification: async (input) => {
+      const now = input.now ?? /* @__PURE__ */ new Date();
+      const runs = await store.list("ritual_run");
+      const recentSentTimestampsMs = extractRecentSentTimestampsMs(
+        runs,
+        now.getTime()
+      );
+      return sendOsNotification(input.title, input.body, {
+        schedule: input.schedule,
+        now,
+        recentSentTimestampsMs
+      });
+    }
   });
   return { engine, store, trust, keySource: source, workspaceDir };
 }
@@ -8618,7 +9170,7 @@ Domain commands (--json supported):
   schedule [get|update|record-run|list-runs|apply]
 
 Runtime & admin commands:
-  mcp                              Start stdio JSON-RPC 2.0 MCP server
+  mcp [--read-only]                Start stdio JSON-RPC 2.0 MCP server
   init                             Initialize workspace and platform adapters
   sync                             Commit & sync encrypted vault/ with git
   vault compact                    Compact vault event histories
@@ -8742,7 +9294,7 @@ async function runCli(argv, runtime) {
       const platforms = platformsRaw;
       const shouldInitVault = getBoolFlag(parsed, "init-vault");
       const dryRun = getBoolFlag(parsed, "dry-run");
-      const keychain = runtime?.keychain ?? createPlatformKeychain();
+      const keychain = runtime?.keychain ?? createPlatformKeychain(process.platform, env);
       let keyBuf;
       let generatedKey;
       let keychainAvailable = false;
@@ -8941,8 +9493,21 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
         return 0;
       }
       if (sub === "post_tool_use" || sub === "post") {
-        const rawStdin = await readAllStdin(stdin);
-        const payload = rawStdin.trim().length > 0 ? JSON.parse(rawStdin) : {};
+        let payload;
+        try {
+          const rawStdin = await readAllStdin(stdin);
+          const parsedPayload = rawStdin.trim().length > 0 ? JSON.parse(rawStdin) : {};
+          if (parsedPayload === null || typeof parsedPayload !== "object" || Array.isArray(parsedPayload)) {
+            stdout.write(`${JSON.stringify({ recorded: false })}
+`);
+            return 0;
+          }
+          payload = parsedPayload;
+        } catch {
+          stdout.write(`${JSON.stringify({ recorded: false })}
+`);
+          return 0;
+        }
         if (!await isVaultInitialized(workspaceDir)) {
           stdout.write(`${JSON.stringify({ recorded: false })}
 `);
@@ -8988,7 +9553,7 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
       try {
         let blob = null;
         try {
-          blob = await readFile5(keycheckPath);
+          blob = await readFile4(keycheckPath);
         } catch (err) {
           if (err?.code !== "ENOENT") throw err;
         }
@@ -9053,13 +9618,13 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
       if (!inPath) throw new Error("Usage: perry import <in.perry> [--merge|--mode restore|merge]");
       const mergeFlag = getBoolFlag(parsed, "merge");
       const modeFlag = getStringFlag(parsed, "mode");
+      if (modeFlag !== void 0 && modeFlag !== "restore" && modeFlag !== "merge") {
+        throw new Error(`Invalid import mode "${modeFlag}". Expected restore or merge.`);
+      }
       if (mergeFlag && modeFlag === "restore") {
         throw new Error("Conflicting flags: cannot combine --merge with --mode restore.");
       }
       const modeRaw = mergeFlag ? "merge" : modeFlag ?? "restore";
-      if (modeRaw !== "restore" && modeRaw !== "merge") {
-        throw new Error(`Invalid import mode "${modeRaw}". Expected restore or merge.`);
-      }
       const { key } = await resolveMasterKey({
         env,
         socketPath: runtime?.socketPath,
@@ -9083,6 +9648,9 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
         key.fill(0);
       }
     }
+    if (!VAULT_COMMANDS.has(canonicalCmd)) {
+      throw new Error(`Unknown command "${cmd}". Run \`perry --help\` for usage.`);
+    }
     const ctx = await createWorkspaceEngine({
       workspaceDir,
       env,
@@ -9092,16 +9660,17 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
     });
     const { engine, store, trust } = ctx;
     if (canonicalCmd === "mcp") {
-      const server = new StdioMcpServer(engine, {
-        input: stdin,
-        output: stdout,
-        error: stderr
-      });
+      const server = new StdioMcpServer(
+        engine,
+        {
+          input: stdin,
+          output: stdout,
+          error: stderr
+        },
+        { readOnly: getBoolFlag(parsed, "read-only") }
+      );
       server.start();
-      await new Promise((resolve) => {
-        stdin.once("end", resolve);
-        stdin.once("close", resolve);
-      });
+      await server.waitForClose();
       return 0;
     }
     if (canonicalCmd === "vault") {
@@ -9677,6 +10246,27 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
         const sidecarEnabled = getOptionalBoolFlag(parsed, "sidecar-enabled");
         if (sidecarEnabled !== void 0) {
           patch.sidecar_enabled = sidecarEnabled;
+        }
+        if (Object.hasOwn(patch, "approved_background_connectors") || Object.hasOwn(patch, "sidecar_enabled")) {
+          if (!getBoolFlag(parsed, "interactive")) {
+            throw new Error(
+              "Refusing to modify approved_background_connectors or sidecar_enabled without --interactive."
+            );
+          }
+          if (!isTTY && !runtime?.outOfBandConfirmed) {
+            throw new Error(
+              "Refusing `schedule update --interactive` in non-interactive mode (requires TTY or out-of-band confirmation)."
+            );
+          }
+          if (!runtime?.outOfBandConfirmed) {
+            const confirmed = await promptSecretOutOfBand({
+              title: "Confirm background schedule change",
+              label: "Type YES to update approved_background_connectors/sidecar_enabled"
+            });
+            if (confirmed.trim().toUpperCase() !== "YES") {
+              throw new Error("Schedule update aborted: confirmation was not YES.");
+            }
+          }
         }
         emit("schedule", await engine.schedule.update(patch));
         return 0;

@@ -9,7 +9,11 @@ import { VaultStore } from "../../src/vault/store.js";
 import { TrustManager } from "../../src/core/trust.js";
 import { PerryEngine } from "../../src/core/engine.js";
 import { StdioMcpServer } from "../../src/mcp/protocol.js";
-import { MCP_TOOL_DEFINITIONS } from "../../src/mcp/tools.js";
+import {
+  MCP_TOOL_DEFINITIONS,
+  READ_ONLY_MCP_ACTIONS,
+} from "../../src/mcp/tools.js";
+import { SAFE_READ_ONLY_PERRY_TOOLS } from "../../src/proactive/runner.js";
 
 const EXPECTED_TOOLS = [
   "perry_session_briefing",
@@ -599,5 +603,191 @@ test("StdioMcpServer.start() keeps stdout strictly JSON-RPC lines and sends diag
     assert.equal(JSON.parse(lines[1]).error.code, -32700);
     assert.equal(JSON.parse(lines[2]).result.isError, true);
     assert.ok(stderrData.length > 0);
+  });
+});
+
+test("StdioMcpServer readOnly mode filters tools/list and blocks all mutating calls before engine", async () => {
+  await withTempEngine(async ({ engine }) => {
+    let taskUpsertCalled = false;
+    let scheduleUpdateCalled = false;
+    let scheduleRecordCalled = false;
+    let approvalReqCalled = false;
+    let memoryUpsertCalled = false;
+    let notifyCalled = false;
+
+    const origTaskUpsert = engine.tasks.upsert;
+    const origSchedUpdate = engine.schedule.update;
+    const origSchedRecord = engine.schedule.record_run;
+    const origApprovalReq = engine.approvals.request;
+    const origMemoryUpsert = engine.memory.upsert;
+    const origNotify = engine.notify.bind(engine);
+
+    engine.tasks.upsert = async (...a) => {
+      taskUpsertCalled = true;
+      return origTaskUpsert(...a);
+    };
+    engine.schedule.update = async (...a) => {
+      scheduleUpdateCalled = true;
+      return origSchedUpdate(...a);
+    };
+    engine.schedule.record_run = async (...a) => {
+      scheduleRecordCalled = true;
+      return origSchedRecord(...a);
+    };
+    engine.approvals.request = async (...a) => {
+      approvalReqCalled = true;
+      return origApprovalReq(...a);
+    };
+    engine.memory.upsert = async (...a) => {
+      memoryUpsertCalled = true;
+      return origMemoryUpsert(...a);
+    };
+    engine.notify = async (...a) => {
+      notifyCalled = true;
+      return origNotify(...a);
+    };
+
+    const server = new StdioMcpServer(engine, undefined, { readOnly: true });
+
+    const listRaw = await server.handleMessage(
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })
+    );
+    assert.ok(listRaw);
+    const listedNames = (JSON.parse(listRaw).result.tools as Array<{ name: string }>).map(
+      (t) => t.name
+    );
+    assert.deepEqual([...listedNames].sort(), [...SAFE_READ_ONLY_PERRY_TOOLS].sort());
+    assert.deepEqual(
+      Object.keys(READ_ONLY_MCP_ACTIONS).sort(),
+      [...SAFE_READ_ONLY_PERRY_TOOLS].sort()
+    );
+
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const raw = await server.handleMessage(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name, arguments: args },
+        })
+      );
+      assert.ok(raw);
+      return JSON.parse(raw).result as { isError: boolean; content: { text: string }[] };
+    };
+
+    // Allowed read-only calls succeed
+    for (const [tool, args] of [
+      ["perry_session_briefing", {}],
+      ["perry_tasks", { action: "list" }],
+      ["perry_life_tracker", { action: "summary" }],
+      ["perry_life_tracker", { action: "weekly_review" }],
+      ["perry_research", { action: "list" }],
+      ["perry_memory", { action: "search", query: "" }],
+      ["perry_comms_snapshot", { action: "get" }],
+      ["perry_approvals", { action: "list_pending" }],
+      ["perry_approvals", { action: "audit_log" }],
+      ["perry_handoff", { action: "latest" }],
+      ["perry_schedule", { action: "get" }],
+      ["perry_schedule", { action: "list_runs" }],
+    ] as const) {
+      const res = await call(tool, args);
+      assert.equal(res.isError, false, `Expected ${tool} ${JSON.stringify(args)} to succeed`);
+    }
+
+    // Mutating actions and non-read-only tools fail closed BEFORE engine
+    for (const [tool, args] of [
+      ["perry_tasks", { action: "upsert", title: "Hack" }],
+      ["perry_schedule", { action: "update", morning_time: "06:00" }],
+      [
+        "perry_schedule",
+        { action: "record_run", ritual_type: "morning", local_date: "2026-12-22", status: "completed" },
+      ],
+      [
+        "perry_approvals",
+        { action: "request", category: "comms_send", operation: "send", preview: "p" },
+      ],
+      [
+        "perry_approvals",
+        { action: "record_outcome", approval_id: "id-1", outcome: "executed" },
+      ],
+      ["perry_memory", { action: "upsert", topic: "t", content: "c" }],
+      ["perry_memory", { action: "forget", id: "id-1" }],
+      ["perry_notify", { title: "hi", body: "there" }],
+      ["perry_trust", { action: "list_policies" }],
+      ["perry_profile", { action: "get" }],
+      ["perry_onboarding", { action: "status" }],
+      ["perry_files_index", { action: "search" }],
+      ["perry_transcripts", { action: "search" }],
+      ["toString", {}],
+    ] as const) {
+      const res = await call(tool, args);
+      assert.equal(res.isError, true, `Expected ${tool} ${JSON.stringify(args)} to be blocked`);
+    }
+
+    assert.equal(taskUpsertCalled, false);
+    assert.equal(scheduleUpdateCalled, false);
+    assert.equal(scheduleRecordCalled, false);
+    assert.equal(approvalReqCalled, false);
+    assert.equal(memoryUpsertCalled, false);
+    assert.equal(notifyCalled, false);
+  });
+});
+
+test("MCP blocks privileged schedule fields and non-perry-only transcript sync options", async () => {
+  await withTempEngine(async ({ engine }) => {
+    let syncCalled = false;
+    const origSync = engine.transcripts.sync;
+    engine.transcripts.sync = async (...a) => {
+      syncCalled = true;
+      return origSync(...a);
+    };
+
+    const server = new StdioMcpServer(engine);
+    const callRaw = async (name: string, args: Record<string, unknown>) => {
+      const raw = await server.handleMessage(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        })
+      );
+      assert.ok(raw);
+      return JSON.parse(raw).result as { isError: boolean; content: { text: string }[] };
+    };
+
+    const schedDef = MCP_TOOL_DEFINITIONS.find((t) => t.name === "perry_schedule");
+    assert.ok(schedDef);
+    assert.equal(/idempotent/i.test(schedDef.description), false);
+
+    const grantConnectors = await callRaw("perry_schedule", {
+      action: "update",
+      approved_background_connectors: ["calendar_list_events"],
+    });
+    assert.equal(grantConnectors.isError, true);
+    assert.match(grantConnectors.content[0].text, /interactive|CLI/i);
+
+    const enableSidecar = await callRaw("perry_schedule", {
+      action: "update",
+      sidecar_enabled: true,
+    });
+    assert.equal(enableSidecar.isError, true);
+    assert.match(enableSidecar.content[0].text, /interactive|CLI/i);
+
+    const syncAll = await callRaw("perry_transcripts", {
+      action: "sync",
+      scope: "all",
+    });
+    assert.equal(syncAll.isError, true);
+    assert.match(syncAll.content[0].text, /perry-only/i);
+
+    const syncPersonalDirs = await callRaw("perry_transcripts", {
+      action: "sync",
+      scope: "perry-only",
+      approved_personal_dirs: ["/tmp/personal"],
+    });
+    assert.equal(syncPersonalDirs.isError, true);
+    assert.match(syncPersonalDirs.content[0].text, /approved_personal_dirs/i);
+    assert.equal(syncCalled, false);
   });
 });

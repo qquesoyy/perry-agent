@@ -68,7 +68,14 @@ test("evaluateGuardHook enforces trust policies across all tool categories", asy
       assert.equal(res.decision, "deny", `expected deny for ${tool}`);
     }
 
-    // Read-only allowed by default (and no false positive on "pay" in "payload")
+    // Explicitly safe Perry read-only tool is allowed by default.
+    const briefAllow = await evaluateGuardHook(
+      { tool_name: "perry_session_briefing" },
+      trust
+    );
+    assert.equal(briefAllow.decision, "allow");
+
+    // Unknown third-party prefix-named tools must fail closed to "ask" (no auto read_only inference).
     for (const tool of [
       "mcp__gmail__list_messages",
       "get_calendar_event",
@@ -77,11 +84,10 @@ test("evaluateGuardHook enforces trust policies across all tool categories", asy
       "find_docs",
       "fetch_page",
       "lookup_user",
-      "perry_session_briefing",
       "get_payload",
     ]) {
       const res = await evaluateGuardHook({ tool_name: tool }, trust);
-      assert.equal(res.decision, "allow", `expected allow for ${tool}`);
+      assert.equal(res.decision, "ask", `expected fail-closed ask for ${tool}`);
     }
 
     // "display_name" must NOT false-positive as payments ("deny"),
@@ -172,6 +178,19 @@ test("evaluateGuardHook enforces trust policies across all tool categories", asy
       trust
     );
     assert.equal(perryTrustLoosen.decision, "ask");
+
+    // Privileged Perry actions fail closed to ask even when drafts_and_vault is auto
+    for (const [tool, action] of [
+      ["perry_schedule", "update"],
+      ["perry_transcripts", "sync"],
+      ["perry_approvals", "record_outcome"],
+    ] as const) {
+      const res = await evaluateGuardHook(
+        { tool_name: tool, tool_input: { action } },
+        trust
+      );
+      assert.equal(res.decision, "ask", `expected ask for ${tool}.${action}`);
+    }
 
     // Prototype keys on known perry_* tools must NOT resolve to Object/Object.prototype
     for (const protoAction of ["constructor", "__proto__", "toString"]) {
@@ -319,6 +338,48 @@ test("handlePostToolUseHook appends recordOutcome using approval_id or unambiguo
     const log = await trust.auditLog();
     assert.ok(log.some((r) => r.approval_id === a1.approval_id && r.status === "executed"));
     assert.ok(log.some((r) => r.approval_id === a2.approval_id && r.status === "failed"));
+
+    // approval_id inside tool_input / toolInput must be ignored
+    const nestedTarget = await trust.requestApproval({
+      category: "comms_send",
+      action: "send_email",
+      preview: "Nested spoofing test",
+    });
+    const nestedOut = await handlePostToolUseHook(
+      {
+        event: "PostToolUse",
+        tool_name: "mcp__gmail__send_email",
+        tool_input: { approval_id: nestedTarget.approval_id },
+      },
+      trust
+    );
+    assert.equal(nestedOut.recorded, false);
+    assert.ok(
+      (await trust.listPending()).some((r) => r.approval_id === nestedTarget.approval_id)
+    );
+
+    // Top-level approval_id with mismatched category or action must be rejected
+    const wrongCatOut = await handlePostToolUseHook(
+      {
+        event: "PostToolUse",
+        tool_name: "delete_file",
+        approval_id: nestedTarget.approval_id,
+      },
+      trust
+    );
+    assert.equal(wrongCatOut.recorded, false);
+    const wrongActionOut = await handlePostToolUseHook(
+      {
+        event: "PostToolUse",
+        tool_name: "send_message",
+        approval_id: nestedTarget.approval_id,
+      },
+      trust
+    );
+    assert.equal(wrongActionOut.recorded, false);
+    assert.ok(
+      (await trust.listPending()).some((r) => r.approval_id === nestedTarget.approval_id)
+    );
   } finally {
     await cleanup();
   }

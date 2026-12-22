@@ -8,9 +8,11 @@ import { VaultStore } from "../../src/vault/store.js";
 import { TrustManager } from "../../src/core/trust.js";
 import { DEFAULT_SCHEDULE_CONFIG } from "../../src/core/briefing.js";
 import { isWithinQuietHours, sendOsNotification } from "../../src/proactive/notifier.js";
+import { stat } from "node:fs/promises";
 import {
   SAFE_READ_ONLY_PERRY_TOOLS,
   buildHeadlessAllowlist,
+  extractRecentSentTimestampsMs,
   runRitual,
 } from "../../src/proactive/runner.js";
 import type { RitualRunData, ScheduleConfig, TaskData } from "../../src/types.js";
@@ -140,8 +142,44 @@ test("buildHeadlessAllowlist filters wildcards and unsafe write/send/delete/pay 
     "*",
     "mcp(*)",
     "gmail_list_messages",
+    "list_inbox",
+    "get_summary",
     "calendar_get_events",
     "mcp__google_calendar__get_events",
+    "calendar_query_events",
+    "web_fetch_page",
+    "get_sendmail",
+    "list_dropdb",
+    "list_removetasks",
+    "check_out",
+    "issue_close",
+    "issue_reopen",
+    "task_complete",
+    "ticket_resolve",
+    "ticket_assign",
+    "mail_mark_read",
+    "mail_flag",
+    "data_import",
+    "data_export",
+    "doc_sign",
+    "app_deploy",
+    "patch_apply",
+    "git_commit",
+    "text_replace",
+    "db_alter",
+    "db_truncate",
+    "job_trigger",
+    "event_dispatch",
+    "fn_invoke",
+    "mail_list_inbox",
+    "email_get_thread",
+    "get_message",
+    "get_comment",
+    "list_subscribe",
+    "list_unsubscribe",
+    "bank_withdraw",
+    "stock_sell",
+    "shop_order",
     "mcp__perry__trust",
     "mcp__perry_agent__transcripts",
     "mcp__perryagent__get_transcripts",
@@ -191,6 +229,8 @@ test("buildHeadlessAllowlist filters wildcards and unsafe write/send/delete/pay 
     assert.ok(allowlist.includes(safe), `Expected safe tool ${safe}`);
   }
   assert.ok(allowlist.includes("gmail_list_messages"));
+  assert.ok(allowlist.includes("list_inbox"));
+  assert.ok(allowlist.includes("get_summary"));
   assert.ok(allowlist.includes("calendar_get_events"));
   assert.ok(allowlist.includes("mcp__google_calendar__get_events"));
   assert.equal(
@@ -201,6 +241,40 @@ test("buildHeadlessAllowlist filters wildcards and unsafe write/send/delete/pay 
   for (const forbidden of [
     "*",
     "mcp(*)",
+    "calendar_query_events",
+    "web_fetch_page",
+    "get_sendmail",
+    "list_dropdb",
+    "list_removetasks",
+    "check_out",
+    "issue_close",
+    "issue_reopen",
+    "task_complete",
+    "ticket_resolve",
+    "ticket_assign",
+    "mail_mark_read",
+    "mail_flag",
+    "data_import",
+    "data_export",
+    "doc_sign",
+    "app_deploy",
+    "patch_apply",
+    "git_commit",
+    "text_replace",
+    "db_alter",
+    "db_truncate",
+    "job_trigger",
+    "event_dispatch",
+    "fn_invoke",
+    "mail_list_inbox",
+    "email_get_thread",
+    "get_message",
+    "get_comment",
+    "list_subscribe",
+    "list_unsubscribe",
+    "bank_withdraw",
+    "stock_sell",
+    "shop_order",
     "mcp__perry__trust",
     "mcp__perry_agent__transcripts",
     "mcp__perryagent__get_transcripts",
@@ -607,5 +681,66 @@ test("runRitual serializes concurrent invocations so exactly one notification is
     const statuses = [a.status, b.status].sort();
     assert.deepEqual(statuses, ["sent", "skipped_duplicate"]);
     assert.equal(notifyCount, 1);
+  });
+});
+
+test("extractRecentSentTimestampsMs counts started runs, runRitual skips unknown ritual_type, and uses 0700 per-user lock dir", async () => {
+  await withTempVault(async ({ store, trust }) => {
+    await seedSchedule(store, { max_notifications_per_hour: 1 });
+    const now = new Date("2026-12-22T09:00:00Z");
+
+    // Unknown ritual_type record must be skipped instead of throwing
+    await store.put(
+      "ritual_run",
+      "legacy-unknown-1",
+      {
+        ritual_type: "legacy_custom",
+        local_date: "2026-12-22",
+        status: "failed",
+        ran_at: "2026-12-22T08:00:00Z",
+      },
+      { mergeFields: false }
+    );
+
+    // Recent "started" run counts toward hourly rate limit
+    await store.put<RitualRunData>(
+      "ritual_run",
+      "in-flight-evening",
+      {
+        ritual_type: "evening",
+        local_date: "2026-12-22",
+        status: "started",
+        ran_at: "2026-12-22T08:45:00Z",
+      },
+      { mergeFields: false }
+    );
+
+    const runs = await store.list<RitualRunData>("ritual_run");
+    const timestamps = extractRecentSentTimestampsMs(runs, now.getTime());
+    assert.equal(timestamps.length, 1);
+
+    const blocked = await runRitual(store, trust, "morning", {
+      now,
+      notify: async () => ({ sent: true }),
+    });
+    assert.deepEqual(blocked, { status: "skipped_empty", reason: "rate_limited" });
+
+    // Lock dir uses per-user 0700 directory (never world-readable os.tmpdir root)
+    if (process.platform !== "win32") {
+      const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+      const origXdg = process.env.XDG_RUNTIME_DIR;
+      delete process.env.XDG_RUNTIME_DIR;
+      try {
+        await runRitual(store, trust, "weekly", {
+          now: new Date("2026-12-22T12:00:00Z"),
+          notify: async () => ({ sent: true }),
+        });
+        const lockDir = path.join(os.tmpdir(), `perry-agent-${uid}`);
+        const st = await stat(lockDir);
+        assert.equal(st.mode & 0o077, 0);
+      } finally {
+        if (origXdg !== undefined) process.env.XDG_RUNTIME_DIR = origXdg;
+      }
+    }
   });
 });

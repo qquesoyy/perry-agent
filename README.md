@@ -86,7 +86,7 @@ Run `perry <cmd> --json` or `node .perry/bin/perry.mjs <cmd> --json` inside any 
 | `perry schedule apply [--dry-run]` | Apply synced schedule & quiet hours to OS schedulers / sidecar configs |
 | `perry upgrade [--dry-run]` | Refresh vendored `.perry/bin/perry.mjs`, rules, and skills (preserves `vault/`) |
 | `perry uninstall [--delete-vault]` | Remove only Perry adapters, MCP entries, skills, and fenced rule blocks (keeps `vault/` by default) |
-| `perry vault compact [--min-revisions <n>]` | Compact long revision histories (>20 revisions per record by default) |
+| `perry vault compact [--min-revisions <n>]` | Compact long revision histories (>= 20 revisions per record by default) |
 | `perry export <out.perry>` / `perry import <in.perry> [--merge]` | Export or import an encrypted `PERRY1` archive via out-of-band passphrase prompt |
 | `perry transcripts sync --scope perry-only` | Archive personal session transcripts without touching unrelated work repos |
 | `perry transcripts archive --purge-source` | Archive `perry-only` sessions and interactively confirm deleting local host logs |

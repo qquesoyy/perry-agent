@@ -230,3 +230,29 @@ test("auditLog handles more than one concurrency batch without losing events", a
     assert.equal(trail.length, 30);
   });
 });
+
+test("listPolicies verifies id === category and prefers newest revision; concurrent tighten serializes", async () => {
+  await withTempStore(async (store, trust) => {
+    await store.put("trust_policy", "comms_send", {
+      category: "comms_send",
+      mode: "ask",
+      updated_at: "2026-12-22T01:00:00Z",
+    });
+    // Mismatched id vs data.category must be ignored
+    await store.put("trust_policy", "spoofed-id", {
+      category: "comms_send",
+      mode: "auto",
+      updated_at: "2026-12-22T02:00:00Z",
+    });
+    const policies = await trust.listPolicies();
+    assert.equal(policies.comms_send, "ask");
+
+    // Concurrent tighten calls must never downgrade deny -> ask
+    const results = await Promise.allSettled([
+      trust.tighten("read_only", "deny"),
+      trust.tighten("read_only", "ask"),
+    ]);
+    assert.ok(results.some((r) => r.status === "fulfilled" && r.value === "deny"));
+    assert.equal((await trust.check("read_only")).mode, "deny");
+  });
+});

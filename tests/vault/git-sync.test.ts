@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -129,6 +129,55 @@ test("assertNoSecretLeaks and commitVaultChanges block .env, *.key, and perry_v1
     await git(repoDir, ["commit", "--no-verify", "-m", "seed tracked env"]);
     await git(repoDir, ["rm", "--", ".env.old"]);
     await assertNoSecretLeaks(repoDir);
+
+    // 5. Case-insensitive forbidden names (.ENV, SECRET.KEY) are blocked
+    await rm(path.join(repoDir, ".env"), { force: true });
+    await writeFile(path.join(repoDir, ".ENV"), "FOO=bar\n", "utf8");
+    await git(repoDir, ["add", "--", ".ENV"]);
+    await assert.rejects(() => assertNoSecretLeaks(repoDir), /\.ENV/);
+    await git(repoDir, ["reset", "HEAD", "--", ".ENV"]);
+    await rm(path.join(repoDir, ".ENV"));
+
+    await writeFile(path.join(repoDir, "SECRET.KEY"), "k\n", "utf8");
+    await git(repoDir, ["add", "--", "SECRET.KEY"]);
+    await assert.rejects(() => assertNoSecretLeaks(repoDir), /SECRET\.KEY/);
+    await git(repoDir, ["reset", "HEAD", "--", "SECRET.KEY"]);
+    await rm(path.join(repoDir, "SECRET.KEY"));
+
+    // 6. Secret token inside filename is blocked without echoing the secret
+    const secretFilename = `vault-${secretKey}.txt`;
+    await writeFile(path.join(repoDir, secretFilename), "harmless\n", "utf8");
+    await git(repoDir, ["add", "--", secretFilename]);
+    await assert.rejects(
+      () => assertNoSecretLeaks(repoDir),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message.includes(secretKey), false);
+        assert.match(err.message, /perry_v1_\*/);
+        return true;
+      }
+    );
+    await git(repoDir, ["reset", "HEAD", "--", secretFilename]);
+    await rm(path.join(repoDir, secretFilename));
+
+    // 7. Typechange (T) from symlink to regular file containing secret token is blocked
+    const typePath = path.join(repoDir, "vault", "typed-entry.enc");
+    await mkdir(path.dirname(typePath), { recursive: true });
+    await symlink("target-none", typePath);
+    await git(repoDir, ["add", "--", "vault/typed-entry.enc"]);
+    await git(repoDir, ["commit", "--no-verify", "-m", "seed symlink"]);
+    await rm(typePath);
+    await writeFile(typePath, `leaked ${secretKey}\n`, "utf8");
+    await git(repoDir, ["add", "--", "vault/typed-entry.enc"]);
+    await assert.rejects(
+      () => assertNoSecretLeaks(repoDir),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /typed-entry\.enc/);
+        assert.equal(err.message.includes(secretKey), false);
+        return true;
+      }
+    );
   } finally {
     await rm(repoDir, { recursive: true, force: true });
   }

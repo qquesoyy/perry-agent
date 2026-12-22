@@ -350,12 +350,15 @@ export function resolvePerryMcpCommand(perryBin?: string): {
   return { command: bin, args: ["mcp"] };
 }
 
-function quoteShellArg(value: string): string {
+export function quoteShellArg(
+  value: string,
+  platform: NodeJS.Platform = process.platform
+): string {
   if (/^[A-Za-z0-9_./:-]+$/.test(value)) {
     return value;
   }
-  if (process.platform === "win32") {
-    if (/["\r\n\0]/.test(value)) {
+  if (platform === "win32") {
+    if (/["\r\n\0%!$`]/.test(value)) {
       throw new Error("Unsafe characters in hook command path");
     }
     return `"${value}"`;

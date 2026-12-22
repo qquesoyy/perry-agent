@@ -54,6 +54,64 @@ const VALID_RITUAL_TYPES = new Set<RitualType>([
   "deadline",
   "reminders",
 ]);
+const VALID_TASK_STATUSES = new Set<TaskData["status"]>([
+  "open",
+  "waiting",
+  "snoozed",
+  "completed",
+]);
+const VALID_TASK_PRIORITIES = new Set<NonNullable<TaskData["priority"]>>([
+  "low",
+  "normal",
+  "high",
+  "urgent",
+]);
+const VALID_LIFE_LOG_AREAS = new Set<LifeLogData["area"]>([
+  "goal",
+  "habit",
+  "health",
+  "finance",
+  "journal",
+]);
+const VALID_GOAL_AREAS = new Set<GoalData["area"]>([
+  "health",
+  "finance",
+  "career",
+  "personal",
+  "learning",
+  "relationships",
+  "other",
+]);
+const VALID_GOAL_STATUSES = new Set<GoalData["status"]>([
+  "active",
+  "paused",
+  "completed",
+  "archived",
+]);
+const VALID_RESEARCH_STATUSES = new Set<ResearchData["status"]>([
+  "active",
+  "monitoring",
+  "archived",
+]);
+const VALID_RITUAL_RUN_STATUSES = new Set<RitualRunData["status"]>([
+  "started",
+  "completed",
+  "skipped",
+  "failed",
+]);
+
+function assertEnumValue<T extends string>(
+  value: unknown,
+  allowed: ReadonlySet<T>,
+  label: string
+): T {
+  if (typeof value !== "string" || !allowed.has(value as T)) {
+    throw new Error(
+      `Invalid ${label}: "${String(value)}". Expected one of: ${[...allowed].join(", ")}`
+    );
+  }
+  return value as T;
+}
 const SAFE_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -407,13 +465,23 @@ export class PerryEngine {
       limit?: number;
     }): Promise<VaultEventEnvelope<TaskData>[]> => {
       let records = await this.store.list<TaskData>("task");
-      if (filter?.status) {
-        records = records.filter((env) => env.data.status === filter.status);
+      if (filter?.status !== undefined) {
+        const status = assertEnumValue(
+          filter.status,
+          VALID_TASK_STATUSES,
+          "task status"
+        );
+        records = records.filter((env) => env.data.status === status);
       } else if (!filter?.includeCompleted) {
         records = records.filter((env) => env.data.status !== "completed");
       }
-      if (filter?.priority) {
-        records = records.filter((env) => env.data.priority === filter.priority);
+      if (filter?.priority !== undefined) {
+        const priority = assertEnumValue(
+          filter.priority,
+          VALID_TASK_PRIORITIES,
+          "task priority"
+        );
+        records = records.filter((env) => env.data.priority === priority);
       }
       if (filter?.project) {
         const needle = filter.project.toLowerCase();
@@ -431,6 +499,12 @@ export class PerryEngine {
       const id = resolveRecordId(input.id);
       if (input.due_at !== undefined && !Number.isFinite(Date.parse(input.due_at))) {
         throw new Error("Invalid due_at timestamp");
+      }
+      if (input.status !== undefined) {
+        assertEnumValue(input.status, VALID_TASK_STATUSES, "task status");
+      }
+      if (input.priority !== undefined) {
+        assertEnumValue(input.priority, VALID_TASK_PRIORITIES, "task priority");
       }
       const existing =
         input.id !== undefined
@@ -503,10 +577,11 @@ export class PerryEngine {
       input: { id?: string } & Omit<LifeLogData, "date"> & { date?: string }
     ): Promise<VaultEventEnvelope<LifeLogData>> => {
       const id = resolveRecordId(input.id);
+      const area = assertEnumValue(input.area, VALID_LIFE_LOG_AREAS, "life log area");
       const profile = await this.profile.get();
       const date = input.date ?? getLocalDateAndTime(new Date(), profile.timezone).localDate;
       const data: LifeLogData = {
-        area: input.area,
+        area,
         date,
         summary: assertNonEmpty(input.summary, "summary"),
         ...(input.value !== undefined ? { value: input.value } : {}),
@@ -524,6 +599,9 @@ export class PerryEngine {
       until?: string;
       area?: LifeLogData["area"];
     }): Promise<LifeTrackerSummary> => {
+      if (opts?.area !== undefined) {
+        assertEnumValue(opts.area, VALID_LIFE_LOG_AREAS, "life log area");
+      }
       const [logs, goals, habits] = await Promise.all([
         this.store.list<LifeLogData>("life_log"),
         this.store.list<GoalData>("goal"),
@@ -552,6 +630,10 @@ export class PerryEngine {
       }
     ): Promise<VaultEventEnvelope<GoalData>> => {
       const id = resolveRecordId(input.id);
+      const area = assertEnumValue(input.area, VALID_GOAL_AREAS, "goal area");
+      if (input.status !== undefined) {
+        assertEnumValue(input.status, VALID_GOAL_STATUSES, "goal status");
+      }
       const existing =
         input.id !== undefined
           ? await this.store.get<GoalData>("goal", id)
@@ -560,7 +642,7 @@ export class PerryEngine {
       const data: GoalData = {
         ...base,
         title: assertNonEmpty(input.title, "title"),
-        area: input.area,
+        area,
         status: input.status ?? base?.status ?? "active",
         ...(input.target_date !== undefined ? { target_date: input.target_date } : {}),
         ...(input.progress !== undefined ? { progress: input.progress } : {}),
@@ -628,8 +710,13 @@ export class PerryEngine {
       limit?: number;
     }): Promise<VaultEventEnvelope<ResearchData>[]> => {
       let records = await this.store.list<ResearchData>("research");
-      if (filter?.status) {
-        records = records.filter((env) => env.data.status === filter.status);
+      if (filter?.status !== undefined) {
+        const status = assertEnumValue(
+          filter.status,
+          VALID_RESEARCH_STATUSES,
+          "research status"
+        );
+        records = records.filter((env) => env.data.status === status);
       }
       return searchRecords(records, filter?.query ?? "", { limit: filter?.limit });
     },
@@ -639,6 +726,9 @@ export class PerryEngine {
       }
     ): Promise<VaultEventEnvelope<ResearchData>> => {
       const id = resolveRecordId(input.id);
+      if (input.status !== undefined) {
+        assertEnumValue(input.status, VALID_RESEARCH_STATUSES, "research status");
+      }
       const existing =
         input.id !== undefined
           ? await this.store.get<ResearchData>("research", id)
@@ -898,13 +988,25 @@ export class PerryEngine {
       platform?: TranscriptPlatform
     ): Promise<TranscriptV1 | null> => {
       const all = await this.store.listTranscripts();
-      return (
-        all.find(
-          (tx) =>
-            tx.session_id === sessionId &&
-            (platform === undefined || tx.source_platform === platform)
-        ) ?? null
+      const matches = all.filter(
+        (tx) =>
+          tx.session_id === sessionId &&
+          (platform === undefined || tx.source_platform === platform)
       );
+      if (matches.length === 0) return null;
+      let latest = matches[0];
+      let latestTs = Date.parse(latest.ended_at ?? latest.started_at);
+      if (!Number.isFinite(latestTs)) latestTs = Number.NEGATIVE_INFINITY;
+      for (let i = 1; i < matches.length; i += 1) {
+        const candidate = matches[i];
+        let candTs = Date.parse(candidate.ended_at ?? candidate.started_at);
+        if (!Number.isFinite(candTs)) candTs = Number.NEGATIVE_INFINITY;
+        if (candTs >= latestTs) {
+          latest = candidate;
+          latestTs = candTs;
+        }
+      }
+      return latest;
     },
   };
 
@@ -1029,6 +1131,7 @@ export class PerryEngine {
       if (!VALID_RITUAL_TYPES.has(input.ritual_type)) {
         throw new Error(`Invalid ritual type: ${String(input.ritual_type)}`);
       }
+      assertEnumValue(input.status, VALID_RITUAL_RUN_STATUSES, "ritual run status");
       if (!ISO_DATE_REGEX.test(input.local_date)) {
         throw new Error("Invalid local_date: expected YYYY-MM-DD");
       }
@@ -1056,7 +1159,10 @@ export class PerryEngine {
       limit?: number;
     }): Promise<VaultEventEnvelope<RitualRunData>[]> => {
       let runs = await this.store.list<RitualRunData>("ritual_run");
-      if (filter?.ritual_type) {
+      if (filter?.ritual_type !== undefined) {
+        if (!VALID_RITUAL_TYPES.has(filter.ritual_type)) {
+          throw new Error(`Invalid ritual type: ${String(filter.ritual_type)}`);
+        }
         runs = runs.filter((env) => env.data.ritual_type === filter.ritual_type);
       }
       if (filter?.local_date) {

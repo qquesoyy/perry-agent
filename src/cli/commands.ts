@@ -32,7 +32,10 @@ import {
   type HostTranscriptRoots,
 } from "../portability/transcripts.js";
 import { sendOsNotification } from "../proactive/notifier.js";
-import { runRitual } from "../proactive/runner.js";
+import {
+  extractRecentSentTimestampsMs,
+  runRitual,
+} from "../proactive/runner.js";
 import { applyLocalSchedules } from "../proactive/scheduler.js";
 import { promptSecretOutOfBand } from "../security/out-of-band.js";
 import {
@@ -83,6 +86,29 @@ const BOOLEAN_FLAGS = new Set([
   "no-push",
   "no-pull",
   "merge",
+  "read-only",
+]);
+
+const VAULT_COMMANDS = new Set([
+  "mcp",
+  "vault",
+  "run_ritual",
+  "briefing",
+  "session_briefing",
+  "profile",
+  "onboarding",
+  "memory",
+  "tasks",
+  "life_tracker",
+  "research",
+  "files_index",
+  "comms_snapshot",
+  "trust",
+  "approvals",
+  "handoff",
+  "transcripts",
+  "notify",
+  "schedule",
 ]);
 
 const OPTIONAL_BOOLEAN_FLAGS = new Set([
@@ -144,7 +170,7 @@ function parseArgs(argv: string[]): ParsedArgs {
 
     const eqIdx = token.indexOf("=");
     const rawFlag = eqIdx === -1 ? token : token.slice(0, eqIdx);
-    if (FORBIDDEN_SECRET_FLAGS.has(rawFlag)) {
+    if (FORBIDDEN_SECRET_FLAGS.has(rawFlag.toLowerCase())) {
       throw new Error(
         `Secrets and passphrases must not be passed as CLI arguments (${rawFlag}). Use env/keychain/unlock-agent or out-of-band prompts.`
       );
@@ -341,11 +367,19 @@ export async function createWorkspaceEngine(opts?: {
         purgeSource: false,
         confirmedPurge: false,
       }),
-    sendNotification: (input) =>
-      sendOsNotification(input.title, input.body, {
+    sendNotification: async (input) => {
+      const now = input.now ?? new Date();
+      const runs = await store.list<RitualRunData>("ritual_run");
+      const recentSentTimestampsMs = extractRecentSentTimestampsMs(
+        runs,
+        now.getTime()
+      );
+      return sendOsNotification(input.title, input.body, {
         schedule: input.schedule,
-        now: input.now,
-      }),
+        now,
+        recentSentTimestampsMs,
+      });
+    },
   });
 
   return { engine, store, trust, keySource: source, workspaceDir };
@@ -371,7 +405,7 @@ Domain commands (--json supported):
   schedule [get|update|record-run|list-runs|apply]
 
 Runtime & admin commands:
-  mcp                              Start stdio JSON-RPC 2.0 MCP server
+  mcp [--read-only]                Start stdio JSON-RPC 2.0 MCP server
   init                             Initialize workspace and platform adapters
   sync                             Commit & sync encrypted vault/ with git
   vault compact                    Compact vault event histories
@@ -520,7 +554,8 @@ export async function runCli(
       const platforms = platformsRaw as PlatformName[] | undefined;
       const shouldInitVault = getBoolFlag(parsed, "init-vault");
       const dryRun = getBoolFlag(parsed, "dry-run");
-      const keychain = runtime?.keychain ?? createPlatformKeychain();
+      const keychain =
+        runtime?.keychain ?? createPlatformKeychain(process.platform, env);
       let keyBuf: Buffer | undefined;
       let generatedKey: string | undefined;
       let keychainAvailable = false;
@@ -729,8 +764,24 @@ export async function runCli(
       }
 
       if (sub === "post_tool_use" || sub === "post") {
-        const rawStdin = await readAllStdin(stdin);
-        const payload = (rawStdin.trim().length > 0 ? JSON.parse(rawStdin) : {}) as HookInput;
+        let payload: HookInput;
+        try {
+          const rawStdin = await readAllStdin(stdin);
+          const parsedPayload: unknown =
+            rawStdin.trim().length > 0 ? JSON.parse(rawStdin) : {};
+          if (
+            parsedPayload === null ||
+            typeof parsedPayload !== "object" ||
+            Array.isArray(parsedPayload)
+          ) {
+            stdout.write(`${JSON.stringify({ recorded: false })}\n`);
+            return 0;
+          }
+          payload = parsedPayload as HookInput;
+        } catch {
+          stdout.write(`${JSON.stringify({ recorded: false })}\n`);
+          return 0;
+        }
         if (!(await isVaultInitialized(workspaceDir))) {
           stdout.write(`${JSON.stringify({ recorded: false })}\n`);
           return 0;
@@ -842,13 +893,13 @@ export async function runCli(
       if (!inPath) throw new Error("Usage: perry import <in.perry> [--merge|--mode restore|merge]");
       const mergeFlag = getBoolFlag(parsed, "merge");
       const modeFlag = getStringFlag(parsed, "mode");
+      if (modeFlag !== undefined && modeFlag !== "restore" && modeFlag !== "merge") {
+        throw new Error(`Invalid import mode "${modeFlag}". Expected restore or merge.`);
+      }
       if (mergeFlag && modeFlag === "restore") {
         throw new Error("Conflicting flags: cannot combine --merge with --mode restore.");
       }
       const modeRaw = mergeFlag ? "merge" : (modeFlag ?? "restore");
-      if (modeRaw !== "restore" && modeRaw !== "merge") {
-        throw new Error(`Invalid import mode "${modeRaw}". Expected restore or merge.`);
-      }
       const { key } = await resolveMasterKey({
         env,
         socketPath: runtime?.socketPath,
@@ -873,6 +924,10 @@ export async function runCli(
       }
     }
 
+    if (!VAULT_COMMANDS.has(canonicalCmd)) {
+      throw new Error(`Unknown command "${cmd}". Run \`perry --help\` for usage.`);
+    }
+
     // Commands below require an unlocked vault key via resolveMasterKey().
     const ctx = await createWorkspaceEngine({
       workspaceDir,
@@ -884,16 +939,17 @@ export async function runCli(
     const { engine, store, trust } = ctx;
 
     if (canonicalCmd === "mcp") {
-      const server = new StdioMcpServer(engine, {
-        input: stdin,
-        output: stdout,
-        error: stderr,
-      });
+      const server = new StdioMcpServer(
+        engine,
+        {
+          input: stdin,
+          output: stdout,
+          error: stderr,
+        },
+        { readOnly: getBoolFlag(parsed, "read-only") }
+      );
       server.start();
-      await new Promise<void>((resolve) => {
-        stdin.once("end", resolve);
-        stdin.once("close", resolve);
-      });
+      await server.waitForClose();
       return 0;
     }
 
@@ -1558,6 +1614,30 @@ export async function runCli(
         const sidecarEnabled = getOptionalBoolFlag(parsed, "sidecar-enabled");
         if (sidecarEnabled !== undefined) {
           patch.sidecar_enabled = sidecarEnabled;
+        }
+        if (
+          Object.hasOwn(patch, "approved_background_connectors") ||
+          Object.hasOwn(patch, "sidecar_enabled")
+        ) {
+          if (!getBoolFlag(parsed, "interactive")) {
+            throw new Error(
+              "Refusing to modify approved_background_connectors or sidecar_enabled without --interactive."
+            );
+          }
+          if (!isTTY && !runtime?.outOfBandConfirmed) {
+            throw new Error(
+              "Refusing `schedule update --interactive` in non-interactive mode (requires TTY or out-of-band confirmation)."
+            );
+          }
+          if (!runtime?.outOfBandConfirmed) {
+            const confirmed = await promptSecretOutOfBand({
+              title: "Confirm background schedule change",
+              label: "Type YES to update approved_background_connectors/sidecar_enabled",
+            });
+            if (confirmed.trim().toUpperCase() !== "YES") {
+              throw new Error("Schedule update aborted: confirmation was not YES.");
+            }
+          }
         }
         emit("schedule", await engine.schedule.update(patch));
         return 0;

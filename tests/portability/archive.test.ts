@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes, scryptSync } from "node:crypto";
-import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -468,6 +468,49 @@ test("archive enforces AAD on KDF header, scrypt bounds, gzip/JSON/schema valida
           mode: "merge",
         }),
       VaultKeyMismatchError
+    );
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("archive export and import reject symlinked vault metadata and directories", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "perry-archive-sym-"));
+  try {
+    const srcVault = path.join(tmp, "src-vault");
+    const dstVault = path.join(tmp, "dst-vault");
+    const outsideDir = path.join(tmp, "outside");
+    const outsideFile = path.join(tmp, "outside.json");
+    const archivePath = path.join(tmp, "valid.perry");
+    const key = parseMasterKey(generateMasterKey());
+    const pass = "sym-pass-12345";
+
+    await mkdir(outsideDir, { recursive: true });
+    await writeFile(outsideFile, "{}");
+
+    const srcStore = new VaultStore(srcVault, key);
+    await srcStore.put("task", "11111111-1111-4111-8111-111111111111", {
+      title: "Safe task",
+      status: "open",
+    });
+    await exportEncryptedArchive(srcVault, key, pass, archivePath);
+
+    // Replace manifest.json with symlink -> export must reject
+    await rm(path.join(srcVault, "manifest.json"));
+    await symlink(outsideFile, path.join(srcVault, "manifest.json"));
+    await assert.rejects(
+      () => exportEncryptedArchive(srcVault, key, pass, path.join(tmp, "bad.perry")),
+      VaultIntegrityError
+    );
+
+    // Symlinked events/task dir in target vault -> import must reject
+    const dstStore = new VaultStore(dstVault, key);
+    await dstStore.ensureInitialized();
+    await mkdir(path.join(dstVault, "events"), { recursive: true });
+    await symlink(outsideDir, path.join(dstVault, "events", "task"));
+    await assert.rejects(
+      () => importEncryptedArchive(archivePath, pass, dstVault, key, { mode: "merge" }),
+      VaultIntegrityError
     );
   } finally {
     await rm(tmp, { recursive: true, force: true });

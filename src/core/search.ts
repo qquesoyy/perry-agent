@@ -29,7 +29,7 @@ export function searchRecords<T>(
   opts?: { limit?: number; sinceMs?: number }
 ): VaultEventEnvelope<T>[] {
   const limit = opts?.limit;
-  if (limit !== undefined && limit <= 0) {
+  if (limit !== undefined && (!Number.isFinite(limit) || limit <= 0)) {
     return [];
   }
   const sinceMs = opts?.sinceMs;

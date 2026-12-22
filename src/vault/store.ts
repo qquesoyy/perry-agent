@@ -1,11 +1,12 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import {
+  lstat,
   mkdir,
   open,
   readdir,
-  readFile,
+  realpath,
   rename,
-  stat,
   unlink,
   type FileHandle,
 } from "node:fs/promises";
@@ -158,9 +159,99 @@ function isEnoent(err: unknown): boolean {
   );
 }
 
-async function readFileOrNull(filePath: string): Promise<Buffer | null> {
+function isErrno(err: unknown, code: string): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === code
+  );
+}
+
+async function assertRealDir(
+  dirPath: string,
+  baseReal?: string
+): Promise<string> {
+  const st = await lstat(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new VaultIntegrityError(`Refusing symlink or non-directory in vault: ${dirPath}`);
+  }
+  const realDir = await realpath(dirPath);
+  if (baseReal !== undefined) {
+    assertInsideDir(baseReal, realDir);
+  }
+  return realDir;
+}
+
+async function ensureSafeSubdir(
+  vaultDir: string,
+  baseDir: string,
+  segments: string[]
+): Promise<string> {
+  const vaultReal = await assertRealDir(vaultDir);
   try {
-    return await readFile(filePath);
+    await mkdir(baseDir);
+  } catch (err) {
+    if (!isErrno(err, "EEXIST")) throw err;
+  }
+  const baseReal = await assertRealDir(baseDir, vaultReal);
+  let current = baseDir;
+  for (const segment of segments) {
+    current = path.join(current, segment);
+    assertInsideDir(baseDir, current);
+    try {
+      await mkdir(current);
+    } catch (err) {
+      if (!isErrno(err, "EEXIST")) throw err;
+    }
+    await assertRealDir(current, baseReal);
+  }
+  return current;
+}
+
+async function readFileNoSymlink(
+  filePath: string,
+  expectedParentReal: string
+): Promise<Buffer> {
+  const st = await lstat(filePath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new VaultIntegrityError(`Refusing symlink or non-regular file in vault: ${filePath}`);
+  }
+  const realFile = await realpath(filePath);
+  if (path.dirname(realFile) !== expectedParentReal) {
+    throw new VaultIntegrityError(`Resolved vault file escapes parent directory: ${filePath}`);
+  }
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fh: FileHandle | undefined;
+  try {
+    try {
+      fh = await open(filePath, openFlags);
+    } catch (err) {
+      if (isErrno(err, "ELOOP")) {
+        throw new VaultIntegrityError(`Refusing symlink in vault: ${filePath}`, {
+          cause: err,
+        });
+      }
+      throw err;
+    }
+    const fstat = await fh.stat();
+    if (!fstat.isFile() || fstat.dev !== st.dev || fstat.ino !== st.ino) {
+      throw new VaultIntegrityError(`Vault file changed during open: ${filePath}`);
+    }
+    return await fh.readFile();
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => {});
+    }
+  }
+}
+
+async function readFileOrNull(
+  filePath: string,
+  expectedParentReal: string
+): Promise<Buffer | null> {
+  try {
+    return await readFileNoSymlink(filePath, expectedParentReal);
   } catch (err) {
     if (isEnoent(err)) return null;
     throw err;
@@ -182,7 +273,7 @@ async function writeFileAtomic(targetPath: string, data: Buffer): Promise<void> 
   const tmpPath = `${targetPath}.tmp.${process.pid}.${rand}`;
   let fh: FileHandle | undefined;
   try {
-    fh = await open(tmpPath, "w", 0o600);
+    fh = await open(tmpPath, "wx", 0o600);
     await fh.writeFile(data);
     await fh.sync();
     await fh.close();
@@ -464,7 +555,10 @@ function reduceRevisions<T>(
     for (const [field, value] of Object.entries(rev.envelope.data)) {
       if (value === undefined || isUnsafeKey(field)) continue;
       const fieldTs =
-        rev.envelope.field_timestamps?.[field] ?? rev.envelope.timestamp_ms;
+        rev.envelope.field_timestamps &&
+        Object.hasOwn(rev.envelope.field_timestamps, field)
+          ? rev.envelope.field_timestamps[field]
+          : rev.envelope.timestamp_ms;
       const prev = mergedMeta.get(field);
       if (
         !prev ||
@@ -571,9 +665,10 @@ export class VaultStore {
       }
     }
 
-    const recordDir = path.join(this.eventsDir, kind, id);
-    assertInsideDir(this.eventsDir, recordDir);
-    await mkdir(recordDir, { recursive: true });
+    const recordDir = await ensureSafeSubdir(this.vaultDir, this.eventsDir, [
+      kind,
+      id,
+    ]);
 
     const filename = makeRevisionFilename(timestampMs);
     const targetPath = path.join(recordDir, filename);
@@ -669,9 +764,10 @@ export class VaultStore {
     assertSafeSegment(sessionId, "sessionId");
     await this.ensureInitialized();
 
-    const sessionDir = path.join(this.transcriptsDir, platform, sessionId);
-    assertInsideDir(this.transcriptsDir, sessionDir);
-    await mkdir(sessionDir, { recursive: true });
+    const sessionDir = await ensureSafeSubdir(this.vaultDir, this.transcriptsDir, [
+      platform,
+      sessionId,
+    ]);
 
     const filename = makeRevisionFilename(this.nextTimestampMs());
     const targetPath = path.join(sessionDir, filename);
@@ -685,8 +781,13 @@ export class VaultStore {
   async listTranscripts(): Promise<TranscriptV1[]> {
     await this.ensureInitialized();
 
+    let transcriptsReal: string;
     let platformEntries;
     try {
+      transcriptsReal = await assertRealDir(
+        this.transcriptsDir,
+        await assertRealDir(this.vaultDir)
+      );
       platformEntries = await readdir(this.transcriptsDir, {
         withFileTypes: true,
       });
@@ -696,7 +797,7 @@ export class VaultStore {
     }
 
     const platforms = platformEntries
-      .filter((entry) => entry.isDirectory())
+      .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
       .map((entry) => entry.name)
       .sort(compareLex);
 
@@ -705,9 +806,10 @@ export class VaultStore {
       assertSafeSegment(platform, "platform");
       const platformDir = path.join(this.transcriptsDir, platform);
       assertInsideDir(this.transcriptsDir, platformDir);
+      const platformReal = await assertRealDir(platformDir, transcriptsReal);
       const sessionEntries = await readdir(platformDir, { withFileTypes: true });
       const sessionIds = sessionEntries
-        .filter((entry) => entry.isDirectory())
+        .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
         .map((entry) => entry.name)
         .sort(compareLex);
 
@@ -715,15 +817,20 @@ export class VaultStore {
         assertSafeSegment(sessionId, "sessionId");
         const sessionDir = path.join(platformDir, sessionId);
         assertInsideDir(this.transcriptsDir, sessionDir);
+        const sessionReal = await assertRealDir(sessionDir, platformReal);
         const fileEntries = await readdir(sessionDir, { withFileTypes: true });
         const files = fileEntries
-          .filter((entry) => entry.isFile() && entry.name.endsWith(".enc"))
+          .filter(
+            (entry) =>
+              (entry.isFile() || entry.isSymbolicLink()) &&
+              entry.name.endsWith(".enc")
+          )
           .map((entry) => entry.name)
           .sort(compareLex);
 
         for (const filename of files) {
           const fullPath = path.join(sessionDir, filename);
-          const raw = await readFile(fullPath);
+          const raw = await readFileNoSymlink(fullPath, sessionReal);
           const aad = `${platform}/${sessionId}|transcript|${filename}|${SCHEMA_VER}`;
           let plaintext: Buffer;
           try {
@@ -754,8 +861,14 @@ export class VaultStore {
 
     for (const kind of RECORD_KINDS) {
       const kindDir = path.join(this.eventsDir, kind);
+      let kindReal: string;
       let idEntries;
       try {
+        const eventsReal = await assertRealDir(
+          this.eventsDir,
+          await assertRealDir(this.vaultDir)
+        );
+        kindReal = await assertRealDir(kindDir, eventsReal);
         idEntries = await readdir(kindDir, { withFileTypes: true });
       } catch (err) {
         if (isEnoent(err)) continue;
@@ -764,7 +877,7 @@ export class VaultStore {
 
       let kindModified = false;
       const ids = idEntries
-        .filter((entry) => entry.isDirectory())
+        .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
         .map((entry) => entry.name)
         .sort(compareLex);
 
@@ -772,6 +885,7 @@ export class VaultStore {
         assertSafeSegment(id, "id");
         const recordDir = path.join(kindDir, id);
         assertInsideDir(this.eventsDir, recordDir);
+        await assertRealDir(recordDir, kindReal);
         const revisions = await this.withConcurrentRetry(() =>
           this.readRecordRevisions<unknown>(kind, id, recordDir)
         );
@@ -814,10 +928,20 @@ export class VaultStore {
     const manifestPath = path.join(this.vaultDir, "manifest.json");
     const keycheckPath = path.join(this.vaultDir, "keycheck.enc");
 
-    const [manifestBytes, keycheckBytes] = await Promise.all([
-      readFileOrNull(manifestPath),
-      readFileOrNull(keycheckPath),
-    ]);
+    let vaultReal: string | null = null;
+    try {
+      vaultReal = await assertRealDir(this.vaultDir);
+    } catch (err) {
+      if (!isEnoent(err)) throw err;
+    }
+
+    const [manifestBytes, keycheckBytes] =
+      vaultReal === null
+        ? [null, null]
+        : await Promise.all([
+            readFileOrNull(manifestPath, vaultReal),
+            readFileOrNull(keycheckPath, vaultReal),
+          ]);
 
     if (manifestBytes !== null && keycheckBytes === null) {
       throw new VaultIntegrityError(
@@ -849,8 +973,20 @@ export class VaultStore {
       );
     }
 
-    await mkdir(this.eventsDir, { recursive: true });
-    await mkdir(this.transcriptsDir, { recursive: true });
+    await mkdir(this.vaultDir, { recursive: true });
+    const initializedVaultReal = await assertRealDir(this.vaultDir);
+    try {
+      await mkdir(this.eventsDir);
+    } catch (err) {
+      if (!isErrno(err, "EEXIST")) throw err;
+    }
+    try {
+      await mkdir(this.transcriptsDir);
+    } catch (err) {
+      if (!isErrno(err, "EEXIST")) throw err;
+    }
+    await assertRealDir(this.eventsDir, initializedVaultReal);
+    await assertRealDir(this.transcriptsDir, initializedVaultReal);
 
     const manifest: VaultManifest = {
       schema_ver: SCHEMA_VER,
@@ -898,8 +1034,13 @@ export class VaultStore {
     let dirStat;
     let fileEntries;
     try {
+      const eventsReal = await assertRealDir(
+        this.eventsDir,
+        await assertRealDir(this.vaultDir)
+      );
+      await assertRealDir(recordDir, eventsReal);
       [dirStat, fileEntries] = await Promise.all([
-        stat(recordDir, { bigint: true }),
+        lstat(recordDir, { bigint: true }),
         readdir(recordDir, { withFileTypes: true }),
       ]);
     } catch (err) {
@@ -908,7 +1049,11 @@ export class VaultStore {
     }
 
     const files = fileEntries
-      .filter((entry) => entry.isFile() && entry.name.endsWith(".enc"))
+      .filter(
+        (entry) =>
+          (entry.isFile() || entry.isSymbolicLink()) &&
+          entry.name.endsWith(".enc")
+      )
       .map((entry) => entry.name)
       .sort(compareLex);
 
@@ -917,7 +1062,12 @@ export class VaultStore {
       STAT_CONCURRENCY,
       async (file) => {
         try {
-          const st = await stat(path.join(recordDir, file), { bigint: true });
+          const st = await lstat(path.join(recordDir, file), { bigint: true });
+          if (st.isSymbolicLink() || !st.isFile()) {
+            throw new VaultIntegrityError(
+              `Refusing symlink or non-regular file in vault: ${path.join(recordDir, file)}`
+            );
+          }
           return `${file}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
         } catch (err) {
           if (isEnoent(err)) {
@@ -949,8 +1099,13 @@ export class VaultStore {
     let kindStat;
     let idEntries;
     try {
+      const eventsReal = await assertRealDir(
+        this.eventsDir,
+        await assertRealDir(this.vaultDir)
+      );
+      await assertRealDir(kindDir, eventsReal);
       [kindStat, idEntries] = await Promise.all([
-        stat(kindDir, { bigint: true }),
+        lstat(kindDir, { bigint: true }),
         readdir(kindDir, { withFileTypes: true }),
       ]);
     } catch (err) {
@@ -959,7 +1114,7 @@ export class VaultStore {
     }
 
     const ids = idEntries
-      .filter((entry) => entry.isDirectory())
+      .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
       .map((entry) => entry.name)
       .sort(compareLex);
 
@@ -1057,13 +1212,22 @@ export class VaultStore {
   ): Promise<RevisionEntry<T>[]> {
     let entries;
     try {
+      const eventsReal = await assertRealDir(
+        this.eventsDir,
+        await assertRealDir(this.vaultDir)
+      );
+      await assertRealDir(recordDir, eventsReal);
       entries = await readdir(recordDir, { withFileTypes: true });
     } catch (err) {
       if (isEnoent(err)) return [];
       throw err;
     }
     const files = entries
-      .filter((entry) => entry.isFile() && entry.name.endsWith(".enc"))
+      .filter(
+        (entry) =>
+          (entry.isFile() || entry.isSymbolicLink()) &&
+          entry.name.endsWith(".enc")
+      )
       .map((entry) => entry.name)
       .sort(compareLex);
     return this.readSpecificRevisions<T>(kind, id, recordDir, files);
@@ -1075,12 +1239,17 @@ export class VaultStore {
     recordDir: string,
     files: string[]
   ): Promise<RevisionEntry<T>[]> {
+    const eventsReal = await assertRealDir(
+      this.eventsDir,
+      await assertRealDir(this.vaultDir)
+    );
+    const recordReal = await assertRealDir(recordDir, eventsReal);
     const revisions: RevisionEntry<T>[] = [];
     for (const filename of files) {
       const fullPath = path.join(recordDir, filename);
       let raw: Buffer;
       try {
-        raw = await readFile(fullPath);
+        raw = await readFileNoSymlink(fullPath, recordReal);
       } catch (err) {
         if (isEnoent(err)) {
           throw new ConcurrentModificationError();

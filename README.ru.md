@@ -86,7 +86,7 @@ perry unlock --ttl-hours 8
 | `perry schedule apply [--dry-run]` | Применение синхронизированного расписания и тихих часов к планировщику ОС / sidecar |
 | `perry upgrade [--dry-run]` | Обновление вендоренного `.perry/bin/perry.mjs`, правил и скиллов (`vault/` не трогается) |
 | `perry uninstall [--delete-vault]` | Удаление только адаптеров, MCP-записей, скиллов и маркерных блоков (`vault/` сохраняется по умолчанию) |
-| `perry vault compact [--min-revisions <n>]` | Компактификация длинных историй ревизий (>20 ревизий на запись по умолчанию) |
+| `perry vault compact [--min-revisions <n>]` | Компактификация длинных историй ревизий (>= 20 ревизий на запись по умолчанию) |
 | `perry export <out.perry>` / `perry import <in.perry> [--merge]` | Экспорт/импорт зашифрованного архива `PERRY1` через out-of-band запрос пароля |
 | `perry transcripts sync --scope perry-only` | Архивация личных чатов без затрагивания рабочих репозиториев |
 | `perry transcripts archive --purge-source` | Архивация `perry-only` сессий и очистка исходных логов хоста с явным подтверждением |

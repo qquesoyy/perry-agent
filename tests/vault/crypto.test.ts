@@ -104,3 +104,38 @@ test("passphrase wrap works with default scrypt params and authenticates header"
   const tampered = Buffer.concat([modifiedLenBuf, modifiedHeaderBuf, wrapped.subarray(4 + headerLen)]);
   assert.throws(() => unwrapKeyWithPassphrase(tampered, "default-scrypt-passphrase"));
 });
+
+test("wrap/unwrap reject oversized headers, bad envelope version/length, weak N, and excessive scrypt cost", () => {
+  const dek = parseMasterKey(generateMasterKey());
+
+  // Oversized headerLen (> 16 KiB) rejected before scrypt
+  const oversized = Buffer.alloc(64);
+  oversized.writeUInt32BE(32 * 1024, 0);
+  assert.throws(() => unwrapKeyWithPassphrase(oversized, "pass"), /header/i);
+
+  // Weak N < 16384 rejected
+  assert.throws(() => wrapKeyWithPassphrase(dek, "pass", { N: 1024, r: 8, p: 1 }));
+  // Excessive memory/work cost rejected
+  assert.throws(() => wrapKeyWithPassphrase(dek, "pass", { N: 262144, r: 16, p: 1 }));
+  assert.throws(() => wrapKeyWithPassphrase(dek, "pass", { N: 262144, r: 8, p: 4 }));
+
+  // Valid header with truncated envelope or bad envelope version rejected before scrypt
+  const validHdr = Buffer.from(
+    JSON.stringify({
+      v: 1,
+      kdf: "scrypt",
+      N: 16384,
+      r: 8,
+      p: 1,
+      salt: Buffer.alloc(32, 1).toString("base64url"),
+    }),
+    "utf8"
+  );
+  const lenBuf = Buffer.allocUnsafe(4);
+  lenBuf.writeUInt32BE(validHdr.length, 0);
+  const truncatedEnv = Buffer.concat([lenBuf, validHdr, Buffer.from([1, 2, 3])]);
+  assert.throws(() => unwrapKeyWithPassphrase(truncatedEnv, "pass"), /truncated/i);
+
+  const badEnvVer = Buffer.concat([lenBuf, validHdr, Buffer.from([2]), Buffer.alloc(40)]);
+  assert.throws(() => unwrapKeyWithPassphrase(badEnvVer, "pass"), /version/i);
+});

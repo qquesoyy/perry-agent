@@ -5,6 +5,7 @@ import path from "node:path";
 import { KEY_PREFIX, parseMasterKey } from "./crypto.js";
 
 const DEFAULT_TTL_MS = 8 * 60 * 60 * 1000;
+const MAX_TTL_MS = 2_147_483_647;
 const REQUEST_TIMEOUT_MS = 500;
 const PROBE_TIMEOUT_MS = 200;
 const MAX_REQUEST_BYTES = 64;
@@ -105,6 +106,12 @@ export async function startUnlockAgent(
     keyBuf.fill(0);
     throw new Error("Unlock agent TTL must be a positive finite number of milliseconds");
   }
+  if (ttlMs > MAX_TTL_MS) {
+    keyBuf.fill(0);
+    throw new Error(
+      `Unlock agent TTL exceeds maximum supported timer delay (${MAX_TTL_MS} ms)`
+    );
+  }
 
   const socketPath = opts?.socketPath ?? defaultUnlockSocketPath();
   try {
@@ -171,30 +178,33 @@ export async function startUnlockAgent(
   const close = (): Promise<void> => {
     if (closePromise !== null) return closePromise;
     closePromise = (async () => {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (keyBuf !== null) {
-        keyBuf.fill(0);
-        keyBuf = null;
-      }
-      for (const client of clients) {
-        client.destroy();
-      }
-      clients.clear();
-      if (didListen) {
-        didListen = false;
-        await new Promise<void>((resolve) => {
-          server.close(() => resolve());
-        });
-        if (!isNamedPipe(socketPath)) {
-          await unlink(socketPath).catch((err: unknown) => {
-            if (!isErrno(err, "ENOENT")) throw err;
-          });
+      try {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
         }
+        if (keyBuf !== null) {
+          keyBuf.fill(0);
+          keyBuf = null;
+        }
+        for (const client of clients) {
+          client.destroy();
+        }
+        clients.clear();
+        if (didListen) {
+          didListen = false;
+          await new Promise<void>((resolve) => {
+            server.close(() => resolve());
+          });
+          if (!isNamedPipe(socketPath)) {
+            await unlink(socketPath).catch((err: unknown) => {
+              if (!isErrno(err, "ENOENT")) throw err;
+            });
+          }
+        }
+      } finally {
+        opts?.onClose?.();
       }
-      opts?.onClose?.();
     })();
     return closePromise;
   };
@@ -219,7 +229,7 @@ export async function startUnlockAgent(
   }
 
   timer = setTimeout(() => {
-    void close();
+    void close().catch(() => {});
   }, ttlMs);
   timer.unref();
 

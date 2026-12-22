@@ -8,6 +8,7 @@ import {
   readFile,
   rm,
   stat,
+  symlink,
   writeFile,
   mkdir,
 } from "node:fs/promises";
@@ -1071,5 +1072,100 @@ test("validates VaultStore constructor, compact minRevisions, and listTranscript
     assert.deepEqual(await store.listTranscripts(), []);
   } finally {
     await rm(vaultDir, { recursive: true, force: true });
+  }
+});
+
+test("VaultStore rejects symlinks in vault, uses Object.hasOwn for field_timestamps, and searchRecords handles NaN limit", async () => {
+  const root = await makeTempVaultDir();
+  const vaultDir = path.join(root, "vault");
+  const outsideFile = path.join(root, "outside.enc");
+  const outsideDir = path.join(root, "outside-dir");
+  try {
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+    await store.ensureInitialized();
+    await writeFile(outsideFile, Buffer.from("outside"));
+    await mkdir(outsideDir, { recursive: true });
+
+    // Symlinked .enc file inside events/<kind>/<id>/ must be rejected
+    const recDir = path.join(vaultDir, "events", "task", "sym-task");
+    await mkdir(recDir, { recursive: true });
+    await symlink(outsideFile, path.join(recDir, "1700000000000-deadbeef.enc"));
+    await assert.rejects(() => store.list("task"), VaultIntegrityError);
+    await assert.rejects(() => store.get("task", "sym-task"), VaultIntegrityError);
+    await rm(recDir, { recursive: true, force: true });
+
+    // Symlinked record directory inside events/<kind>/ must be rejected on read and write
+    await symlink(outsideDir, recDir);
+    await assert.rejects(() => store.list("task"), VaultIntegrityError);
+    await assert.rejects(
+      () => store.put("task", "sym-task", { title: "escape", status: "open" }),
+      VaultIntegrityError
+    );
+    await rm(recDir);
+
+    // Symlinked transcript directory must be rejected
+    const txPlatDir = path.join(vaultDir, "transcripts", "claude");
+    await mkdir(txPlatDir, { recursive: true });
+    const txSymDir = path.join(txPlatDir, "sym-session");
+    await symlink(outsideDir, txSymDir);
+    await assert.rejects(() => store.listTranscripts(), VaultIntegrityError);
+    await assert.rejects(
+      () =>
+        store.putTranscriptChunk("claude", "sym-session", {
+          schema_ver: 1,
+          source_platform: "claude",
+          session_id: "sym-session",
+          started_at: "2026-12-22T00:00:00Z",
+          messages: [],
+          digest: "d",
+        }),
+      VaultIntegrityError
+    );
+    await rm(txSymDir);
+
+    // Object.hasOwn protects field_timestamps lookup against prototype keys like toString
+    const pId = "proto-profile";
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000001000-00000001.enc", {
+      id: pId,
+      kind: "profile",
+      timestamp_ms: 1000,
+      schema_ver: SCHEMA_VER,
+      merge_fields: true,
+      field_timestamps: { timezone: 1000 },
+      data: { timezone: "UTC", toString: "v1" },
+    });
+    await writeRawEventFile<ProfileData>(vaultDir, key, "0000000002000-00000002.enc", {
+      id: pId,
+      kind: "profile",
+      timestamp_ms: 2000,
+      schema_ver: SCHEMA_VER,
+      merge_fields: true,
+      field_timestamps: { timezone: 2000 },
+      data: { toString: "v2" },
+    });
+    const mergedProto = await store.get<ProfileData>("profile", pId);
+    assert.equal(mergedProto?.data.toString, "v2");
+    assert.equal(mergedProto?.field_timestamps?.toString, 2000);
+
+    // searchRecords returns [] for NaN limit
+    assert.deepEqual(
+      searchRecords(
+        [
+          {
+            id: "r1",
+            kind: "task",
+            timestamp_ms: 1000,
+            schema_ver: 1,
+            data: { title: "Match", status: "open" },
+          },
+        ],
+        "match",
+        { limit: Number.NaN }
+      ),
+      []
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

@@ -13,7 +13,6 @@ import {
   getPlatformPaths,
   isEnoent,
   loadCoreRule,
-  pathExists,
   readTextOrNull,
   resolveDefaultAssetsDir,
   resolvePerryMcpCommand,

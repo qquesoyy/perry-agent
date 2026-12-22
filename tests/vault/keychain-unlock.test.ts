@@ -343,13 +343,43 @@ test("unlock agent validates parent directory permissions and ignores relative X
   }
 });
 
-test("splitCommandArgs preserves unquoted Windows backslashes on win32", () => {
+test("splitCommandArgs preserves unquoted and quoted Windows backslashes on win32", () => {
   assert.deepEqual(splitCommandArgs("C:\\Tools\\get-key.cmd --flag", "win32"), [
     "C:\\Tools\\get-key.cmd",
+    "--flag",
+  ]);
+  assert.deepEqual(splitCommandArgs('"C:\\Program Files\\Perry\\key.cmd" --flag', "win32"), [
+    "C:\\Program Files\\Perry\\key.cmd",
     "--flag",
   ]);
   assert.deepEqual(splitCommandArgs("/usr/bin/tool foo\\ bar", "linux"), [
     "/usr/bin/tool",
     "foo bar",
   ]);
+});
+
+test("createPlatformKeychain honors passed env and startUnlockAgent enforces max TTL", async () => {
+  const dir = await makeTempDir("perry-keychain-env-");
+  try {
+    const fakeBinDir = path.join(dir, "bin");
+    await mkdir(fakeBinDir, { recursive: true });
+    const fakeTool = path.join(fakeBinDir, "secret-tool");
+    await writeFile(fakeTool, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    const linuxWithCustomPath = createPlatformKeychain("linux", { PATH: fakeBinDir });
+    assert.equal(await linuxWithCustomPath.isAvailable(), true);
+    const linuxWithEmptyPath = createPlatformKeychain("linux", { PATH: "" });
+    assert.equal(await linuxWithEmptyPath.isAvailable(), false);
+
+    await assert.rejects(
+      () =>
+        startUnlockAgent(generateMasterKey(), {
+          socketPath: path.join(dir, "unlock.sock"),
+          ttlMs: 2_147_483_648,
+        }),
+      /maximum/i
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

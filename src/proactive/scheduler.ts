@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { access, mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises";
+import { access, lstat, mkdir, open, readdir, rename, unlink, type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -67,6 +67,10 @@ function assertSafePerryBin(perryBin: string): string {
   return perryBin;
 }
 
+function isJsScriptPath(bin: string): boolean {
+  return /\.(mjs|cjs|js)$/i.test(bin);
+}
+
 function isAbsolutePerryBin(bin: string, platform: NodeJS.Platform): boolean {
   if (platform === "win32") {
     return /^[A-Za-z]:[\\/]/.test(bin) || /^\\\\/.test(bin);
@@ -93,9 +97,17 @@ async function resolveDefaultPerryBin(platform: NodeJS.Platform): Promise<string
     if (
       argv1 &&
       isAbsolutePerryBin(argv1, platform) &&
-      /^(perry|index)\.(mjs|js|ts)$/i.test(path.basename(argv1))
+      /^(perry|index)\.(mjs|cjs|js)$/i.test(path.basename(argv1))
     ) {
-      return argv1;
+      if (platform === "win32" || isJsScriptPath(argv1)) {
+        return argv1;
+      }
+      try {
+        await access(argv1, constants.X_OK);
+        return argv1;
+      } catch {
+        // Fall through to default binary path.
+      }
     }
   }
   return platform === "win32"
@@ -202,6 +214,10 @@ export function generateLaunchdPlist(
     calendarLines.push(`    <key>Minute</key>`, `    <integer>0</integer>`);
   }
 
+  const programArgs = isJsScriptPath(bin)
+    ? [assertSafePerryBin(process.execPath), bin, "run-ritual", canonical]
+    : [bin, "run-ritual", canonical];
+
   return [
     `<?xml version="1.0" encoding="UTF-8"?>`,
     `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">`,
@@ -211,9 +227,7 @@ export function generateLaunchdPlist(
     `  <string>io.perry-agent.${escapeXml(canonical)}</string>`,
     `  <key>ProgramArguments</key>`,
     `  <array>`,
-    `    <string>${escapeXml(bin)}</string>`,
-    `    <string>run-ritual</string>`,
-    `    <string>${escapeXml(canonical)}</string>`,
+    ...programArgs.map((arg) => `    <string>${escapeXml(arg)}</string>`),
     `  </array>`,
     `  <key>StartCalendarInterval</key>`,
     `  <dict>`,
@@ -247,13 +261,17 @@ export function generateSystemdUnits(
     onCalendar = "hourly";
   }
 
+  const execStartCmd = isJsScriptPath(bin)
+    ? `"${escapeSystemdArg(assertSafePerryBin(process.execPath))}" "${escapeSystemdArg(bin)}"`
+    : `"${escapeSystemdArg(bin)}"`;
+
   const service = [
     "[Unit]",
     `Description=Perry Agent ${canonical} ritual`,
     "",
     "[Service]",
     "Type=oneshot",
-    `ExecStart="${escapeSystemdArg(bin)}" run-ritual ${canonical}`,
+    `ExecStart=${execStartCmd} run-ritual ${canonical}`,
     "",
   ].join("\n");
 
@@ -285,13 +303,21 @@ export function generateWindowsSchtasksArgs(
   }
   const spec = resolveRitualTime(canonical, schedule);
 
+  const execPath = isJsScriptPath(bin) ? assertSafePerryBin(process.execPath) : null;
+  if (execPath && execPath.includes('"')) {
+    throw new Error("Invalid process.execPath for Windows schtasks: double quotes are forbidden");
+  }
+  const taskRun = execPath
+    ? `"${execPath}" "${bin}" run-ritual ${canonical}`
+    : `"${bin}" run-ritual ${canonical}`;
+
   const base = [
     "/Create",
     "/F",
     "/TN",
     `PerryAgent\\${canonical}`,
     "/TR",
-    `"${bin}" run-ritual ${canonical}`,
+    taskRun,
   ];
 
   if (spec.kind === "daily") {
@@ -330,10 +356,10 @@ export function generateAntigravitySidecar(
       ? " Follow the silence rule: if there are zero due/overdue tasks and zero pending approvals, stay silent and do not notify."
       : "";
   const prompt = [
-    `Run the Perry "${canonical}" ritual.`,
+    `Run the Perry "${canonical}" ritual using read-only MCP access (perry mcp --read-only).`,
     `First check perry_schedule (list_runs) for today's local date in ${tz} to avoid duplicate runs.`,
     `${quietRule}${silenceRule}`,
-    "Use read-only tools only, produce a concise mobile-first summary, and record completion via perry_schedule (record_run).",
+    "Use read-only tools only, produce a concise mobile-first summary, and never write to perry_schedule, perry_approvals, or perry_memory; ritual run recording is handled out-of-band by perry run-ritual.",
   ].join(" ");
 
   return {
@@ -487,4 +513,105 @@ export async function applyLocalSchedules(
   }
 
   return { applied };
+}
+
+function isEnoentErr(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "ENOENT"
+  );
+}
+
+const LAUNCHD_PLIST_RE = /^io\.perry-agent\.[A-Za-z0-9_-]+\.plist$/;
+const SYSTEMD_UNIT_RE = /^perry-agent-[A-Za-z0-9_-]+\.(service|timer)$/;
+const SCHTASKS_SPEC_RE = /^perry-agent-([A-Za-z0-9_-]+)\.schtasks\.json$/;
+
+export async function removeLocalSchedules(opts: {
+  platform: NodeJS.Platform;
+  homeDir?: string;
+  dryRun?: boolean;
+}): Promise<{ removed: string[] }> {
+  const { platform } = opts;
+  if (platform !== "darwin" && platform !== "linux" && platform !== "win32") {
+    return { removed: [] };
+  }
+
+  const root = opts.homeDir ? path.resolve(opts.homeDir) : os.homedir();
+  const isRealHome = path.resolve(root) === path.resolve(os.homedir());
+  const runOsCommands = !opts.dryRun && platform === process.platform && isRealHome;
+  const removed: string[] = [];
+
+  const targetDir =
+    platform === "darwin"
+      ? path.join(root, "Library", "LaunchAgents")
+      : platform === "linux"
+        ? path.join(root, ".config", "systemd", "user")
+        : path.join(root, ".perry-agent", "schedules");
+
+  let entries;
+  try {
+    entries = await readdir(targetDir, { withFileTypes: true });
+  } catch (err) {
+    if (isEnoentErr(err)) return { removed };
+    throw err;
+  }
+
+  const matchedNames = entries
+    .map((entry) => entry.name)
+    .filter((name) =>
+      platform === "darwin"
+        ? LAUNCHD_PLIST_RE.test(name)
+        : platform === "linux"
+          ? SYSTEMD_UNIT_RE.test(name)
+          : SCHTASKS_SPEC_RE.test(name)
+    )
+    .sort();
+
+  for (const name of matchedNames) {
+    const filePath = path.join(targetDir, name);
+    assertInsideDir(targetDir, filePath);
+    let st;
+    try {
+      st = await lstat(filePath);
+    } catch (err) {
+      if (isEnoentErr(err)) continue;
+      throw err;
+    }
+    if (!st.isFile() || st.isSymbolicLink()) continue;
+
+    if (runOsCommands) {
+      if (platform === "darwin") {
+        await execFileAsync("launchctl", ["unload", filePath]).catch(() => {});
+      } else if (platform === "linux" && name.endsWith(".timer")) {
+        await execFileAsync("systemctl", ["--user", "disable", "--now", name]).catch(
+          () => {}
+        );
+      } else if (platform === "win32") {
+        const match = SCHTASKS_SPEC_RE.exec(name);
+        if (match) {
+          await execFileAsync("schtasks", [
+            "/Delete",
+            "/F",
+            "/TN",
+            `PerryAgent\\${match[1]}`,
+          ]).catch(() => {});
+        }
+      }
+    }
+
+    if (!opts.dryRun) {
+      await unlink(filePath).catch((err) => {
+        if (!isEnoentErr(err)) throw err;
+      });
+    }
+    removed.push(filePath);
+  }
+
+  if (runOsCommands && platform === "linux" && removed.length > 0) {
+    await execFileAsync("systemctl", ["--user", "daemon-reload"]).catch(() => {});
+  }
+
+  return { removed };
 }

@@ -38,7 +38,7 @@ async function execGitText(repoDir: string, args: string[]): Promise<string> {
 }
 
 function isForbiddenFilename(filePath: string): boolean {
-  const base = path.posix.basename(filePath);
+  const base = path.posix.basename(filePath).toLowerCase();
   return base === ".env" || base.startsWith(".env.") || base.endsWith(".key");
 }
 
@@ -57,7 +57,7 @@ export async function assertNoSecretLeaks(repoDir: string): Promise<void> {
     "--cached",
     "--name-only",
     "-z",
-    "--diff-filter=ACMR",
+    "--diff-filter=ACMRT",
   ]);
   const stagedFiles = rawList.split("\0").filter((entry) => entry.length > 0);
 
@@ -65,7 +65,12 @@ export async function assertNoSecretLeaks(repoDir: string): Promise<void> {
     if (isForbiddenFilename(filePath)) {
       throw new Error(`Refusing to commit forbidden secret file: ${filePath}`);
     }
-    const blob = await execGitBuffer(repoDir, ["show", `:${filePath}`]);
+    if (SECRET_TOKEN_REGEX.test(filePath)) {
+      throw new Error(
+        "Refusing to commit staged path matching perry_v1_* secret token pattern"
+      );
+    }
+    const blob = await execGitBuffer(repoDir, ["show", `:0:${filePath}`]);
     if (SECRET_TOKEN_REGEX.test(blob.toString("latin1"))) {
       throw new Error(
         `Refusing to commit secret token matching perry_v1_* in staged file: ${filePath}`

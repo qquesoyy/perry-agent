@@ -20,6 +20,7 @@ import {
   detectInstalledPlatforms,
   FENCE_END,
   FENCE_START,
+  quoteShellArg,
 } from "../../src/adapters/detect.js";
 import {
   installAntigravity,
@@ -660,24 +661,44 @@ test("CLI supports doctor --json, domain aliases, trust safety, secret rejection
     const badEngine = await captureCli(["run-ritual", "morning", "--engine", "bogus"]);
     assert.notEqual(badEngine.exitCode, 0);
 
-    // schedule update --sidecar-enabled false and schedule record-run --fallback-used false
-    const schedEnable = await captureCli([
+    // schedule update --sidecar-enabled / --approved-background-connectors require --interactive + TTY/OOB
+    const schedDeniedNoFlag = await captureCli([
       "schedule",
       "update",
       "--sidecar-enabled",
       "true",
       "--json",
     ]);
+    assert.notEqual(schedDeniedNoFlag.exitCode, 0);
+    assert.match(schedDeniedNoFlag.stderr, /--interactive/i);
+
+    const schedDeniedNonTty = await captureCli(
+      ["schedule", "update", "--sidecar-enabled", "true", "--interactive", "--json"],
+      { isTTY: false }
+    );
+    assert.notEqual(schedDeniedNonTty.exitCode, 0);
+    assert.match(schedDeniedNonTty.stderr, /interactive|TTY|out-of-band/i);
+
+    const schedConnectorsDenied = await captureCli([
+      "schedule",
+      "update",
+      "--data",
+      JSON.stringify({ approved_background_connectors: ["calendar_list_events"] }),
+      "--json",
+    ]);
+    assert.notEqual(schedConnectorsDenied.exitCode, 0);
+
+    const schedEnable = await captureCli(
+      ["schedule", "update", "--sidecar-enabled", "true", "--interactive", "--json"],
+      { outOfBandConfirmed: true }
+    );
     assert.equal(schedEnable.exitCode, 0, schedEnable.stderr);
     assert.equal(JSON.parse(schedEnable.stdout).sidecar_enabled, true);
 
-    const schedDisable = await captureCli([
-      "schedule",
-      "update",
-      "--sidecar-enabled",
-      "false",
-      "--json",
-    ]);
+    const schedDisable = await captureCli(
+      ["schedule", "update", "--sidecar-enabled", "false", "--interactive", "--json"],
+      { outOfBandConfirmed: true }
+    );
     assert.equal(schedDisable.exitCode, 0, schedDisable.stderr);
     assert.equal(JSON.parse(schedDisable.stdout).sidecar_enabled, false);
 
@@ -1196,6 +1217,15 @@ test("guard hooks pass --workspace, never create vault/ in foreign cwd, and fail
     );
     assert.equal(lockedRes.exitCode, 0, lockedRes.stderr);
     assert.equal(JSON.parse(lockedRes.stdout).hookSpecificOutput.permissionDecision, "ask");
+
+    // Malformed JSON in hook post-tool-use exits 0 with { recorded: false }
+    const badPostRes = await runHook(
+      ["hook", "post-tool-use", "--platform", "claude", "--workspace", workspaceDir],
+      "{malformed-json",
+      { PERRY_VAULT_KEY: keyStr }
+    );
+    assert.equal(badPostRes.exitCode, 0, badPostRes.stderr);
+    assert.deepEqual(JSON.parse(badPostRes.stdout), { recorded: false });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1285,6 +1315,146 @@ test("runInit throws without key, init --init-vault never drops key on adapter f
       await readFile(path.join(homeDir, ".claude.json"), "utf8")
     );
     assert.deepEqual(afterUninstall.mcpServers ?? {}, {});
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI hardens secret flags, unknown commands, import --merge --mode, mcp --read-only, win32 quoting, and runUninstall schedules", async () => {
+  // quoteShellArg win32 rejects expansion/injection characters
+  for (const unsafe of ["a%PATH%b", "a!VAR!b", "a$HOME", "a`id`", 'a"b', "a\nb", "a\rb", "a\0b"]) {
+    assert.throws(() => quoteShellArg(unsafe, "win32"));
+  }
+  assert.equal(quoteShellArg("C:\\Program Files\\perry.exe", "win32"), '"C:\\Program Files\\perry.exe"');
+
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-cli-hardening-"));
+  try {
+    const workspaceDir = path.join(root, "ws");
+    const homeDir = path.join(root, "home");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(homeDir, { recursive: true });
+
+    let keychainQueried = false;
+    const spyKeychain = {
+      isAvailable: async () => {
+        keychainQueried = true;
+        return false;
+      },
+      get: async () => {
+        keychainQueried = true;
+        return null;
+      },
+      set: async () => {},
+      delete: async () => {},
+    };
+
+    const runWith = async (
+      args: string[],
+      extraEnv: Record<string, string | undefined>,
+      stdinText = ""
+    ) => {
+      const stdoutBuf: string[] = [];
+      const stderrBuf: string[] = [];
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.on("data", (c) => stdoutBuf.push(String(c)));
+      stderr.on("data", (c) => stderrBuf.push(String(c)));
+      const stdin = new PassThrough();
+      stdin.end(stdinText);
+      const exitCode = await runCli(args, {
+        env: { PERRY_AGENT_HOME: workspaceDir, ...extraEnv },
+        cwd: workspaceDir,
+        homeDir,
+        stdin,
+        stdout,
+        stderr,
+        isTTY: false,
+        keychain: spyKeychain,
+      });
+      return { exitCode, stdout: stdoutBuf.join(""), stderr: stderrBuf.join("") };
+    };
+
+    // Uppercase secret flag rejected
+    const upperSecret = await runWith(["briefing", "--KEY", "secret"], {});
+    assert.notEqual(upperSecret.exitCode, 0);
+    assert.match(upperSecret.stderr, /CLI arguments/i);
+
+    // Unknown command fails BEFORE resolving master key / querying keychain
+    const unknownRes = await runWith(["nonexistent-cmd"], {});
+    assert.notEqual(unknownRes.exitCode, 0);
+    assert.match(unknownRes.stderr, /Unknown command/i);
+    assert.equal(keychainQueried, false);
+
+    // import --merge --mode bogus rejected
+    const badMode = await runWith(["import", "dummy.perry", "--merge", "--mode", "bogus"], {});
+    assert.notEqual(badMode.exitCode, 0);
+    assert.match(badMode.stderr, /Invalid import mode/i);
+
+    // perry mcp --read-only rejects mutating calls over stdio
+    const keyStr = generateMasterKey();
+    const mcpRes = await runWith(
+      ["mcp", "--read-only"],
+      { PERRY_VAULT_KEY: keyStr },
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "perry_tasks",
+          arguments: { action: "upsert", title: "Blocked" },
+        },
+      }) + "\n"
+    );
+    assert.equal(mcpRes.exitCode, 0, mcpRes.stderr);
+    const rpcLine = mcpRes.stdout.trim().split("\n").filter(Boolean)[0];
+    assert.ok(rpcLine);
+    assert.equal(JSON.parse(rpcLine).result.isError, true);
+
+    // perry notify respects hourly rate limit from recent ritual_run records
+    const store = new VaultStore(path.join(workspaceDir, "vault"), parseMasterKey(keyStr));
+    await store.put("schedule", "default", {
+      timezone: "UTC",
+      morning_time: "08:30",
+      evening_time: "20:30",
+      weekly_day: 0,
+      weekly_time: "18:00",
+      quiet_hours_start: "00:00",
+      quiet_hours_end: "00:00",
+      max_notifications_per_hour: 1,
+      enabled_rituals: ["morning"],
+      approved_background_connectors: [],
+      sidecar_enabled: false,
+    });
+    await store.put("ritual_run", "recent-1", {
+      ritual_type: "morning",
+      local_date: new Date().toISOString().slice(0, 10),
+      status: "completed",
+      delivered_via: "os_notification",
+      ran_at: new Date().toISOString(),
+    });
+    const notifyRes = await runWith(
+      ["notify", "--title", "Test", "--body", "Rate limited", "--json"],
+      { PERRY_VAULT_KEY: keyStr }
+    );
+    assert.equal(notifyRes.exitCode, 0, notifyRes.stderr);
+    assert.deepEqual(JSON.parse(notifyRes.stdout), {
+      sent: false,
+      reason: "rate_limited",
+    });
+
+    // runUninstall removes OS schedule artifact on current platform
+    const schedPath =
+      process.platform === "darwin"
+        ? path.join(homeDir, "Library", "LaunchAgents", "io.perry-agent.morning.plist")
+        : process.platform === "linux"
+          ? path.join(homeDir, ".config", "systemd", "user", "perry-agent-morning.timer")
+          : path.join(homeDir, ".perry-agent", "schedules", "perry-agent-morning.schtasks.json");
+    await mkdir(path.dirname(schedPath), { recursive: true });
+    await writeFile(schedPath, "placeholder", "utf8");
+
+    const uninstallRes = await runUninstall({ homeDir, workspaceDir });
+    assert.ok(uninstallRes.removed.includes(schedPath));
+    assert.equal(await exists(schedPath), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

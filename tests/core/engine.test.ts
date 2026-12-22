@@ -770,3 +770,74 @@ test("transcripts.search handles non-positive/NaN limit and get_digest returns n
     assert.equal(await engine.transcripts.get_digest("does-not-exist"), null);
   });
 });
+
+test("engine validates enum fields at runtime and get_digest returns latest chunk", async () => {
+  await withTempEngine(async ({ store, engine }) => {
+    await assert.rejects(() =>
+      engine.tasks.upsert({ title: "Bad status", status: "bogus" as never })
+    );
+    await assert.rejects(() =>
+      engine.tasks.upsert({ title: "Bad priority", priority: "critical" as never })
+    );
+    await assert.rejects(() =>
+      engine.tasks.list({ status: "bogus" as never })
+    );
+    await assert.rejects(() =>
+      engine.lifeTracker.log({ area: "bogus" as never, summary: "x" })
+    );
+    await assert.rejects(() =>
+      engine.lifeTracker.summary({ area: "bogus" as never })
+    );
+    await assert.rejects(() =>
+      engine.lifeTracker.upsert_goal({
+        title: "g",
+        area: "bogus" as never,
+      })
+    );
+    await assert.rejects(() =>
+      engine.lifeTracker.upsert_goal({
+        title: "g",
+        area: "health",
+        status: "bogus" as never,
+      })
+    );
+    await assert.rejects(() =>
+      engine.research.upsert({ title: "r", status: "bogus" as never })
+    );
+    await assert.rejects(() =>
+      engine.research.list({ status: "bogus" as never })
+    );
+    await assert.rejects(() =>
+      engine.schedule.list_runs({ ritual_type: "bogus" as never })
+    );
+    await assert.rejects(() =>
+      engine.schedule.record_run({
+        ritual_type: "morning",
+        local_date: "2026-12-22",
+        status: "bogus" as never,
+      })
+    );
+
+    // get_digest returns latest chunk by ended_at ?? started_at, not oldest
+    await store.putTranscriptChunk("claude", "sess-multi", {
+      schema_ver: 1,
+      source_platform: "claude",
+      session_id: "sess-multi",
+      started_at: "2026-12-22T07:00:00Z",
+      ended_at: "2026-12-22T07:05:00Z",
+      messages: [{ role: "user", text: "Older" }],
+      digest: "Older digest",
+    });
+    await store.putTranscriptChunk("claude", "sess-multi", {
+      schema_ver: 1,
+      source_platform: "claude",
+      session_id: "sess-multi",
+      started_at: "2026-12-22T08:00:00Z",
+      ended_at: "2026-12-22T08:10:00Z",
+      messages: [{ role: "user", text: "Newer" }],
+      digest: "Newer digest",
+    });
+    const latest = await engine.transcripts.get_digest("sess-multi", "claude");
+    assert.equal(latest?.digest, "Newer digest");
+  });
+});

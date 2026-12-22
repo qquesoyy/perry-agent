@@ -33,7 +33,7 @@ jobs:
               baseExistingFiles = [],
               changedFilesCount,
               headTreeEntries,
-              headTreeTruncated = false,
+              headTreeTruncated,
             }) {
               const EVENT_RE =
                 /^vault\/events\/(profile|onboarding|memory|task|goal|habit|life_log|research|file_ref|comms_snapshot|trust_policy|approval|handoff|ritual_run|schedule)\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\/\d{13}-[0-9a-f]{8}\.enc$/;
@@ -53,10 +53,10 @@ jobs:
                   reason: "Changed file count missing or mismatch (possible pagination truncation)",
                 };
               }
-              if (headTreeTruncated === true) {
+              if (headTreeTruncated !== false) {
                 return {
                   ok: false,
-                  reason: "Head git tree listing is truncated",
+                  reason: "Head git tree listing is truncated or missing truncated flag",
                 };
               }
               if (!Array.isArray(headTreeEntries)) {
@@ -155,12 +155,17 @@ jobs:
               return;
             }
 
-            const files = await github.paginate(github.rest.pulls.listFiles, {
+            const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
               owner,
               repo,
-              pull_number: pullNumber,
+              basehead: `${pr.base.sha}...${pr.head.sha}`,
               per_page: 100,
             });
+            const files = comparison.files;
+            if (!Array.isArray(files) || files.length >= 300 || pr.changed_files >= 300) {
+              core.setFailed("Auto-merge rejected: compare file list missing or hit 300-file API cap.");
+              return;
+            }
 
             const bootstrapPaths = new Set([
               "vault/manifest.json",
@@ -202,10 +207,26 @@ jobs:
               baseExistingFiles,
               changedFilesCount: pr.changed_files,
               headTreeEntries: headTree.tree,
-              headTreeTruncated: Boolean(headTree.truncated),
+              headTreeTruncated: headTree.truncated,
             });
             if (!verdict.ok) {
               core.setFailed(`Auto-merge rejected: ${verdict.reason}`);
+              return;
+            }
+
+            const { data: latestPr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: pullNumber,
+            });
+            if (
+              latestPr.head.sha !== pr.head.sha ||
+              latestPr.base.sha !== pr.base.sha ||
+              latestPr.draft
+            ) {
+              core.setFailed(
+                "Auto-merge rejected: PR head/base SHA or draft state changed during validation."
+              );
               return;
             }
 

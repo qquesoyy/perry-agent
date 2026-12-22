@@ -1,9 +1,11 @@
 import { createHash, randomBytes, scryptSync } from "node:crypto";
 import {
+  lstat,
   mkdir,
   open,
   readdir,
   readFile,
+  realpath,
   rename,
   unlink,
   type FileHandle,
@@ -349,12 +351,59 @@ function parseBundle(raw: Buffer): PerryArchiveBundleV1 {
   };
 }
 
+function isErrno(err: unknown, code: string): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === code
+  );
+}
+
+async function assertRealDir(dirPath: string, baseReal?: string): Promise<string> {
+  const st = await lstat(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new VaultIntegrityError(`Refusing symlink or non-directory in vault: ${dirPath}`);
+  }
+  const realDir = await realpath(dirPath);
+  if (baseReal !== undefined) {
+    assertInsideDir(baseReal, realDir);
+  }
+  return realDir;
+}
+
+async function ensureSafeSubdir(
+  vaultDir: string,
+  baseDir: string,
+  segments: string[]
+): Promise<string> {
+  const vaultReal = await assertRealDir(vaultDir);
+  try {
+    await mkdir(baseDir);
+  } catch (err) {
+    if (!isErrno(err, "EEXIST")) throw err;
+  }
+  const baseReal = await assertRealDir(baseDir, vaultReal);
+  let current = baseDir;
+  for (const segment of segments) {
+    current = path.join(current, segment);
+    assertInsideDir(baseDir, current);
+    try {
+      await mkdir(current);
+    } catch (err) {
+      if (!isErrno(err, "EEXIST")) throw err;
+    }
+    await assertRealDir(current, baseReal);
+  }
+  return current;
+}
+
 async function writeFileAtomic(targetPath: string, data: Buffer): Promise<void> {
   const rand = randomBytes(4).toString("hex");
   const tmpPath = `${targetPath}.tmp.${process.pid}.${rand}`;
   let fh: FileHandle | undefined;
   try {
-    fh = await open(tmpPath, "w", 0o600);
+    fh = await open(tmpPath, "wx", 0o600);
     await fh.writeFile(data);
     await fh.sync();
     await fh.close();
@@ -374,8 +423,22 @@ async function assertSourceVaultExists(vaultDir: string): Promise<void> {
   const manifestPath = path.join(resolved, "manifest.json");
   const keycheckPath = path.join(resolved, "keycheck.enc");
   try {
-    await readFile(manifestPath);
-    await readFile(keycheckPath);
+    const vaultReal = await assertRealDir(resolved);
+    for (const filePath of [manifestPath, keycheckPath]) {
+      const st = await lstat(filePath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new VaultIntegrityError(
+          `Refusing symlink or non-regular file in source vault: ${filePath}`
+        );
+      }
+      const realFile = await realpath(filePath);
+      if (path.dirname(realFile) !== vaultReal) {
+        throw new VaultIntegrityError(
+          `Source vault file escapes vault directory: ${filePath}`
+        );
+      }
+      await readFile(filePath);
+    }
   } catch (err) {
     if (isEnoent(err)) {
       throw new VaultIntegrityError(
@@ -608,7 +671,10 @@ export async function importEncryptedArchive(
     for (const rev of record.revisions) {
       const hashHex = sha256Hex(canonicalJson(rev));
       if (existingHashes.has(hashHex)) continue;
-      await mkdir(recordDir, { recursive: true });
+      await ensureSafeSubdir(resolvedVaultDir, eventsDir, [
+        record.kind,
+        record.id,
+      ]);
       const filename = await chooseAvailableFilename(
         recordDir,
         rev.timestamp_ms,
@@ -646,9 +712,10 @@ export async function importEncryptedArchive(
       0,
       32
     );
-    const sessionDir = path.join(transcriptsDir, platform, opaqueSessionId);
-    assertInsideDir(transcriptsDir, sessionDir);
-    await mkdir(sessionDir, { recursive: true });
+    const sessionDir = await ensureSafeSubdir(resolvedVaultDir, transcriptsDir, [
+      platform,
+      opaqueSessionId,
+    ]);
 
     const parsedTs = Date.parse(transcript.started_at);
     const tsMs = Number.isFinite(parsedTs) && parsedTs >= 0 ? parsedTs : 0;

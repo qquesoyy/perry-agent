@@ -35,6 +35,34 @@ const GOAL_STATUSES = ["active", "paused", "completed", "archived"] as const;
 const RESEARCH_STATUSES = ["active", "monitoring", "archived"] as const;
 const APPROVAL_OUTCOMES = ["executed", "declined", "failed"] as const;
 const TRANSCRIPT_SCOPES = ["perry-only", "all"] as const;
+export const READ_ONLY_MCP_ACTIONS: Readonly<Record<string, ReadonlySet<string>>> =
+  Object.freeze({
+    perry_session_briefing: new Set([""]),
+    perry_tasks: new Set(["list"]),
+    perry_life_tracker: new Set(["summary", "weekly_review"]),
+    perry_research: new Set(["list"]),
+    perry_memory: new Set(["search"]),
+    perry_comms_snapshot: new Set(["get"]),
+    perry_approvals: new Set(["list_pending", "audit_log"]),
+    perry_handoff: new Set(["latest"]),
+    perry_schedule: new Set(["get", "list_runs"]),
+  });
+
+export interface DispatchMcpToolOptions {
+  readOnly?: boolean;
+}
+
+function isReadOnlyMcpCall(name: string, args: Record<string, unknown>): boolean {
+  if (!Object.hasOwn(READ_ONLY_MCP_ACTIONS, name)) {
+    return false;
+  }
+  if (name === "perry_session_briefing") {
+    return Object.keys(args).length === 0;
+  }
+  const action = typeof args.action === "string" ? args.action : "";
+  return READ_ONLY_MCP_ACTIONS[name].has(action);
+}
+
 const RITUAL_STATUSES = ["started", "completed", "skipped", "failed"] as const;
 
 export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
@@ -309,7 +337,8 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "perry_transcripts",
-    description: "Sync (non-destructively), search, or retrieve normalized cross-platform transcript digests.",
+    description:
+      "Sync (non-destructively, perry-only over MCP), search, or retrieve normalized cross-platform transcript digests.",
     inputSchema: {
       type: "object",
       properties: {
@@ -341,7 +370,8 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "perry_schedule",
-    description: "Get/update ritual schedule config, record an idempotent ritual run, or list ritual runs.",
+    description:
+      "Get/update ritual schedule config (approved_background_connectors and sidecar_enabled require interactive CLI), append a ritual run record (deduplication is handled by runRitual), or list ritual runs.",
     inputSchema: {
       type: "object",
       properties: {
@@ -551,8 +581,12 @@ function invalidAction(toolName: string, action: string): never {
 export async function dispatchMcpTool(
   engine: PerryEngine,
   name: string,
-  rawArgs: Record<string, unknown>
+  rawArgs: Record<string, unknown>,
+  opts?: DispatchMcpToolOptions
 ): Promise<unknown> {
+  if (opts?.readOnly && !Object.hasOwn(READ_ONLY_MCP_ACTIONS, name)) {
+    throw new Error(`Tool "${name}" is not allowed in read-only MCP mode`);
+  }
   const toolDef = TOOL_BY_NAME.get(name);
   if (!toolDef) {
     throw new Error(`Unknown tool: ${name}`);
@@ -562,6 +596,11 @@ export async function dispatchMcpTool(
   }
   assertAllowedKeys(rawArgs, toolDef.inputSchema.properties, name);
   const args = rawArgs;
+  if (opts?.readOnly && !isReadOnlyMcpCall(name, args)) {
+    const actionLabel =
+      typeof args.action === "string" ? ` action "${args.action}"` : "";
+    throw new Error(`Tool "${name}"${actionLabel} is not allowed in read-only MCP mode`);
+  }
 
   switch (name) {
     case "perry_session_briefing":
@@ -845,9 +884,19 @@ export async function dispatchMcpTool(
     case "perry_transcripts": {
       const action = requireString(args, "action");
       if (action === "sync") {
+        const scope = optionalEnum(args, "scope", TRANSCRIPT_SCOPES);
+        if (scope !== undefined && scope !== "perry-only") {
+          throw new Error(
+            'MCP perry_transcripts sync only permits scope "perry-only". Use CLI for broader scopes.'
+          );
+        }
+        if (Object.hasOwn(args, "approved_personal_dirs")) {
+          throw new Error(
+            "approved_personal_dirs cannot be supplied via MCP perry_transcripts sync. Use CLI out-of-band instead."
+          );
+        }
         return engine.transcripts.sync({
-          scope: optionalEnum(args, "scope", TRANSCRIPT_SCOPES),
-          approvedPersonalDirs: optionalStringArray(args, "approved_personal_dirs"),
+          scope: "perry-only",
           sinceMs: optionalNumber(args, "since_ms"),
         });
       }
@@ -877,6 +926,14 @@ export async function dispatchMcpTool(
       const action = requireString(args, "action");
       if (action === "get") return engine.schedule.get();
       if (action === "update") {
+        if (
+          Object.hasOwn(args, "approved_background_connectors") ||
+          Object.hasOwn(args, "sidecar_enabled")
+        ) {
+          throw new Error(
+            "approved_background_connectors and sidecar_enabled cannot be modified via MCP. Use `perry schedule update --interactive` in an interactive TTY."
+          );
+        }
         const enabledRaw = args.enabled_rituals;
         let enabled_rituals: (typeof RITUAL_TYPES)[number][] | undefined;
         if (enabledRaw !== undefined) {
@@ -903,11 +960,6 @@ export async function dispatchMcpTool(
           quiet_hours_end: optionalString(args, "quiet_hours_end"),
           max_notifications_per_hour: optionalNumber(args, "max_notifications_per_hour"),
           enabled_rituals,
-          approved_background_connectors: optionalStringArray(
-            args,
-            "approved_background_connectors"
-          ),
-          sidecar_enabled: optionalBoolean(args, "sidecar_enabled"),
         });
       }
       if (action === "record_run") {

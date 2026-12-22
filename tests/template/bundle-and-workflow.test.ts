@@ -311,8 +311,12 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
     assert.match(yaml, /^\s*contents:\s*write\s*$/m);
     assert.match(yaml, /^\s*pull-requests:\s*write\s*$/m);
     assert.match(yaml, /draft\s*==\s*false/);
-    assert.match(yaml, /github\.paginate\(\s*github\.rest\.pulls\.listFiles/);
+    assert.match(yaml, /github\.rest\.repos\.compareCommitsWithBasehead/);
+    assert.match(yaml, /\$\{pr\.base\.sha\}\.\.\.\$\{pr\.head\.sha\}/);
     assert.match(yaml, /per_page:\s*100/);
+    assert.match(yaml, /files\.length\s*>=\s*300/);
+    assert.match(yaml, /latestPr\.head\.sha\s*!==\s*pr\.head\.sha/);
+    assert.match(yaml, /latestPr\.base\.sha\s*!==\s*pr\.base\.sha/);
     assert.match(
       yaml,
       /pr\.head\.repo\?\.full_name\s*!==\s*pr\.base\.repo\?\.full_name/
@@ -320,7 +324,8 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
     assert.match(yaml, /github\.rest\.git\.getCommit/);
     assert.match(yaml, /github\.rest\.git\.getTree/);
     assert.match(yaml, /recursive:\s*"1"/);
-    assert.match(yaml, /headTree\.truncated/);
+    assert.match(yaml, /headTreeTruncated:\s*headTree\.truncated/);
+    assert.match(yaml, /headTreeTruncated\s*!==\s*false/);
     assert.match(yaml, /Branch Protection \/ Ruleset/);
     assert.match(yaml, /CODEOWNERS/);
     assert.ok(
@@ -357,6 +362,7 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
           baseExistingFiles: [],
           changedFilesCount: 1,
           headTreeEntries: toBlobEntries(files),
+          headTreeTruncated: false,
         }),
         { ok: true },
         `Should allow added event kind: ${kind}`
@@ -376,6 +382,7 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
           baseExistingFiles: [],
           changedFilesCount: 1,
           headTreeEntries: toBlobEntries(files),
+          headTreeTruncated: false,
         }),
         { ok: true },
         `Should allow added transcript platform: ${platform}`
@@ -400,6 +407,7 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
         baseExistingFiles: [],
         changedFilesCount: bootstrapBatch.length,
         headTreeEntries: toBlobEntries(bootstrapBatch),
+        headTreeTruncated: false,
       }),
       { ok: true }
     );
@@ -487,17 +495,19 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
       "Missing headTreeEntries array must be rejected"
     );
 
-    assert.equal(
-      validate({
-        files: sampleEvent,
-        baseExistingFiles: [],
-        changedFilesCount: 1,
-        headTreeEntries: toBlobEntries(sampleEvent),
-        headTreeTruncated: true,
-      }).ok,
-      false,
-      "Truncated head git tree must be rejected"
-    );
+    for (const badTruncated of [true, undefined, "false" as unknown as boolean]) {
+      assert.equal(
+        validate({
+          files: sampleEvent,
+          baseExistingFiles: [],
+          changedFilesCount: 1,
+          headTreeEntries: toBlobEntries(sampleEvent),
+          headTreeTruncated: badTruncated,
+        }).ok,
+        false,
+        `headTreeTruncated=${String(badTruncated)} must be rejected`
+      );
+    }
 
     assert.equal(
       validate({

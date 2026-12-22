@@ -1,7 +1,11 @@
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type { PerryEngine } from "../core/engine.js";
-import { MCP_TOOL_DEFINITIONS, dispatchMcpTool } from "./tools.js";
+import {
+  MCP_TOOL_DEFINITIONS,
+  READ_ONLY_MCP_ACTIONS,
+  dispatchMcpTool,
+} from "./tools.js";
 
 const MCP_PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = {
@@ -41,19 +45,26 @@ function jsonRpcError(id: JsonRpcId, code: number, message: string): string {
   });
 }
 
+export interface StdioMcpServerOptions {
+  readOnly?: boolean;
+}
+
 export class StdioMcpServer {
   private readonly engine: PerryEngine;
   private readonly io: StdioIo;
+  private readonly readOnly: boolean;
   private started = false;
   private chain: Promise<void> = Promise.resolve();
+  private closePromise: Promise<void> | null = null;
 
-  constructor(engine: PerryEngine, io?: StdioIo) {
+  constructor(engine: PerryEngine, io?: StdioIo, opts?: StdioMcpServerOptions) {
     this.engine = engine;
     this.io = io ?? {
       input: process.stdin,
       output: process.stdout,
       error: process.stderr,
     };
+    this.readOnly = opts?.readOnly === true;
   }
 
   private logError(message: string): void {
@@ -85,6 +96,18 @@ export class StdioMcpServer {
     rl.on("error", (err) => {
       this.logError(err instanceof Error ? err.message : String(err));
     });
+
+    this.closePromise = new Promise<void>((resolve) => {
+      rl.once("close", () => {
+        void this.chain.finally(resolve);
+      });
+    });
+  }
+
+  async waitForClose(): Promise<void> {
+    if (this.closePromise) {
+      await this.closePromise;
+    }
   }
 
   async handleMessage(rawLine: string): Promise<string | null> {
@@ -138,8 +161,14 @@ export class StdioMcpServer {
       case "ping":
         return jsonRpcResult(id, {});
 
-      case "tools/list":
-        return jsonRpcResult(id, { tools: MCP_TOOL_DEFINITIONS });
+      case "tools/list": {
+        const tools = this.readOnly
+          ? MCP_TOOL_DEFINITIONS.filter((tool) =>
+              Object.hasOwn(READ_ONLY_MCP_ACTIONS, tool.name)
+            )
+          : MCP_TOOL_DEFINITIONS;
+        return jsonRpcResult(id, { tools });
+      }
 
       case "tools/call": {
         const toolName = params?.name;
@@ -151,7 +180,8 @@ export class StdioMcpServer {
           const result = await dispatchMcpTool(
             this.engine,
             toolName,
-            toolArgs as Record<string, unknown>
+            toolArgs as Record<string, unknown>,
+            { readOnly: this.readOnly }
           );
           return jsonRpcResult(id, {
             content: [{ type: "text", text: JSON.stringify(result) }],

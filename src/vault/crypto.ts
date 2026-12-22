@@ -18,10 +18,13 @@ const KEYCHECK_AAD = "perry-vault|keycheck|1";
 const KEYCHECK_PLAINTEXT = Buffer.from("perry-vault-keycheck-v1", "utf8");
 const WRAP_VERSION = 1;
 const WRAP_SALT_BYTES = 32;
+const MAX_WRAP_HEADER_BYTES = 16 * 1024;
 const SCRYPT_MAXMEM = 256 * 1024 * 1024;
-const MAX_SCRYPT_N = 1048576;
-const MAX_SCRYPT_R = 32;
-const MAX_SCRYPT_P = 16;
+const MIN_SCRYPT_N = 16384;
+const MAX_SCRYPT_N = 262144;
+const MAX_SCRYPT_R = 16;
+const MAX_SCRYPT_P = 4;
+const MAX_SCRYPT_WORK = 1048576 * 4;
 
 export interface ScryptParams {
   N: number;
@@ -54,7 +57,7 @@ function assertScryptParams(params: ScryptParams): void {
   const { N, r, p } = params;
   if (
     !Number.isSafeInteger(N) ||
-    N < 2 ||
+    N < MIN_SCRYPT_N ||
     N > MAX_SCRYPT_N ||
     (N & (N - 1)) !== 0
   ) {
@@ -65,6 +68,13 @@ function assertScryptParams(params: ScryptParams): void {
   }
   if (!Number.isSafeInteger(p) || p < 1 || p > MAX_SCRYPT_P) {
     throw new Error("Invalid scrypt parameter p");
+  }
+  const estimatedMem = 128 * r * (N + p + 2);
+  if (estimatedMem > SCRYPT_MAXMEM) {
+    throw new Error("scrypt parameters exceed maximum allowed memory");
+  }
+  if (N * r * p > MAX_SCRYPT_WORK) {
+    throw new Error("scrypt parameters exceed maximum allowed cost");
   }
 }
 
@@ -213,12 +223,22 @@ export function unwrapKeyWithPassphrase(wrapped: Buffer, passphrase: string): Bu
     throw new Error("Passphrase must be a non-empty string");
   }
   const headerLen = wrapped.readUInt32BE(0);
-  if (headerLen === 0 || 4 + headerLen >= wrapped.length) {
+  if (
+    headerLen === 0 ||
+    headerLen > MAX_WRAP_HEADER_BYTES ||
+    4 + headerLen >= wrapped.length
+  ) {
     throw new Error("Invalid wrapped key: bad header length");
   }
   const headerJson = wrapped.subarray(4, 4 + headerLen).toString("utf8");
   const header = parseWrapHeader(headerJson);
   const envelope = wrapped.subarray(4 + headerLen);
+  if (envelope.length < HEADER_BYTES) {
+    throw new Error("Invalid wrapped key: truncated encrypted envelope");
+  }
+  if (envelope[0] !== ENVELOPE_VERSION) {
+    throw new Error(`Unsupported wrapped key envelope version: ${envelope[0]}`);
+  }
 
   const kek = scryptSync(passphrase, header.saltBytes, KEY_BYTES, {
     N: header.N,

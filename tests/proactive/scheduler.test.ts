@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
@@ -12,6 +12,7 @@ import {
   generateLaunchdPlist,
   generateSystemdUnits,
   generateWindowsSchtasksArgs,
+  removeLocalSchedules,
 } from "../../src/proactive/scheduler.js";
 import type { ScheduleConfig } from "../../src/types.js";
 
@@ -144,6 +145,8 @@ test("generateAntigravitySidecar emits valid sidecar schema with CRON_TZ, --, re
   const prompt = args[args.indexOf("--") + 1];
   assert.match(prompt, /quiet hours/i);
   assert.match(prompt, /22:00-08:00/);
+  assert.match(prompt, /perry mcp --read-only/);
+  assert.equal(prompt.includes("record_run"), false);
 
   const perms = sidecar.agent_permissions as { access_grants: string[] };
   assert.ok(perms && Array.isArray(perms.access_grants));
@@ -303,6 +306,88 @@ test("applyLocalSchedules writes artifacts inside configRoot, supports dryRun, d
     };
     assert.match(tzSidecar.args[0], /^CRON_TZ=America\/New_York /);
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("scheduler wraps JS scripts in process.execPath, rejects .ts in resolveDefaultPerryBin, and removes OS schedules cleanly", async () => {
+  const escapeXml = (s: string) =>
+    s
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&apos;");
+  const jsBin = "/opt/perry/bin/perry.mjs";
+  const plist = generateLaunchdPlist("morning", SAMPLE_SCHEDULE, jsBin);
+  assert.ok(
+    plist.includes(
+      `<string>${escapeXml(process.execPath)}</string>\n    <string>${jsBin}</string>`
+    )
+  );
+  const unit = generateSystemdUnits("morning", SAMPLE_SCHEDULE, "/opt/perry/cli.js");
+  assert.ok(unit.service.includes(`ExecStart="${process.execPath}" "/opt/perry/cli.js" run-ritual morning`));
+  const winArgs = generateWindowsSchtasksArgs("morning", SAMPLE_SCHEDULE, "C:\\Perry\\perry.cjs");
+  assert.ok(winArgs.includes(`"${process.execPath}" "C:\\Perry\\perry.cjs" run-ritual morning`));
+
+  // resolveDefaultPerryBin rejects .ts argv[1]
+  const dir = await mkdtemp(path.join(os.tmpdir(), "perry-sched-remove-"));
+  const origPath = process.env.PATH;
+  const origArgv1 = process.argv[1];
+  try {
+    process.env.PATH = "";
+    process.argv[1] = path.join(dir, "index.ts");
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(path.join(dir, "vault"), key);
+    const homeDir = path.join(dir, "home");
+    const applied = await applyLocalSchedules(store, {
+      platform: "darwin",
+      dryRun: false,
+      configRoot: homeDir,
+    });
+    const plistPath = applied.applied.find((p) => p.endsWith("io.perry-agent.morning.plist"));
+    assert.ok(plistPath);
+    const plistXml = await readFile(plistPath, "utf8");
+    assert.equal(plistXml.includes("index.ts"), false);
+    assert.ok(plistXml.includes("<string>/usr/local/bin/perry</string>"));
+
+    // Seed non-Perry LaunchAgent, systemd units, and Windows schedule specs
+    const unrelatedPlist = path.join(homeDir, "Library", "LaunchAgents", "com.other.agent.plist");
+    await writeFile(unrelatedPlist, "keep", "utf8");
+
+    const dryRm = await removeLocalSchedules({ platform: "darwin", homeDir, dryRun: true });
+    assert.ok(dryRm.removed.length >= 1);
+    assert.equal(await exists(plistPath), true);
+
+    const rmMac = await removeLocalSchedules({ platform: "darwin", homeDir });
+    assert.ok(rmMac.removed.includes(plistPath));
+    assert.equal(await exists(plistPath), false);
+    assert.equal(await exists(unrelatedPlist), true);
+
+    const systemdDir = path.join(homeDir, ".config", "systemd", "user");
+    await mkdir(systemdDir, { recursive: true });
+    const svc = path.join(systemdDir, "perry-agent-morning.service");
+    const tmr = path.join(systemdDir, "perry-agent-morning.timer");
+    const otherUnit = path.join(systemdDir, "other.timer");
+    await writeFile(svc, "s");
+    await writeFile(tmr, "t");
+    await writeFile(otherUnit, "o");
+    const rmLinux = await removeLocalSchedules({ platform: "linux", homeDir });
+    assert.deepEqual(rmLinux.removed.sort(), [svc, tmr].sort());
+    assert.equal(await exists(otherUnit), true);
+
+    const winDir = path.join(homeDir, ".perry-agent", "schedules");
+    await mkdir(winDir, { recursive: true });
+    const winSpec = path.join(winDir, "perry-agent-morning.schtasks.json");
+    const otherWin = path.join(winDir, "other.json");
+    await writeFile(winSpec, "{}");
+    await writeFile(otherWin, "{}");
+    const rmWin = await removeLocalSchedules({ platform: "win32", homeDir });
+    assert.deepEqual(rmWin.removed, [winSpec]);
+    assert.equal(await exists(otherWin), true);
+  } finally {
+    process.env.PATH = origPath;
+    process.argv[1] = origArgv1;
     await rm(dir, { recursive: true, force: true });
   }
 });

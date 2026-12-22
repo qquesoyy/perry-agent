@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { access, mkdtemp, mkdir, open, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -9,7 +10,10 @@ import {
   parseClaudeTranscript,
   parseCodexTranscript,
 } from "../../src/portability/parsers.js";
-import { syncHostTranscripts } from "../../src/portability/transcripts.js";
+import {
+  MAX_TRANSCRIPT_FILE_BYTES,
+  syncHostTranscripts,
+} from "../../src/portability/transcripts.js";
 import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
 import { VaultStore } from "../../src/vault/store.js";
 
@@ -227,6 +231,10 @@ test("isPerrySession enforces path boundaries and rejects unrelated work session
   assert.equal(isPerrySession({ ...base, workspace: "/tmp/my-dir/sub" }, ["/tmp/my-dir"]), true);
   assert.equal(isPerrySession({ ...base, workspace: "/tmp/my-dir-other" }, ["/tmp/my-dir"]), false);
   assert.equal(isPerrySession({ ...base, workspace: "/tmp/work-client" }, [""]), false);
+  assert.equal(isPerrySession({ ...base, workspace: "/tmp/work-client" }, ["/"]), false);
+  assert.equal(isPerrySession({ ...base, workspace: "/tmp/work-client" }, ["//"]), false);
+  assert.equal(isPerrySession({ ...base, workspace: "/tmp/work-client" }, ["C:\\"]), false);
+  assert.equal(isPerrySession({ ...base, workspace: "/tmp/work-client" }, ["C:/"]), false);
   assert.equal(isPerrySession({ ...base, workspace: "work-client" }, [process.cwd()]), false);
   assert.equal(
     isPerrySession(
@@ -425,7 +433,11 @@ test("syncHostTranscripts supports scope: all and safe opaque session directory 
     const sessionDirs = await readdir(path.join(vaultDir, "transcripts", "claude"));
     assert.equal(sessionDirs.length, 1);
     assert.equal(sessionDirs[0].includes("secret-client-name"), false);
-    assert.match(sessionDirs[0], /^[0-9a-f]{32}$/);
+    const expectedOpaqueId = createHash("sha256")
+      .update("claude:secret-client-name-session")
+      .digest("hex")
+      .slice(0, 32);
+    assert.equal(sessionDirs[0], expectedOpaqueId);
 
     const stored = await store.listTranscripts();
     assert.equal(stored.length, 1);
@@ -626,6 +638,52 @@ test("syncHostTranscripts ignores symlinks in Claude and Codex roots even with s
     assert.equal(await exists(extClaudeFile), true);
     assert.equal(await exists(extCodexFile), true);
     assert.equal((await store.listTranscripts()).length, 0);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("syncHostTranscripts avoids initializing empty vault when synced === 0 and skips oversized JSONL files", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "perry-sync-lazy-"));
+  try {
+    const vaultDir = path.join(tmp, "vault");
+    const claudeDir = path.join(tmp, "claude");
+    const projDir = path.join(claudeDir, "proj");
+    await mkdir(projDir, { recursive: true });
+
+    // Work-only session -> skipped, must not initialize vault/
+    const workFile = path.join(projDir, "work.jsonl");
+    await writeFile(
+      workFile,
+      JSON.stringify({
+        type: "user",
+        cwd: "/tmp/work-only",
+        timestamp: "2026-12-22T08:00:00Z",
+        message: { role: "user", content: "Client work" },
+      }) + "\n"
+    );
+
+    // Oversized sparse file (> 32 MiB) -> skipped without OOM
+    const hugeFile = path.join(projDir, "huge.jsonl");
+    const fh = await open(hugeFile, "w");
+    try {
+      await fh.truncate(MAX_TRANSCRIPT_FILE_BYTES + 1);
+    } finally {
+      await fh.close();
+    }
+
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+    const res = await syncHostTranscripts(store, {
+      roots: {
+        antigravityDir: path.join(tmp, "none-ag"),
+        claudeDir,
+        codexDir: path.join(tmp, "none-cx"),
+      },
+      scope: "perry-only",
+    });
+    assert.deepEqual(res, { synced: 0, skippedWorkSessions: 1, purged: 0 });
+    assert.equal(await exists(path.join(vaultDir, "manifest.json")), false);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

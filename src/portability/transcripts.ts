@@ -43,6 +43,7 @@ interface DiscoveredTranscript {
 
 const CODEX_MAX_DEPTH = 6;
 const CODEX_ROLLOUT_REGEX = /^rollout-.*\.jsonl$/;
+export const MAX_TRANSCRIPT_FILE_BYTES = 32 * 1024 * 1024;
 
 function isEnoent(err: unknown): boolean {
   return (
@@ -84,8 +85,8 @@ function sha256Hex(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex");
 }
 
-function makeOpaqueSessionId(platform: TranscriptPlatform, relPath: string): string {
-  return sha256Hex(`${platform}:${relPath}`).slice(0, 32);
+function makeOpaqueSessionId(platform: TranscriptPlatform, sessionId: string): string {
+  return sha256Hex(`${platform}:${sessionId}`).slice(0, 32);
 }
 
 async function resolveRealRoot(rootDir: string): Promise<string | null> {
@@ -300,10 +301,15 @@ export async function syncHostTranscripts(
     realRoots.set(rootDir, await resolveRealRoot(rootDir));
   }
 
-  const existingTranscripts = await store.listTranscripts();
-  const existingHashes = new Set(
-    existingTranscripts.map((t) => sha256Hex(canonicalJson(t)))
-  );
+  let existingHashes: Set<string> | null = null;
+  const loadExistingHashes = async (): Promise<Set<string>> => {
+    if (existingHashes !== null) return existingHashes;
+    const existingTranscripts = await store.listTranscripts();
+    existingHashes = new Set(
+      existingTranscripts.map((t) => sha256Hex(canonicalJson(t)))
+    );
+    return existingHashes;
+  };
 
   const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
   let synced = 0;
@@ -357,6 +363,9 @@ export async function syncHostTranscripts(
       if (opts?.sinceMs !== undefined && fstat.mtimeMs < opts.sinceMs) {
         continue;
       }
+      if (fstat.size > MAX_TRANSCRIPT_FILE_BYTES) {
+        continue;
+      }
       openedDev = fstat.dev;
       openedIno = fstat.ino;
       rawContent = await fh.readFile("utf8");
@@ -375,11 +384,15 @@ export async function syncHostTranscripts(
       continue;
     }
 
+    const hashes = await loadExistingHashes();
     const transcriptHash = sha256Hex(canonicalJson(transcript));
-    if (!existingHashes.has(transcriptHash)) {
-      const opaqueSessionId = makeOpaqueSessionId(item.platform, item.relPath);
+    if (!hashes.has(transcriptHash)) {
+      const opaqueSessionId = makeOpaqueSessionId(
+        item.platform,
+        transcript.session_id
+      );
       await store.putTranscriptChunk(item.platform, opaqueSessionId, transcript);
-      existingHashes.add(transcriptHash);
+      hashes.add(transcriptHash);
       synced += 1;
     }
 

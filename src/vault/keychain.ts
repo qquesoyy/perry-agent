@@ -102,7 +102,7 @@ export function splitCommandArgs(
       continue;
     }
     if (quote === '"') {
-      if (ch === "\\") {
+      if (ch === "\\" && platform !== "win32") {
         if (i + 1 >= command.length) {
           throw new Error("PERRY_AGENT_KEY_CMD has a trailing escape character");
         }
@@ -167,18 +167,22 @@ function validateResolvedKey(raw: string, sourceLabel: string): Buffer {
   }
 }
 
-function createMacOSKeychain(): KeychainBackend {
+function createMacOSKeychain(env: NodeJS.ProcessEnv = process.env): KeychainBackend {
   return {
     isAvailable: () => isExecutable(MACOS_SECURITY_BIN),
     async get(): Promise<string | null> {
-      const res = await execFileSafe(MACOS_SECURITY_BIN, [
-        "find-generic-password",
-        "-s",
-        SERVICE_NAME,
-        "-a",
-        ACCOUNT_NAME,
-        "-w",
-      ]);
+      const res = await execFileSafe(
+        MACOS_SECURITY_BIN,
+        [
+          "find-generic-password",
+          "-s",
+          SERVICE_NAME,
+          "-a",
+          ACCOUNT_NAME,
+          "-w",
+        ],
+        { env }
+      );
       if (res.code === 44) return null;
       if (res.code !== 0) {
         throw new Error(`Failed to read master key from macOS Keychain (code: ${String(res.code)})`);
@@ -190,6 +194,7 @@ function createMacOSKeychain(): KeychainBackend {
       parseMasterKey(key);
       // Use `security -i` so the secret is sent over stdin and never exposed in argv/ps.
       const res = await execFileSafe(MACOS_SECURITY_BIN, ["-i"], {
+        env,
         input: `add-generic-password -U -s ${SERVICE_NAME} -a ${ACCOUNT_NAME} -w ${key}\n`,
       });
       if (res.code !== 0 || res.stderr.trim().length > 0) {
@@ -197,13 +202,17 @@ function createMacOSKeychain(): KeychainBackend {
       }
     },
     async delete(): Promise<void> {
-      const res = await execFileSafe(MACOS_SECURITY_BIN, [
-        "delete-generic-password",
-        "-s",
-        SERVICE_NAME,
-        "-a",
-        ACCOUNT_NAME,
-      ]);
+      const res = await execFileSafe(
+        MACOS_SECURITY_BIN,
+        [
+          "delete-generic-password",
+          "-s",
+          SERVICE_NAME,
+          "-a",
+          ACCOUNT_NAME,
+        ],
+        { env }
+      );
       if (res.code !== 0 && res.code !== 44) {
         throw new Error(`Failed to delete master key from macOS Keychain (code: ${String(res.code)})`);
       }
@@ -211,17 +220,21 @@ function createMacOSKeychain(): KeychainBackend {
   };
 }
 
-function createLinuxKeychain(): KeychainBackend {
+function createLinuxKeychain(env: NodeJS.ProcessEnv = process.env): KeychainBackend {
   return {
-    isAvailable: () => findExecutable("secret-tool"),
+    isAvailable: () => findExecutable("secret-tool", env),
     async get(): Promise<string | null> {
-      const res = await execFileSafe("secret-tool", [
-        "lookup",
-        "service",
-        SERVICE_NAME,
-        "account",
-        ACCOUNT_NAME,
-      ]);
+      const res = await execFileSafe(
+        "secret-tool",
+        [
+          "lookup",
+          "service",
+          SERVICE_NAME,
+          "account",
+          ACCOUNT_NAME,
+        ],
+        { env }
+      );
       if (res.code === 1 && res.stdout.length === 0) return null;
       if (res.code !== 0) {
         throw new Error(`Failed to read master key from secret-tool (code: ${String(res.code)})`);
@@ -241,20 +254,24 @@ function createLinuxKeychain(): KeychainBackend {
           "account",
           ACCOUNT_NAME,
         ],
-        { input: key }
+        { env, input: key }
       );
       if (res.code !== 0) {
         throw new Error(`Failed to store master key in secret-tool (code: ${String(res.code)})`);
       }
     },
     async delete(): Promise<void> {
-      const res = await execFileSafe("secret-tool", [
-        "clear",
-        "service",
-        SERVICE_NAME,
-        "account",
-        ACCOUNT_NAME,
-      ]);
+      const res = await execFileSafe(
+        "secret-tool",
+        [
+          "clear",
+          "service",
+          SERVICE_NAME,
+          "account",
+          ACCOUNT_NAME,
+        ],
+        { env }
+      );
       if (res.code !== 0 && res.code !== 1) {
         throw new Error(`Failed to delete master key from secret-tool (code: ${String(res.code)})`);
       }
@@ -262,10 +279,10 @@ function createLinuxKeychain(): KeychainBackend {
   };
 }
 
-function createWindowsKeychain(): KeychainBackend {
-  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+function createWindowsKeychain(env: NodeJS.ProcessEnv = process.env): KeychainBackend {
+  const localAppData = env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
   const dpapiPath = path.join(localAppData, SERVICE_NAME, "key.dpapi");
-  const systemRoot = process.env.SystemRoot || "C:\\Windows";
+  const systemRoot = env.SystemRoot || "C:\\Windows";
   const defaultPs = path.join(
     systemRoot,
     "System32",
@@ -276,8 +293,8 @@ function createWindowsKeychain(): KeychainBackend {
 
   const resolvePowerShell = async (): Promise<string | null> => {
     if (await isExecutable(defaultPs)) return defaultPs;
-    if (await findExecutable("pwsh.exe")) return "pwsh.exe";
-    if (await findExecutable("powershell.exe")) return "powershell.exe";
+    if (await findExecutable("pwsh.exe", env)) return "pwsh.exe";
+    if (await findExecutable("powershell.exe", env)) return "powershell.exe";
     return null;
   };
 
@@ -299,7 +316,7 @@ function createWindowsKeychain(): KeychainBackend {
       const res = await execFileSafe(
         ps,
         ["-NoProfile", "-NonInteractive", "-Command", script],
-        { env: { ...process.env, PERRY_DPAPI_PATH: dpapiPath } }
+        { env: { ...env, PERRY_DPAPI_PATH: dpapiPath } }
       );
       if (res.code !== 0) {
         throw new Error(`Failed to read master key from Windows DPAPI store (code: ${String(res.code)})`);
@@ -322,12 +339,13 @@ function createWindowsKeychain(): KeychainBackend {
         "Add-Type -AssemblyName System.Security",
         "$bytes = [System.Text.Encoding]::UTF8.GetBytes($k)",
         "$enc = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)",
-        "[System.IO.File]::WriteAllBytes($p, $enc)",
+        "$tmp = $p + '.tmp.' + $PID + '.' + [System.Guid]::NewGuid().ToString('N')",
+        "try { [System.IO.File]::WriteAllBytes($tmp, $enc); Move-Item -LiteralPath $tmp -Destination $p -Force } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }",
       ].join("; ");
       const res = await execFileSafe(
         ps,
         ["-NoProfile", "-NonInteractive", "-Command", script],
-        { input: `${key}\n`, env: { ...process.env, PERRY_DPAPI_PATH: dpapiPath } }
+        { input: `${key}\n`, env: { ...env, PERRY_DPAPI_PATH: dpapiPath } }
       );
       if (res.code !== 0) {
         throw new Error(`Failed to store master key in Windows DPAPI store (code: ${String(res.code)})`);
@@ -350,11 +368,12 @@ function createWindowsKeychain(): KeychainBackend {
 }
 
 export function createPlatformKeychain(
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env
 ): KeychainBackend {
-  if (platform === "darwin") return createMacOSKeychain();
-  if (platform === "linux") return createLinuxKeychain();
-  if (platform === "win32") return createWindowsKeychain();
+  if (platform === "darwin") return createMacOSKeychain(env);
+  if (platform === "linux") return createLinuxKeychain(env);
+  if (platform === "win32") return createWindowsKeychain(env);
   return {
     isAvailable: async () => false,
     get: async () => null,
@@ -391,7 +410,7 @@ export async function resolveMasterKey(opts?: {
     };
   }
 
-  const keychain = opts?.keychain ?? createPlatformKeychain();
+  const keychain = opts?.keychain ?? createPlatformKeychain(process.platform, env);
   if (await keychain.isAvailable()) {
     const keychainKey = await keychain.get();
     if (keychainKey !== null && keychainKey.length > 0) {

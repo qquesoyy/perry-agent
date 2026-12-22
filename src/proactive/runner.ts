@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, open, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -59,9 +59,7 @@ const ALLOWED_READ_ONLY_VERBS = new Set<string>([
   "read",
   "search",
   "find",
-  "fetch",
   "lookup",
-  "query",
   "view",
   "show",
   "count",
@@ -74,8 +72,13 @@ const ALLOWED_READ_ONLY_VERBS = new Set<string>([
 const FORBIDDEN_TOOL_TOKENS = new Set<string>([
   "write",
   "send",
+  "sendmail",
   "deliver",
   "dm",
+  "mail",
+  "email",
+  "message",
+  "comment",
   "delete",
   "del",
   "remove",
@@ -86,8 +89,19 @@ const FORBIDDEN_TOOL_TOKENS = new Set<string>([
   "trash",
   "destroy",
   "drop",
+  "dropdb",
+  "truncate",
+  "alter",
+  "replace",
   "cancel",
   "reschedule",
+  "close",
+  "reopen",
+  "complete",
+  "resolve",
+  "assign",
+  "mark",
+  "flag",
   "pay",
   "payment",
   "payments",
@@ -97,6 +111,9 @@ const FORBIDDEN_TOOL_TOKENS = new Set<string>([
   "charge",
   "purchase",
   "buy",
+  "sell",
+  "order",
+  "withdraw",
   "transfer",
   "refund",
   "exec",
@@ -132,6 +149,17 @@ const FORBIDDEN_TOOL_TOKENS = new Set<string>([
   "invite",
   "publish",
   "merge",
+  "commit",
+  "apply",
+  "deploy",
+  "sign",
+  "import",
+  "export",
+  "subscribe",
+  "unsubscribe",
+  "trigger",
+  "dispatch",
+  "invoke",
   "decline",
   "share",
   "enable",
@@ -161,6 +189,34 @@ const FORBIDDEN_TOOL_TOKENS = new Set<string>([
   "chmod",
   "chown",
 ]);
+
+const FORBIDDEN_TOOL_SUBSTRINGS: readonly string[] = [
+  "sendmail",
+  "dropdb",
+  "checkout",
+  "removetask",
+  "deletetask",
+  "deletemail",
+  "deletefile",
+  "removefile",
+  "removeitem",
+  "deleteitem",
+  "sendemail",
+  "sendmessage",
+  "writefile",
+  "unsubscribe",
+  "withdraw",
+  "truncate",
+  "uninstall",
+  "reschedule",
+  "overwrite",
+  "dispatch",
+  "broadcast",
+  "remove",
+  "delete",
+  "destroy",
+  "unlink",
+];
 
 const RITUAL_TITLES: Record<CanonicalRitualType, string> = {
   morning: "Morning plan",
@@ -221,6 +277,10 @@ function isSafeApprovedTool(rawName: string): boolean {
   const allTokens = splitIdentifierTokens(name);
   if (allTokens.length === 0) return false;
   if (allTokens.some((tok) => FORBIDDEN_TOOL_TOKENS.has(tok))) {
+    return false;
+  }
+  const compact = name.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (FORBIDDEN_TOOL_SUBSTRINGS.some((sub) => compact.includes(sub))) {
     return false;
   }
 
@@ -294,16 +354,58 @@ async function withInProcessLock<T>(key: string, fn: () => Promise<T>): Promise<
   }
 }
 
+function getPerUserLockDir(env: NodeJS.ProcessEnv = process.env): string {
+  if (process.platform === "win32") {
+    const localAppData = env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    return path.join(localAppData, "perry-agent", "locks");
+  }
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  if (
+    env.XDG_RUNTIME_DIR &&
+    env.XDG_RUNTIME_DIR.length > 0 &&
+    path.isAbsolute(env.XDG_RUNTIME_DIR)
+  ) {
+    return path.join(env.XDG_RUNTIME_DIR, "perry-agent");
+  }
+  return path.join(os.tmpdir(), `perry-agent-${uid}`);
+}
+
+async function ensurePerUserLockDir(): Promise<string> {
+  const lockDir = getPerUserLockDir();
+  await mkdir(lockDir, { recursive: true, mode: 0o700 });
+  const dirStat = await lstat(lockDir);
+  if (!dirStat.isDirectory()) {
+    throw new Error(`Ritual lock directory is not a real directory: ${lockDir}`);
+  }
+  if (process.platform !== "win32") {
+    if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) {
+      throw new Error(`Ritual lock directory is not owned by current user: ${lockDir}`);
+    }
+    if ((dirStat.mode & 0o077) !== 0) {
+      throw new Error(
+        `Ritual lock directory must not be accessible to group/others: ${lockDir}`
+      );
+    }
+  }
+  return lockDir;
+}
+
 async function withFileLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const lockDir = await ensurePerUserLockDir();
   const lockHash = createHash("sha256").update(lockKey).digest("hex").slice(0, 32);
-  const lockPath = path.join(os.tmpdir(), `perry-ritual-${lockHash}.lock`);
+  const lockPath = path.join(lockDir, `perry-ritual-${lockHash}.lock`);
   const deadline = Date.now() + LOCK_MAX_WAIT_MS;
   let acquired = false;
 
   while (!acquired) {
     try {
       const fh = await open(lockPath, "wx", 0o600);
-      await fh.close();
+      try {
+        await fh.close();
+      } catch (closeErr) {
+        await unlink(lockPath).catch(() => {});
+        throw closeErr;
+      }
       acquired = true;
     } catch (err) {
       const code = (err as { code?: unknown }).code;
@@ -344,9 +446,9 @@ async function withVaultRitualLock<T>(
 
 function buildHeadlessPrompt(ritual: CanonicalRitualType, localDate: string): string {
   return [
-    `Run the ${ritual} ritual for ${localDate} using read-only tools only.`,
+    `Run the ${ritual} ritual for ${localDate} using read-only MCP access (perry mcp --read-only) and read-only tools only.`,
     "Summarize concisely for mobile (short bullets, no wide tables).",
-    "Never send messages, modify external systems, delete files, or loosen trust policies.",
+    "Never send messages, modify external systems, delete files, write to perry_schedule/perry_approvals/perry_memory, or loosen trust policies; runRitual records ritual_run automatically.",
   ].join(" ");
 }
 
@@ -391,13 +493,13 @@ function formatDeterministicSummary(
   return lines.join("\n");
 }
 
-function extractRecentSentTimestampsMs(
+export function extractRecentSentTimestampsMs(
   runs: VaultEventEnvelope<RitualRunData>[],
   nowMs: number
 ): number[] {
   const timestamps: number[] = [];
   for (const env of runs) {
-    if (env.data.status !== "completed") continue;
+    if (env.data.status !== "completed" && env.data.status !== "started") continue;
     if (
       env.data.delivered_via === "quiet_hours" ||
       env.data.delivered_via === "rate_limited" ||
@@ -471,12 +573,14 @@ export async function runRitual(
       }
   > => {
     const existingRuns = await store.list<RitualRunData>("ritual_run");
-    const alreadyRan = existingRuns.some(
-      (env) =>
+    const alreadyRan = existingRuns.some((env) => {
+      if (!VALID_RITUAL_TYPES.has(env.data.ritual_type)) return false;
+      return (
         canonicalRitualType(env.data.ritual_type) === canonicalRitual &&
         env.data.local_date === localDate &&
         env.data.status !== "failed"
-    );
+      );
+    });
     if (alreadyRan) {
       return { proceed: false, result: { status: "skipped_duplicate" } };
     }

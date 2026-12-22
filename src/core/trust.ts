@@ -130,8 +130,13 @@ export class TrustManager {
   async listPolicies(): Promise<Record<TrustCategory, TrustMode>> {
     const policies: Record<TrustCategory, TrustMode> = { ...DEFAULT_TRUST_POLICIES };
     const storedList = await this.store.list<TrustPolicyData>("trust_policy");
-    for (const env of storedList) {
-      if (VALID_CATEGORIES.has(env.data.category)) {
+    // store.list() returns newest-first; iterate oldest-to-newest so newer wins.
+    for (let i = storedList.length - 1; i >= 0; i -= 1) {
+      const env = storedList[i];
+      if (
+        VALID_CATEGORIES.has(env.data.category) &&
+        env.id === env.data.category
+      ) {
         assertTrustMode(env.data.mode);
         policies[env.data.category] = env.data.mode;
       }
@@ -142,21 +147,23 @@ export class TrustManager {
   async tighten(category: TrustCategory, mode: TrustMode): Promise<TrustMode> {
     assertTrustCategory(category);
     assertTrustMode(mode);
-    const current = await this.check(category);
-    if (TRUST_RANK[mode] < TRUST_RANK[current.mode]) {
-      throw new TrustEscalationForbiddenError(category, current.mode, mode);
-    }
-    if (mode === current.mode) {
+    return this.withApprovalLock(`policy:${category}`, async () => {
+      const current = await this.check(category);
+      if (TRUST_RANK[mode] < TRUST_RANK[current.mode]) {
+        throw new TrustEscalationForbiddenError(category, current.mode, mode);
+      }
+      if (mode === current.mode) {
+        return mode;
+      }
+      const data: TrustPolicyData = {
+        category,
+        mode,
+        updated_at: new Date().toISOString(),
+        updated_by: "agent_tighten",
+      };
+      await this.store.put("trust_policy", category, data, { mergeFields: false });
       return mode;
-    }
-    const data: TrustPolicyData = {
-      category,
-      mode,
-      updated_at: new Date().toISOString(),
-      updated_by: "agent_tighten",
-    };
-    await this.store.put("trust_policy", category, data, { mergeFields: false });
-    return mode;
+    });
   }
 
   async setPolicyOutOfBand(category: TrustCategory, mode: TrustMode): Promise<TrustMode> {

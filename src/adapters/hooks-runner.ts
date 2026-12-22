@@ -109,7 +109,6 @@ const PERRY_TOOL_ACTIONS: Readonly<
     list_pending: "read_only",
     audit_log: "read_only",
     request: "drafts_and_vault",
-    record_outcome: "drafts_and_vault",
   },
   perry_handoff: {
     latest: "read_only",
@@ -118,12 +117,10 @@ const PERRY_TOOL_ACTIONS: Readonly<
   perry_transcripts: {
     search: "read_only",
     get_digest: "read_only",
-    sync: "drafts_and_vault",
   },
   perry_schedule: {
     get: "read_only",
     list_runs: "read_only",
-    update: "drafts_and_vault",
     record_run: "drafts_and_vault",
   },
 };
@@ -149,82 +146,6 @@ const CALENDAR_PHRASES = [
 const FILE_DELETE_PHRASES = ["delete_file", "remove_file", "trash_file"];
 const FILE_ORGANIZE_PHRASES = ["move_file", "rename_file"];
 const WEB_SUBMIT_PHRASES = ["submit_form", "browser_submit", "post_form"];
-
-const READ_ONLY_PREFIXES = [
-  "list_",
-  "get_",
-  "read_",
-  "search_",
-  "find_",
-  "fetch_",
-  "lookup_",
-];
-
-const MUTATING_TOKENS = new Set([
-  "write",
-  "create",
-  "update",
-  "upsert",
-  "delete",
-  "remove",
-  "trash",
-  "erase",
-  "unlink",
-  "rm",
-  "send",
-  "reply",
-  "deliver",
-  "dm",
-  "post",
-  "put",
-  "patch",
-  "submit",
-  "move",
-  "rename",
-  "organize",
-  "cancel",
-  "reschedule",
-  "book",
-  "exec",
-  "execute",
-  "shell",
-  "bash",
-  "eval",
-  "run",
-  "push",
-  "drop",
-  "set",
-  "edit",
-  "modify",
-  "save",
-  "add",
-  "append",
-  "overwrite",
-  "merge",
-  "publish",
-  "share",
-  "invite",
-  "grant",
-  "approve",
-  "deploy",
-  "install",
-  "reset",
-  "wipe",
-  "clear",
-  "transfer",
-  "archive",
-  "forward",
-  "upload",
-  "copy",
-  "change",
-  "revoke",
-  "truncate",
-  "destroy",
-  "broadcast",
-  "and",
-  "or",
-  "then",
-]);
 
 function splitIdentifierTokens(name: string): string[] {
   return name
@@ -301,7 +222,6 @@ export function classifyToolCategory(
   if (allTokensList.length === 0) return null;
   const allTokens = new Set(allTokensList);
   const snake = allTokensList.join("_");
-  const actionSeg = getActionSegment(normalized);
 
   // Highest risk first so compound names fail closed.
   if (allTokensList.some((tok) => PAYMENT_TOKENS.has(tok))) {
@@ -359,13 +279,6 @@ export function classifyToolCategory(
     return "file_organize";
   }
 
-  if (
-    READ_ONLY_PREFIXES.some((prefix) => actionSeg.startsWith(prefix)) &&
-    !allTokensList.some((tok) => MUTATING_TOKENS.has(tok))
-  ) {
-    return "read_only";
-  }
-
   return null;
 }
 
@@ -405,14 +318,7 @@ export async function evaluateGuardHook(
 }
 
 function extractApprovalId(payload: HookInput): string | undefined {
-  const candidates = [
-    payload.approval_id,
-    payload.approvalId,
-    payload.tool_input?.approval_id,
-    payload.tool_input?.approvalId,
-    payload.toolInput?.approval_id,
-    payload.toolInput?.approvalId,
-  ];
+  const candidates = [payload.approval_id, payload.approvalId];
   for (const val of candidates) {
     if (typeof val === "string" && val.trim().length > 0) {
       return val.trim();
@@ -451,29 +357,43 @@ export async function handlePostToolUseHook(
   const toolName = getToolName(payload);
   const { status, note } = detectOutcome(payload);
 
-  const explicitId = extractApprovalId(payload);
-  if (explicitId) {
-    await trust.recordOutcome(explicitId, status, note);
-    return { recorded: true, approval_id: explicitId, status };
-  }
-
   const toolInput = payload.tool_input ?? payload.toolInput;
   const category = classifyToolCategory(toolName, toolInput);
   if (!category) {
     return { recorded: false };
   }
 
-  const pending = (await trust.listPending()).filter((rec) => rec.category === category);
+  const actionSeg = getActionSegment(toolName);
+  const toolLower = toolName.toLowerCase();
+  const matchesAction = (recAction: string): boolean => {
+    const normalized = recAction.toLowerCase();
+    return normalized === actionSeg || normalized === toolLower;
+  };
+
+  const pendingList = await trust.listPending();
+  const explicitId = extractApprovalId(payload);
+  if (explicitId) {
+    const matched = pendingList.find(
+      (rec) =>
+        rec.approval_id === explicitId &&
+        rec.category === category &&
+        matchesAction(rec.action)
+    );
+    if (!matched) {
+      return { recorded: false };
+    }
+    await trust.recordOutcome(explicitId, status, note);
+    return { recorded: true, approval_id: explicitId, status };
+  }
+
+  const pending = pendingList.filter((rec) => rec.category === category);
   if (pending.length === 0) {
     return { recorded: false };
   }
 
   // Only match implicitly when the exact action matches a single pending approval;
   // never close a different action in the same category.
-  const actionSeg = getActionSegment(toolName);
-  const exactActionMatches = pending.filter(
-    (rec) => rec.action.toLowerCase() === actionSeg || rec.action.toLowerCase() === toolName.toLowerCase()
-  );
+  const exactActionMatches = pending.filter((rec) => matchesAction(rec.action));
 
   const target = exactActionMatches.length === 1 ? exactActionMatches[0] : null;
 

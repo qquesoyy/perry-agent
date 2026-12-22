@@ -547,8 +547,10 @@ export function isPerrySession(
         const dir = asNonEmptyString(rawDir);
         if (!dir) continue;
         const normalizedDir = path.posix.normalize(dir.replaceAll("\\", "/"));
+        if (/^[A-Za-z]:\/?$/.test(normalizedDir) || normalizedDir === "/") continue;
         if (!path.isAbsolute(normalizedDir)) continue;
         const resolvedDir = path.resolve(normalizedDir);
+        if (resolvedDir === path.parse(resolvedDir).root) continue;
         const prefix = resolvedDir.endsWith(path.sep)
           ? resolvedDir
           : resolvedDir + path.sep;

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readProfileTimezone, readScheduleConfig } from "../proactive/runner.js";
+import { removeLocalSchedules } from "../proactive/scheduler.js";
 import type { ScheduleConfig } from "../types.js";
 import { verifyKeyCheck } from "../vault/crypto.js";
 import {
@@ -425,10 +426,15 @@ export async function runUninstall(
     opts?.workspaceDir ?? process.env.PERRY_AGENT_HOME ?? process.cwd()
   );
 
-  const [agRes, claudeRes, codexRes] = await Promise.all([
+  const [agRes, claudeRes, codexRes, schedRes] = await Promise.all([
     uninstallAntigravity({ homeDir, dryRun: opts?.dryRun }),
     uninstallClaude({ homeDir, dryRun: opts?.dryRun }),
     uninstallCodex({ homeDir, dryRun: opts?.dryRun }),
+    removeLocalSchedules({
+      platform: process.platform,
+      homeDir,
+      dryRun: opts?.dryRun,
+    }),
   ]);
 
   const removed = [
@@ -437,6 +443,7 @@ export async function runUninstall(
     ...claudeRes.removedSkills,
     ...codexRes.updatedFiles,
     ...codexRes.removedSkills,
+    ...schedRes.removed,
   ];
 
   let vaultDeleted = false;

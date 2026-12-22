@@ -55,25 +55,34 @@ function sanitizeBody(body: string): string {
     : `${cleaned.slice(0, MAX_BODY_LENGTH - 1).trimEnd()}…`;
 }
 
+const NOTIFY_TIMEOUT_MS = 10_000;
+
 async function defaultOsTransport(title: string, body: string): Promise<void> {
   switch (process.platform) {
     case "darwin":
-      await execFileAsync("osascript", [
-        "-e",
-        "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
-        "--",
-        title,
-        body,
-      ]);
+      await execFileAsync(
+        "osascript",
+        [
+          "-e",
+          "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+          "--",
+          title,
+          body,
+        ],
+        { timeout: NOTIFY_TIMEOUT_MS }
+      );
       return;
     case "linux":
-      await execFileAsync("notify-send", ["--", title, body]);
+      await execFileAsync("notify-send", ["--", title, body], {
+        timeout: NOTIFY_TIMEOUT_MS,
+      });
       return;
     case "win32":
       await execFileAsync(
         "powershell.exe",
         ["-NoProfile", "-NonInteractive", "-Command", POWERSHELL_TOAST_SCRIPT],
         {
+          timeout: NOTIFY_TIMEOUT_MS,
           env: {
             ...process.env,
             PERRY_NOTIFY_TITLE: title,

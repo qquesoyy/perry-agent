@@ -1,0 +1,163 @@
+name: Perry Vault Auto-Merge
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: perry-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  vault-only-automerge:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate vault-only files and auto-merge
+        uses: actions/github-script@v7
+        with:
+          script: |
+            // PERRY-AUTOMERGE-VALIDATOR:START
+            function validateVaultOnlyPullRequest({
+              files,
+              baseExistingFiles = [],
+              changedFilesCount,
+            }) {
+              const EVENT_RE =
+                /^vault\/events\/(profile|onboarding|memory|task|goal|habit|life_log|research|file_ref|comms_snapshot|trust_policy|approval|handoff|ritual_run|schedule)\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\/\d{13}-[0-9a-f]{8}\.enc$/;
+              const TRANSCRIPT_RE =
+                /^vault\/transcripts\/(antigravity|claude|codex)\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\/\d{13}-[0-9a-f]{8}\.enc$/;
+              const BOOTSTRAP_RE = /^vault\/(manifest\.json|keycheck\.enc)$/;
+
+              if (!Array.isArray(files) || files.length === 0) {
+                return { ok: false, reason: "PR has no changed files" };
+              }
+              if (
+                typeof changedFilesCount === "number" &&
+                files.length !== changedFilesCount
+              ) {
+                return {
+                  ok: false,
+                  reason: "Changed file count mismatch (possible pagination truncation)",
+                };
+              }
+
+              const existing = new Set(baseExistingFiles);
+              for (const file of files) {
+                if (!file || typeof file.filename !== "string") {
+                  return { ok: false, reason: "Invalid file entry" };
+                }
+                if (file.status !== "added") {
+                  return {
+                    ok: false,
+                    reason: `Disallowed status "${String(file.status)}" for ${file.filename}`,
+                  };
+                }
+                if (
+                  file.previous_filename !== undefined &&
+                  file.previous_filename !== null
+                ) {
+                  return {
+                    ok: false,
+                    reason: `Renamed or copied file disallowed: ${file.filename}`,
+                  };
+                }
+                if (EVENT_RE.test(file.filename) || TRANSCRIPT_RE.test(file.filename)) {
+                  continue;
+                }
+                if (BOOTSTRAP_RE.test(file.filename)) {
+                  if (existing.has(file.filename)) {
+                    return {
+                      ok: false,
+                      reason: `Bootstrap file already exists on base branch: ${file.filename}`,
+                    };
+                  }
+                  continue;
+                }
+                return { ok: false, reason: `Disallowed path: ${file.filename}` };
+              }
+
+              return { ok: true };
+            }
+            // PERRY-AUTOMERGE-VALIDATOR:END
+
+            const { owner, repo } = context.repo;
+            const pullNumber = context.payload.pull_request?.number;
+            if (!pullNumber) {
+              core.setFailed("Missing pull request number in event payload.");
+              return;
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: pullNumber,
+            });
+
+            if (pr.draft) {
+              core.info("Skipping draft pull request.");
+              return;
+            }
+            if (
+              !pr.base.repo?.full_name ||
+              pr.head.repo?.full_name !== pr.base.repo?.full_name
+            ) {
+              core.setFailed("Refusing auto-merge for cross-repository or fork PR.");
+              return;
+            }
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: pullNumber,
+              per_page: 100,
+            });
+
+            const bootstrapPaths = new Set([
+              "vault/manifest.json",
+              "vault/keycheck.enc",
+            ]);
+            const baseExistingFiles = [];
+            for (const file of files) {
+              if (!bootstrapPaths.has(file.filename)) continue;
+              try {
+                await github.rest.repos.getContent({
+                  owner,
+                  repo,
+                  path: file.filename,
+                  ref: pr.base.sha,
+                });
+                baseExistingFiles.push(file.filename);
+              } catch (err) {
+                if (err && err.status === 404) {
+                  continue;
+                }
+                throw err;
+              }
+            }
+
+            const verdict = validateVaultOnlyPullRequest({
+              files,
+              baseExistingFiles,
+              changedFilesCount: pr.changed_files,
+            });
+            if (!verdict.ok) {
+              core.setFailed(`Auto-merge rejected: ${verdict.reason}`);
+              return;
+            }
+
+            const iso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+            await github.rest.pulls.merge({
+              owner,
+              repo,
+              pull_number: pullNumber,
+              sha: pr.head.sha,
+              merge_method: "squash",
+              commit_title: `perry: sync ${iso}`,
+              commit_message: "",
+            });
+            core.info(`Auto-merged vault-only PR #${pullNumber}`);

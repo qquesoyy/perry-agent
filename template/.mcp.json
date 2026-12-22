@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "perry-agent": {
+      "command": "node",
+      "args": [".perry/bin/perry.mjs", "mcp"]
+    }
+  }
+}

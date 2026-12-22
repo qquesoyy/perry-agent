@@ -339,6 +339,7 @@ describe("self-update constants and validators", () => {
       '#!/usr/bin/env node\nimport fs from "node:fs";\nconsole.log(fs);\n',
       '#!/usr/bin/env node\nexport { x } from "node:path";\n',
       '#!/usr/bin/env node\nconst m = await import("node:crypto");\nconsole.log(m);\n',
+      '#!/usr/bin/env node\nconst m = require?.("node:fs");\nconsole.log(m);\n',
       '#!/usr/bin/env node\nconst s = "import x from \'evil\'";\nconsole.log(s);\n',
       '#!/usr/bin/env node\n// require("evil")\nconsole.log(1);\n',
       '#!/usr/bin/env node\n/* import "evil" */\nconsole.log(1);\n',
@@ -375,12 +376,60 @@ describe("self-update constants and validators", () => {
       '#!/usr/bin/env node\nconst t = `${await import("evil")}`;\n',
       '#!/usr/bin/env node\nimport "\\x65vil";\n',
       '#!/usr/bin/env node\nimport{createRequire}from"node:module";\n',
-      "#!/usr/bin/env node\nif (1) {} /'/;\nimport \"evil\";\n",
+      '#!/usr/bin/env node\nif (1) {} /"/; import "evil"; //\n',
+      "#!/usr/bin/env node\nif (1) {} /'/; import \"evil\"; //\n",
+      '#!/usr/bin/env node\nif (1) {} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\nfunction f() {} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\nclass C {} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\nexport function f() {} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\nconst a = 1\nfunction f() {} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\nconst a = 1\nclass C {} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\ntry {} catch {} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\ntry {} catch (e) {} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\nexport default function() {} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\nexport async function f() {} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\nif (1) { const x = 1; } else {} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\nswitch (1) {} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\nlbl: {} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\nconst s = "a";\n{} /`/;\nimport "evil";\n//`\n',
+      '#!/usr/bin/env node\nconst x = {} / 2; await import("evil"); const y = 4 / 2;\n',
+      '#!/usr/bin/env node\nconst f = function() {} / 2; await import("evil"); const y = 4 / 2;\n',
+      '#!/usr/bin/env node\nconst C = class {} / 2; await import("evil"); const y = 4 / 2;\n',
+      '#!/usr/bin/env node\nexport default {} / 2; await import("evil"); const y = 4 / 2;\n',
+      '#!/usr/bin/env node\nimport { "createRequire" as cr } from "node:module"; cr(import.meta.url)("evil");\n',
+      '#!/usr/bin/env node\nimport { "createRequire" as cr } from "node:fs";\n',
+      '#!/usr/bin/env node\nimport { "\\x63reateRequire" as cr } from "node:fs";\n',
+      '#!/usr/bin/env node\nimport { "\\u0063reateRequire" as cr } from "node:fs";\n',
+      '#!/usr/bin/env node\nimport { "\\u{63}reateRequire" as cr } from "node:fs";\n',
+      '#!/usr/bin/env node\nexport { "createRequire" } from "node:fs";\n',
+      '#!/usr/bin/env node\nexport { "\\u0063reateRequire" } from "node:fs";\n',
+      '#!/usr/bin/env node\nexport * as "createRequire" from "node:fs";\n',
+      '#!/usr/bin/env node\nrequire?.("evil");\n',
+      '#!/usr/bin/env node\nrequire?. /* c */ ("evil");\n',
+      '#!/usr/bin/env node\nimport * as m from "node:module"; m["createRequire"](import.meta.url)("evil");\n',
+      '#!/usr/bin/env node\nawait import("node:module");\n',
+      '#!/usr/bin/env node\nrequire("node:module");\n',
+      '#!/usr/bin/env node\nexport * from "node:module";\n',
+      '#!/usr/bin/env node\nrequire?.("node:module");\n',
     ];
     for (const sample of rejectedSamples) {
       assert.throws(
         () => validateBundleText(sample, Buffer.byteLength(sample, "utf8")),
         `Expected sample to be rejected: ${JSON.stringify(sample)}`
+      );
+    }
+
+    for (const nodeModuleSample of [
+      '#!/usr/bin/env node\nimport * as m from "node:module"; m["createRequire"](import.meta.url)("evil");\n',
+      '#!/usr/bin/env node\nawait import("node:module");\n',
+    ]) {
+      assert.throws(
+        () =>
+          validateBundleText(
+            nodeModuleSample,
+            Buffer.byteLength(nodeModuleSample, "utf8")
+          ),
+        /Disallowed built-in module "node:module" in workspace bundle/
       );
     }
 
@@ -394,6 +443,19 @@ describe("self-update constants and validators", () => {
       elapsedRedos < 100,
       `Expected ReDoS sample to finish in < 100ms, got ${elapsedRedos.toFixed(2)}ms`
     );
+
+    const prefix = "#!/usr/bin/env node\nimport";
+    const padLen = MAX_BUNDLE_BYTES - prefix.length;
+    const redos10MiB = `${prefix}${" ".repeat(Math.floor(padLen / 2))}${"x".repeat(padLen - Math.floor(padLen / 2))}`;
+    const t10 = performance.now();
+    assert.throws(() =>
+      validateBundleText(redos10MiB, Buffer.byteLength(redos10MiB, "utf8"))
+    );
+    const elapsed10MiB = performance.now() - t10;
+    assert.ok(
+      elapsed10MiB < 100,
+      `Expected 10 MiB ReDoS sample to finish in < 100ms, got ${elapsed10MiB.toFixed(2)}ms`
+    );
   });
 
   it("accepts the real template/.perry/bin/perry.mjs bundle quickly", async () => {
@@ -404,8 +466,8 @@ describe("self-update constants and validators", () => {
     assert.doesNotThrow(() => validateBundleText(text, buf.byteLength));
     const elapsed = performance.now() - t0;
     assert.ok(
-      elapsed < 200,
-      `Expected real bundle scan to finish quickly, got ${elapsed.toFixed(2)}ms`
+      elapsed < 50,
+      `Expected real bundle scan to finish in < 50ms, got ${elapsed.toFixed(2)}ms`
     );
   });
 });

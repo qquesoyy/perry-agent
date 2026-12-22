@@ -68,7 +68,15 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   "else",
   "do",
 ]);
-const COND_KEYWORDS = new Set(["if", "while", "for", "with"]);
+const COND_KEYWORDS = new Set([
+  "if",
+  "while",
+  "for",
+  "with",
+  "switch",
+  "catch",
+]);
+const BLOCK_KEYWORDS = new Set(["else", "do", "try", "finally", "catch"]);
 
 function redactUrlAndSecrets(text: string): string {
   return text
@@ -331,16 +339,182 @@ function readStaticSpecifier(
   return { ok: false, label: "unterminated specifier", end: n };
 }
 
+function readDecodedStringLiteral(
+  src: string,
+  start: number
+): { value: string; end: number } {
+  const n = src.length;
+  const quote = src[start];
+  let pos = start + 1;
+  let value = "";
+  while (pos < n) {
+    const ch = src[pos];
+    if (ch === "\\") {
+      if (pos + 1 >= n) {
+        return { value, end: n };
+      }
+      const next = src[pos + 1];
+      if (next === "\n" || next === "\u2028" || next === "\u2029") {
+        pos += 2;
+        continue;
+      }
+      if (next === "\r") {
+        pos += src[pos + 2] === "\n" ? 3 : 2;
+        continue;
+      }
+      if (next === "x" && pos + 3 < n) {
+        const hex = src.slice(pos + 2, pos + 4);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          value += String.fromCharCode(parseInt(hex, 16));
+          pos += 4;
+          continue;
+        }
+      }
+      if (next === "u" && pos + 2 < n) {
+        if (src[pos + 2] === "{") {
+          let cp = 0;
+          let scan = pos + 3;
+          let digits = 0;
+          let valid = true;
+          while (scan < n && src[scan] !== "}") {
+            const c = src.charCodeAt(scan);
+            let digit = -1;
+            if (c >= 48 && c <= 57) digit = c - 48;
+            else if (c >= 65 && c <= 70) digit = c - 55;
+            else if (c >= 97 && c <= 102) digit = c - 87;
+            else {
+              valid = false;
+              break;
+            }
+            digits += 1;
+            cp = cp <= 0x10ffff ? cp * 16 + digit : 0x110000;
+            scan += 1;
+          }
+          if (
+            valid &&
+            digits > 0 &&
+            scan < n &&
+            src[scan] === "}" &&
+            cp <= 0x10ffff
+          ) {
+            value += String.fromCodePoint(cp);
+            pos = scan + 1;
+            continue;
+          }
+          pos = scan;
+          continue;
+        }
+        if (pos + 5 < n) {
+          const hex = src.slice(pos + 2, pos + 6);
+          if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+            value += String.fromCharCode(parseInt(hex, 16));
+            pos += 6;
+            continue;
+          }
+        }
+      }
+      switch (next) {
+        case "n":
+          value += "\n";
+          break;
+        case "r":
+          value += "\r";
+          break;
+        case "t":
+          value += "\t";
+          break;
+        case "b":
+          value += "\b";
+          break;
+        case "f":
+          value += "\f";
+          break;
+        case "v":
+          value += "\v";
+          break;
+        case "0":
+          value += "\0";
+          break;
+        default:
+          value += next;
+          break;
+      }
+      pos += 2;
+      continue;
+    }
+    if (quote !== "`" && (ch === "\n" || ch === "\r")) {
+      return { value, end: pos + 1 };
+    }
+    if (ch === quote) {
+      return { value, end: pos + 1 };
+    }
+    value += ch;
+    pos += 1;
+  }
+  return { value, end: n };
+}
+
+function validateNodeSpecifier(spec: string, violations: Set<string>): void {
+  if (spec === "node:module") {
+    violations.add(
+      'Disallowed built-in module "node:module" in workspace bundle'
+    );
+    return;
+  }
+  if (!spec.startsWith("node:")) {
+    violations.add(spec);
+  }
+}
+
 function scanBundleImports(content: string): string[] {
   const n = content.length;
   const violations = new Set<string>();
-  const braceStack: Array<"brace" | "template"> = [];
-  const parenStack: boolean[] = [];
+  const braceStack: Array<"block" | "expr" | "template"> = [];
+  const parenStack: Array<"cond" | "fn_decl" | "expr"> = [];
 
   let i = content.indexOf("\n") + 1;
+  let bracketDepth = 0;
   let canStartRegex = true;
+  let atStmtStart = true;
+  let nextBraceIsBlock = false;
   let prevIsDot = false;
   let lastIdentWasCond = false;
+  let prevWasStmtStartIdent = false;
+  let hadNewline = false;
+  let pendingExportDecl = false;
+  let pendingAsyncDecl = false;
+  let pendingFnDecl = false;
+  let pendingClassDecl = false;
+
+  const inStatementContainer = (): boolean =>
+    parenStack.length === 0 &&
+    bracketDepth === 0 &&
+    (braceStack.length === 0 ||
+      braceStack[braceStack.length - 1] === "block");
+
+  const resetFlags = (opts: {
+    regex: boolean;
+    stmtStart?: boolean;
+    nextBlock?: boolean;
+    dot?: boolean;
+    cond?: boolean;
+    stmtIdent?: boolean;
+    keepExport?: boolean;
+    keepAsync?: boolean;
+    keepFn?: boolean;
+    keepClass?: boolean;
+  }): void => {
+    canStartRegex = opts.regex;
+    atStmtStart = opts.stmtStart ?? false;
+    nextBraceIsBlock = opts.nextBlock ?? false;
+    prevIsDot = opts.dot ?? false;
+    lastIdentWasCond = opts.cond ?? false;
+    prevWasStmtStartIdent = opts.stmtIdent ?? false;
+    if (!opts.keepExport) pendingExportDecl = false;
+    if (!opts.keepAsync) pendingAsyncDecl = false;
+    if (!opts.keepFn) pendingFnDecl = false;
+    if (!opts.keepClass) pendingClassDecl = false;
+  };
 
   const validateCallSpecifier = (
     kind: "import" | "require",
@@ -357,9 +531,7 @@ function scanBundleImports(content: string): string[] {
       violations.add(`${kind}(non-literal expression)`);
       return spec.end;
     }
-    if (!spec.value.startsWith("node:")) {
-      violations.add(spec.value);
-    }
+    validateNodeSpecifier(spec.value, violations);
     return afterSpec + 1;
   };
 
@@ -373,9 +545,7 @@ function scanBundleImports(content: string): string[] {
       violations.add(`${kind}(${spec.label})`);
       return specPos;
     }
-    if (!spec.value.startsWith("node:")) {
-      violations.add(spec.value);
-    }
+    validateNodeSpecifier(spec.value, violations);
     return spec.end;
   };
 
@@ -396,16 +566,14 @@ function scanBundleImports(content: string): string[] {
         continue;
       }
       if (ch === "`") {
-        canStartRegex = false;
-        prevIsDot = false;
-        lastIdentWasCond = false;
+        resetFlags({ regex: false });
+        hadNewline = false;
         return pos + 1;
       }
       if (ch === "$" && content[pos + 1] === "{") {
         braceStack.push("template");
-        canStartRegex = true;
-        prevIsDot = false;
-        lastIdentWasCond = false;
+        resetFlags({ regex: true });
+        hadNewline = false;
         return pos + 2;
       }
       pos += 1;
@@ -426,25 +594,40 @@ function scanBundleImports(content: string): string[] {
       ch === "\v" ||
       (code >= 128 && /\s/.test(ch))
     ) {
+      if (ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029") {
+        hadNewline = true;
+      }
       i += 1;
       continue;
     }
 
-    if (ch === "/") {
-      const next = content[i + 1];
-      if (next === "/") {
-        i += 2;
-        while (i < n && content[i] !== "\n" && content[i] !== "\r") {
-          i += 1;
+    if (ch === "/" && content[i + 1] === "/") {
+      i += 2;
+      while (i < n && content[i] !== "\n" && content[i] !== "\r") {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "/" && content[i + 1] === "*") {
+      i += 2;
+      const end = content.indexOf("*/", i);
+      const commentEnd = end === -1 ? n : end;
+      for (let k = i; k < commentEnd; k += 1) {
+        const cc = content[k];
+        if (cc === "\n" || cc === "\r" || cc === "\u2028" || cc === "\u2029") {
+          hadNewline = true;
+          break;
         }
-        continue;
       }
-      if (next === "*") {
-        i += 2;
-        const end = content.indexOf("*/", i);
-        i = end === -1 ? n : end + 2;
-        continue;
-      }
+      i = end === -1 ? n : end + 2;
+      continue;
+    }
+
+    const tokenHadNewline = hadNewline;
+    hadNewline = false;
+
+    if (ch === "/") {
       if (canStartRegex) {
         i += 1;
         let inCharClass = false;
@@ -470,23 +653,17 @@ function scanBundleImports(content: string): string[] {
           }
           i += 1;
         }
-        canStartRegex = false;
-        prevIsDot = false;
-        lastIdentWasCond = false;
+        resetFlags({ regex: false });
         continue;
       }
-      canStartRegex = true;
-      prevIsDot = false;
-      lastIdentWasCond = false;
+      resetFlags({ regex: true });
       i += 1;
       continue;
     }
 
     if (ch === '"' || ch === "'") {
       i = skipQuotedString(content, i);
-      canStartRegex = false;
-      prevIsDot = false;
-      lastIdentWasCond = false;
+      resetFlags({ regex: false });
       continue;
     }
 
@@ -497,6 +674,9 @@ function scanBundleImports(content: string): string[] {
 
     if (isIdentStart(content, i)) {
       const isPropertyAccess = prevIsDot;
+      const wasAtStmtStart = atStmtStart;
+      const wasAfterExportDecl = pendingExportDecl;
+      const wasAfterAsyncDecl = pendingAsyncDecl;
       prevIsDot = false;
       const { ident, end } = readIdent(i);
 
@@ -509,26 +689,22 @@ function scanBundleImports(content: string): string[] {
         const nextCh = content[afterImport];
         if (nextCh === "(") {
           i = validateCallSpecifier("import", afterImport);
-          canStartRegex = false;
-          lastIdentWasCond = false;
+          resetFlags({ regex: false });
           continue;
         }
         if (nextCh === ".") {
           i = end;
-          canStartRegex = false;
-          lastIdentWasCond = false;
+          resetFlags({ regex: false });
           continue;
         }
         if (nextCh === ":") {
           i = afterImport + 1;
-          canStartRegex = true;
-          lastIdentWasCond = false;
+          resetFlags({ regex: true, stmtStart: prevWasStmtStartIdent });
           continue;
         }
         if (nextCh === '"' || nextCh === "'" || nextCh === "`") {
           i = validateFromSpecifier("import", afterImport);
-          canStartRegex = false;
-          lastIdentWasCond = false;
+          resetFlags({ regex: false, stmtStart: inStatementContainer() });
           continue;
         }
 
@@ -560,7 +736,11 @@ function scanBundleImports(content: string): string[] {
           }
           if (ich === '"' || ich === "'" || ich === "`") {
             if (braceDepth > 0) {
-              j = skipQuotedString(content, j);
+              const str = readDecodedStringLiteral(content, j);
+              if (str.value === "createRequire") {
+                violations.add("createRequire");
+              }
+              j = str.end;
               continue;
             }
             break;
@@ -594,8 +774,7 @@ function scanBundleImports(content: string): string[] {
           violations.add("import(unparsed)");
           i = j;
         }
-        canStartRegex = false;
-        lastIdentWasCond = false;
+        resetFlags({ regex: false, stmtStart: inStatementContainer() });
         continue;
       }
 
@@ -604,8 +783,7 @@ function scanBundleImports(content: string): string[] {
         const nextCh = content[afterExport];
         if (nextCh === ":") {
           i = afterExport + 1;
-          canStartRegex = true;
-          lastIdentWasCond = false;
+          resetFlags({ regex: true, stmtStart: prevWasStmtStartIdent });
           continue;
         }
         if (nextCh === "*") {
@@ -623,7 +801,11 @@ function scanBundleImports(content: string): string[] {
                 content[j] === "'" ||
                 content[j] === "`"
               ) {
-                j = skipQuotedString(content, j);
+                const str = readDecodedStringLiteral(content, j);
+                if (str.value === "createRequire") {
+                  violations.add("createRequire");
+                }
+                j = str.end;
               } else if (j < n && isIdentStart(content, j)) {
                 const nsTok = readIdent(j);
                 if (nsTok.ident === "createRequire") {
@@ -647,8 +829,7 @@ function scanBundleImports(content: string): string[] {
             violations.add("export(unparsed)");
             i = j;
           }
-          canStartRegex = false;
-          lastIdentWasCond = false;
+          resetFlags({ regex: false, stmtStart: inStatementContainer() });
           continue;
         }
         if (nextCh === "{") {
@@ -665,7 +846,11 @@ function scanBundleImports(content: string): string[] {
               braceDepth -= 1;
               j += 1;
             } else if (ech === '"' || ech === "'" || ech === "`") {
-              j = skipQuotedString(content, j);
+              const str = readDecodedStringLiteral(content, j);
+              if (str.value === "createRequire") {
+                violations.add("createRequire");
+              }
+              j = str.end;
             } else if (isIdentStart(content, j)) {
               const eTok = readIdent(j);
               if (eTok.ident === "createRequire") {
@@ -681,34 +866,78 @@ function scanBundleImports(content: string): string[] {
             const maybeFrom = readIdent(afterBrace);
             if (maybeFrom.ident === "from") {
               i = validateFromSpecifier("export", maybeFrom.end);
-              canStartRegex = false;
-              lastIdentWasCond = false;
+              resetFlags({ regex: false, stmtStart: inStatementContainer() });
               continue;
             }
           }
           i = afterBrace;
-          canStartRegex = false;
-          lastIdentWasCond = false;
+          resetFlags({ regex: false, stmtStart: inStatementContainer() });
           continue;
         }
         i = afterExport;
-        canStartRegex = true;
-        lastIdentWasCond = false;
+        resetFlags({ regex: true });
+        pendingExportDecl = true;
         continue;
       }
 
       if (!isPropertyAccess && ident === "require") {
         const afterReq = skipTrivia(content, end);
+        let callParenPos = -1;
         if (content[afterReq] === "(") {
-          i = validateCallSpecifier("require", afterReq);
-          canStartRegex = false;
-          lastIdentWasCond = false;
+          callParenPos = afterReq;
+        } else if (content[afterReq] === "?" && content[afterReq + 1] === ".") {
+          const afterOpt = skipTrivia(content, afterReq + 2);
+          if (content[afterOpt] === "(") {
+            callParenPos = afterOpt;
+          }
+        }
+        if (callParenPos !== -1) {
+          i = validateCallSpecifier("require", callParenPos);
+          resetFlags({ regex: false });
           continue;
         }
       }
 
-      lastIdentWasCond = !isPropertyAccess && COND_KEYWORDS.has(ident);
-      canStartRegex = !isPropertyAccess && REGEX_PRECEDING_KEYWORDS.has(ident);
+      const isDeclPos =
+        wasAtStmtStart ||
+        (tokenHadNewline && !canStartRegex && inStatementContainer());
+      const isDefaultAfterExport =
+        !isPropertyAccess && ident === "default" && wasAfterExportDecl;
+      const isAsyncDecl =
+        !isPropertyAccess &&
+        ident === "async" &&
+        (isDeclPos || wasAfterExportDecl);
+      const isFnDecl =
+        !isPropertyAccess &&
+        ident === "function" &&
+        (isDeclPos || wasAfterExportDecl || wasAfterAsyncDecl);
+      const isClassDecl =
+        !isPropertyAccess &&
+        ident === "class" &&
+        (isDeclPos || wasAfterExportDecl);
+      const isKeyword =
+        !isPropertyAccess &&
+        (COND_KEYWORDS.has(ident) ||
+          BLOCK_KEYWORDS.has(ident) ||
+          REGEX_PRECEDING_KEYWORDS.has(ident));
+      const keepFn = pendingFnDecl && !isFnDecl && !isClassDecl && !isAsyncDecl;
+      const keepClass =
+        pendingClassDecl && !isFnDecl && !isClassDecl && !isAsyncDecl;
+
+      resetFlags({
+        regex:
+          isDefaultAfterExport ||
+          (!isPropertyAccess && REGEX_PRECEDING_KEYWORDS.has(ident)),
+        cond: !isPropertyAccess && COND_KEYWORDS.has(ident),
+        nextBlock: !isPropertyAccess && BLOCK_KEYWORDS.has(ident),
+        stmtIdent: wasAtStmtStart && !isPropertyAccess && !isKeyword,
+        keepExport: isDefaultAfterExport,
+        keepFn,
+        keepClass,
+      });
+      if (isAsyncDecl) pendingAsyncDecl = true;
+      if (isFnDecl) pendingFnDecl = true;
+      if (isClassDecl) pendingClassDecl = true;
       i = end;
       continue;
     }
@@ -738,46 +967,52 @@ function scanBundleImports(content: string): string[] {
         }
         break;
       }
-      canStartRegex = false;
-      prevIsDot = false;
-      lastIdentWasCond = false;
+      resetFlags({ regex: false });
       continue;
     }
 
     if (ch === ".") {
       if (content[i + 1] === "." && content[i + 2] === ".") {
         i += 3;
-        canStartRegex = true;
-        prevIsDot = false;
+        resetFlags({ regex: true });
       } else {
         i += 1;
-        canStartRegex = false;
-        prevIsDot = true;
+        resetFlags({ regex: false, dot: true, keepClass: pendingClassDecl });
       }
-      lastIdentWasCond = false;
       continue;
     }
 
     if (ch === "(") {
-      parenStack.push(lastIdentWasCond);
-      canStartRegex = true;
-      prevIsDot = false;
-      lastIdentWasCond = false;
+      parenStack.push(
+        lastIdentWasCond ? "cond" : pendingFnDecl ? "fn_decl" : "expr"
+      );
+      resetFlags({ regex: true, keepClass: pendingClassDecl });
       i += 1;
       continue;
     }
     if (ch === ")") {
-      canStartRegex = parenStack.pop() ?? false;
-      prevIsDot = false;
-      lastIdentWasCond = false;
+      const parenKind = parenStack.pop() ?? "expr";
+      resetFlags({
+        regex: parenKind === "cond",
+        stmtStart: parenKind === "cond",
+        nextBlock: parenKind === "fn_decl",
+        keepClass: pendingClassDecl,
+      });
       i += 1;
       continue;
     }
     if (ch === "{") {
-      braceStack.push("brace");
-      canStartRegex = true;
-      prevIsDot = false;
-      lastIdentWasCond = false;
+      const isBlock =
+        nextBraceIsBlock ||
+        atStmtStart ||
+        (tokenHadNewline && !canStartRegex && inStatementContainer()) ||
+        (pendingClassDecl && parenStack.length === 0 && bracketDepth === 0);
+      braceStack.push(isBlock ? "block" : "expr");
+      resetFlags({
+        regex: true,
+        stmtStart: isBlock,
+        keepClass: pendingClassDecl && !isBlock,
+      });
       i += 1;
       continue;
     }
@@ -787,30 +1022,54 @@ function scanBundleImports(content: string): string[] {
         i = scanTemplateBody(i + 1);
         continue;
       }
-      canStartRegex = false;
-      prevIsDot = false;
-      lastIdentWasCond = false;
+      const wasBlock = kind === "block";
+      resetFlags({
+        regex: wasBlock,
+        stmtStart: wasBlock && inStatementContainer(),
+        keepClass: pendingClassDecl,
+      });
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      bracketDepth += 1;
+      resetFlags({ regex: true, keepClass: pendingClassDecl });
       i += 1;
       continue;
     }
     if (ch === "]") {
-      canStartRegex = false;
-      prevIsDot = false;
-      lastIdentWasCond = false;
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      resetFlags({ regex: false, keepClass: pendingClassDecl });
       i += 1;
       continue;
     }
+    if (ch === ";") {
+      resetFlags({ regex: true, stmtStart: inStatementContainer() });
+      i += 1;
+      continue;
+    }
+    if (ch === ":") {
+      resetFlags({ regex: true, stmtStart: prevWasStmtStartIdent });
+      i += 1;
+      continue;
+    }
+    if (ch === "*" && pendingFnDecl) {
+      resetFlags({ regex: false, keepFn: true });
+      i += 1;
+      continue;
+    }
+    if (ch === "=" && content[i + 1] === ">") {
+      resetFlags({ regex: true, nextBlock: true });
+      i += 2;
+      continue;
+    }
     if ((ch === "+" || ch === "-") && content[i + 1] === ch) {
-      canStartRegex = false;
-      prevIsDot = false;
-      lastIdentWasCond = false;
+      resetFlags({ regex: false });
       i += 2;
       continue;
     }
 
-    canStartRegex = true;
-    prevIsDot = false;
-    lastIdentWasCond = false;
+    resetFlags({ regex: true });
     i += 1;
   }
 
@@ -836,8 +1095,14 @@ export function validateBundleText(content: string, byteLength: number): void {
 
   const violations = scanBundleImports(content);
   if (violations.length > 0) {
+    const hasDisallowedBuiltin = violations.some((v) =>
+      v.startsWith("Disallowed built-in module ")
+    );
+    if (hasDisallowedBuiltin && violations.length === 1) {
+      throw new Error(`Invalid bundle: ${violations[0]}`);
+    }
     throw new Error(
-      `Invalid bundle: contains non-node:* import(s): ${violations.join(", ")}`
+      `Invalid bundle: contains ${hasDisallowedBuiltin ? "disallowed" : "non-node:*"} import(s): ${violations.join(", ")}`
     );
   }
 }

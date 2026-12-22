@@ -121,6 +121,17 @@ const FORBIDDEN_TOOL_TOKENS = new Set<string>([
   "reply",
   "forward",
   "compose",
+  "book",
+  "invite",
+  "publish",
+  "merge",
+  "decline",
+  "share",
+  "enable",
+  "disable",
+  "and",
+  "or",
+  "then",
   "loosen",
   "escalate",
   "approve",
@@ -195,26 +206,27 @@ function isSafeApprovedTool(rawName: string): boolean {
     return false;
   }
 
-  const segments = name.split(/[:/.]|__/).filter(Boolean);
-  const lastSegment = segments[segments.length - 1] ?? name;
-  const allTokens = splitIdentifierTokens(name);
-
-  // Any reference to the perry/perry-agent namespace must match SAFE_READ_ONLY_PERRY_TOOLS verbatim.
-  if (
-    segments.some((seg) => /^perry($|[_-])/i.test(seg)) ||
-    allTokens.includes("perry")
-  ) {
+  // Any name mentioning "perry" must match SAFE_READ_ONLY_PERRY_TOOLS verbatim.
+  if (name.toLowerCase().includes("perry")) {
     return SAFE_READ_ONLY_PERRY_SET.has(name);
   }
 
+  const allTokens = splitIdentifierTokens(name);
   if (allTokens.length === 0) return false;
   if (allTokens.some((tok) => FORBIDDEN_TOOL_TOKENS.has(tok))) {
     return false;
   }
 
-  // Third-party connectors must declare an explicit read-only action verb in the tool segment.
+  // Third-party connectors must start their tool segment with a read-only verb
+  // (either <verb>_<obj> after a namespace separator, or flat <service>_<verb>_<obj>).
+  const segments = name.split(/[:/.]|__/).filter(Boolean);
+  const lastSegment = segments[segments.length - 1] ?? name;
   const actionTokens = splitIdentifierTokens(lastSegment);
-  return actionTokens.some((tok) => ALLOWED_READ_ONLY_VERBS.has(tok));
+  if (actionTokens.length === 0) return false;
+  return (
+    ALLOWED_READ_ONLY_VERBS.has(actionTokens[0]) ||
+    (actionTokens.length >= 2 && ALLOWED_READ_ONLY_VERBS.has(actionTokens[1]))
+  );
 }
 
 export function buildHeadlessAllowlist(approvedReadOnlyTools?: string[]): string[] {

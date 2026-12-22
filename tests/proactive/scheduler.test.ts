@@ -141,6 +141,9 @@ test("generateAntigravitySidecar emits valid sidecar schema with CRON_TZ, --, re
   const args = sidecar.args as string[];
   assert.equal(args[0], "CRON_TZ=Europe/Moscow 30 8 * * *");
   assert.ok(args.includes("--"));
+  const prompt = args[args.indexOf("--") + 1];
+  assert.match(prompt, /quiet hours/i);
+  assert.match(prompt, /22:00-08:00/);
 
   const perms = sidecar.agent_permissions as { access_grants: string[] };
   assert.ok(perms && Array.isArray(perms.access_grants));
@@ -157,7 +160,11 @@ test("generateAntigravitySidecar emits valid sidecar schema with CRON_TZ, --, re
   assert.equal((weekly.args as string[])[0], "CRON_TZ=UTC 15 18 * * 0");
 
   const reminders = generateAntigravitySidecar("deadline", SAMPLE_SCHEDULE, "UTC");
-  assert.equal((reminders.args as string[])[0], "CRON_TZ=UTC 0 * * * *");
+  const reminderArgs = reminders.args as string[];
+  assert.equal(reminderArgs[0], "CRON_TZ=UTC 0 * * * *");
+  const reminderPrompt = reminderArgs[reminderArgs.indexOf("--") + 1];
+  assert.match(reminderPrompt, /quiet hours/i);
+  assert.match(reminderPrompt, /silence rule/i);
 
   assert.throws(() => generateAntigravitySidecar("morning", SAMPLE_SCHEDULE, "Invalid/Zone"));
   assert.throws(() => generateAntigravitySidecar("morning", SAMPLE_SCHEDULE, "UTC\nrm -rf /"));
@@ -239,7 +246,7 @@ test("applyLocalSchedules writes artifacts inside configRoot, supports dryRun, d
     const parsedWin = JSON.parse(await readFile(winSpecPath, "utf8")) as { args: string[] };
     assert.equal(parsedWin.args[0], "/Create");
 
-    // Empty vault falls back to DEFAULT_SCHEDULE_CONFIG (4 rituals on darwin -> 8 artifacts)
+    // Empty vault falls back to DEFAULT_SCHEDULE_CONFIG and resolves an absolute default perryBin
     const emptyVaultStore = new VaultStore(path.join(dir, "empty-vault"), key);
     const defaultPlan = await applyLocalSchedules(emptyVaultStore, {
       platform: "darwin",
@@ -247,6 +254,54 @@ test("applyLocalSchedules writes artifacts inside configRoot, supports dryRun, d
       configRoot: path.join(configRoot, "default"),
     });
     assert.equal(defaultPlan.applied.length, 8);
+
+    const defaultWritten = await applyLocalSchedules(emptyVaultStore, {
+      platform: "darwin",
+      dryRun: false,
+      configRoot: path.join(configRoot, "default-written"),
+    });
+    const defaultPlistPath = defaultWritten.applied.find((p) =>
+      p.endsWith("io.perry-agent.morning.plist")
+    );
+    assert.ok(defaultPlistPath);
+    const defaultPlist = await readFile(defaultPlistPath, "utf8");
+    const binMatch = defaultPlist.match(/<array>\s*<string>([^<]+)<\/string>/);
+    assert.ok(binMatch && path.posix.isAbsolute(binMatch[1]));
+
+    // Explicit relative perryBin is rejected on darwin and linux
+    await assert.rejects(() =>
+      applyLocalSchedules(store, {
+        platform: "darwin",
+        dryRun: true,
+        configRoot: path.join(configRoot, "rel-mac"),
+        perryBin: "perry",
+      })
+    );
+    await assert.rejects(() =>
+      applyLocalSchedules(store, {
+        platform: "linux",
+        dryRun: true,
+        configRoot: path.join(configRoot, "rel-linux"),
+        perryBin: "./bin/perry",
+      })
+    );
+
+    // profile.timezone overrides schedule.timezone in sidecar CRON_TZ
+    await store.put("profile", "default", { timezone: "America/New_York" });
+    const tzApplied = await applyLocalSchedules(store, {
+      platform: "linux",
+      dryRun: false,
+      configRoot: path.join(configRoot, "profile-tz"),
+      perryBin: "/usr/local/bin/perry",
+    });
+    const tzSidecarPath = tzApplied.applied.find((p) =>
+      p.endsWith("perry-agent-morning/sidecar.json")
+    );
+    assert.ok(tzSidecarPath);
+    const tzSidecar = JSON.parse(await readFile(tzSidecarPath, "utf8")) as {
+      args: string[];
+    };
+    assert.match(tzSidecar.args[0], /^CRON_TZ=America\/New_York /);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

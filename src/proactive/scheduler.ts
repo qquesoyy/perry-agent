@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -9,6 +10,7 @@ import type { VaultStore } from "../vault/store.js";
 import {
   buildHeadlessAllowlist,
   canonicalRitualType,
+  readProfileTimezone,
   readScheduleConfig,
   type CanonicalRitualType,
 } from "./runner.js";
@@ -63,6 +65,42 @@ function assertSafePerryBin(perryBin: string): string {
     throw new Error("Invalid perryBin: must be non-empty without control characters");
   }
   return perryBin;
+}
+
+function isAbsolutePerryBin(bin: string, platform: NodeJS.Platform): boolean {
+  if (platform === "win32") {
+    return /^[A-Za-z]:[\\/]/.test(bin) || /^\\\\/.test(bin);
+  }
+  return path.posix.isAbsolute(bin);
+}
+
+async function resolveDefaultPerryBin(platform: NodeJS.Platform): Promise<string> {
+  if (process.platform === platform) {
+    const binName = platform === "win32" ? "perry.exe" : "perry";
+    const mode = platform === "win32" ? constants.F_OK : constants.X_OK;
+    const dirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+    for (const dir of dirs) {
+      const candidate = path.join(dir, binName);
+      if (!isAbsolutePerryBin(candidate, platform)) continue;
+      try {
+        await access(candidate, mode);
+        return candidate;
+      } catch {
+        // Keep searching PATH.
+      }
+    }
+    const argv1 = process.argv[1];
+    if (
+      argv1 &&
+      isAbsolutePerryBin(argv1, platform) &&
+      /^(perry|index)\.(mjs|js|ts)$/i.test(path.basename(argv1))
+    ) {
+      return argv1;
+    }
+  }
+  return platform === "win32"
+    ? "C:\\Program Files\\perry-agent\\perry.exe"
+    : "/usr/local/bin/perry";
 }
 
 function escapeXml(value: string): string {
@@ -283,10 +321,18 @@ export function generateAntigravitySidecar(
     cronExpr = "0 * * * *";
   }
 
+  const quietStart = parseTime(schedule.quiet_hours_start, "quiet_hours_start").text;
+  const quietEnd = parseTime(schedule.quiet_hours_end, "quiet_hours_end").text;
   const accessGrants = buildHeadlessAllowlist(schedule.approved_background_connectors);
+  const quietRule = `Respect quiet hours (${quietStart}-${quietEnd} ${tz}) and do not send notifications during quiet hours.`;
+  const silenceRule =
+    canonical === "reminders"
+      ? " Follow the silence rule: if there are zero due/overdue tasks and zero pending approvals, stay silent and do not notify."
+      : "";
   const prompt = [
     `Run the Perry "${canonical}" ritual.`,
     `First check perry_schedule (list_runs) for today's local date in ${tz} to avoid duplicate runs.`,
+    `${quietRule}${silenceRule}`,
     "Use read-only tools only, produce a concise mobile-first summary, and record completion via perry_schedule (record_run).",
   ].join(" ");
 
@@ -300,8 +346,8 @@ export function generateAntigravitySidecar(
   };
 }
 
-function validateScheduleConfig(schedule: ScheduleConfig): string {
-  const tz = assertValidTimezone(schedule.timezone);
+function validateScheduleConfig(schedule: ScheduleConfig, effectiveTz: string): string {
+  const tz = assertValidTimezone(effectiveTz);
   parseTime(schedule.morning_time, "morning_time");
   parseTime(schedule.evening_time, "evening_time");
   parseTime(schedule.weekly_time, "weekly_time");
@@ -325,13 +371,26 @@ export async function applyLocalSchedules(
     throw new Error(`Unsupported scheduler platform: ${platform}`);
   }
 
-  const perryBin = assertSafePerryBin(opts.perryBin ?? "perry");
+  const perryBin = assertSafePerryBin(
+    opts.perryBin ?? (await resolveDefaultPerryBin(platform))
+  );
+  if (!isAbsolutePerryBin(perryBin, platform)) {
+    throw new Error(
+      `Invalid perryBin for ${platform}: expected an absolute path`
+    );
+  }
   if (platform === "win32" && perryBin.includes('"')) {
     throw new Error("Invalid perryBin for Windows schtasks: double quotes are forbidden");
   }
 
-  const schedule = await readScheduleConfig(store);
-  const timezone = validateScheduleConfig(schedule);
+  const [schedule, profileTz] = await Promise.all([
+    readScheduleConfig(store),
+    readProfileTimezone(store),
+  ]);
+  const timezone = validateScheduleConfig(
+    schedule,
+    profileTz?.trim() || schedule.timezone
+  );
 
   const uniqueRituals: CanonicalRitualType[] = [];
   const seen = new Set<CanonicalRitualType>();
@@ -407,6 +466,7 @@ export async function applyLocalSchedules(
           "LaunchAgents",
           `io.perry-agent.${ritual}.plist`
         );
+        await execFileAsync("launchctl", ["unload", plistPath]).catch(() => {});
         await execFileAsync("launchctl", ["load", "-w", plistPath]);
       }
     } else if (platform === "linux") {

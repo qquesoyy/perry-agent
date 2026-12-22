@@ -156,6 +156,7 @@ test("buildHeadlessAllowlist filters wildcards and unsafe write/send/delete/pay 
     "read_and_invite",
     "get_and_publish",
     "get_and_merge",
+    "mcp__svc__reserve_get_slot",
     "calendar_cancel_event",
     "calendar_reschedule_event",
     "calendar_event",
@@ -214,6 +215,7 @@ test("buildHeadlessAllowlist filters wildcards and unsafe write/send/delete/pay 
     "read_and_invite",
     "get_and_publish",
     "get_and_merge",
+    "mcp__svc__reserve_get_slot",
     "calendar_cancel_event",
     "calendar_reschedule_event",
     "calendar_event",
@@ -583,5 +585,27 @@ test("runRitual enforces max_notifications_per_hour across rituals, respects qui
       notify: async () => ({ sent: true }),
     });
     assert.equal(retryRes.status, "sent");
+  });
+});
+
+test("runRitual serializes concurrent invocations so exactly one notification is sent", async () => {
+  await withTempVault(async ({ store, trust }) => {
+    await seedSchedule(store);
+    const now = new Date("2026-12-22T09:00:00Z");
+    let notifyCount = 0;
+    const notify = async () => {
+      notifyCount += 1;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return { sent: true };
+    };
+
+    const [a, b] = await Promise.all([
+      runRitual(store, trust, "morning", { now, notify }),
+      runRitual(store, trust, "morning", { now, notify }),
+    ]);
+
+    const statuses = [a.status, b.status].sort();
+    assert.deepEqual(statuses, ["sent", "skipped_duplicate"]);
+    assert.equal(notifyCount, 1);
   });
 });

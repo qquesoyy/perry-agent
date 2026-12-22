@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { lstat, open, unlink } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import {
   DEFAULT_SCHEDULE_CONFIG,
   buildSessionBriefing,
@@ -45,6 +48,10 @@ export const SAFE_READ_ONLY_PERRY_TOOLS: readonly string[] = Object.freeze([
 const SAFE_READ_ONLY_PERRY_SET = new Set<string>(SAFE_READ_ONLY_PERRY_TOOLS);
 const SAFE_TOOL_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const ONE_HOUR_MS = 60 * 60 * 1000;
+const STALE_LOCK_MS = 60 * 1000;
+const LOCK_WAIT_MS = 15;
+const LOCK_MAX_WAIT_MS = 10 * 1000;
+const inProcessVaultLocks = new Map<string, Promise<void>>();
 
 const ALLOWED_READ_ONLY_VERBS = new Set<string>([
   "list",
@@ -217,15 +224,17 @@ function isSafeApprovedTool(rawName: string): boolean {
     return false;
   }
 
-  // Third-party connectors must start their tool segment with a read-only verb
-  // (either <verb>_<obj> after a namespace separator, or flat <service>_<verb>_<obj>).
+  // Third-party connectors must start their tool segment with a read-only verb.
+  // Flat single-segment names (<service>_<verb>_<obj>) may place the verb at token index 1.
   const segments = name.split(/[:/.]|__/).filter(Boolean);
   const lastSegment = segments[segments.length - 1] ?? name;
   const actionTokens = splitIdentifierTokens(lastSegment);
   if (actionTokens.length === 0) return false;
   return (
     ALLOWED_READ_ONLY_VERBS.has(actionTokens[0]) ||
-    (actionTokens.length >= 2 && ALLOWED_READ_ONLY_VERBS.has(actionTokens[1]))
+    (segments.length === 1 &&
+      actionTokens.length >= 3 &&
+      ALLOWED_READ_ONLY_VERBS.has(actionTokens[1]))
   );
 }
 
@@ -259,11 +268,78 @@ export async function readScheduleConfig(store: VaultStore): Promise<ScheduleCon
   };
 }
 
-async function readProfileTimezone(store: VaultStore): Promise<string | undefined> {
+export async function readProfileTimezone(store: VaultStore): Promise<string | undefined> {
   const byDefault = await store.get<ProfileData>("profile", "default");
   if (byDefault) return byDefault.data.timezone;
   const list = await store.list<ProfileData>("profile");
   return list[0]?.data.timezone;
+}
+
+async function withInProcessLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = inProcessVaultLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  inProcessVaultLocks.set(key, tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (inProcessVaultLocks.get(key) === tail) {
+      inProcessVaultLocks.delete(key);
+    }
+  }
+}
+
+async function withFileLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const lockHash = createHash("sha256").update(lockKey).digest("hex").slice(0, 32);
+  const lockPath = path.join(os.tmpdir(), `perry-ritual-${lockHash}.lock`);
+  const deadline = Date.now() + LOCK_MAX_WAIT_MS;
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      const fh = await open(lockPath, "wx", 0o600);
+      await fh.close();
+      acquired = true;
+    } catch (err) {
+      const code = (err as { code?: unknown }).code;
+      if (code !== "EEXIST") {
+        throw err;
+      }
+      try {
+        const st = await lstat(lockPath);
+        if (st.isFile() && Date.now() - st.mtimeMs > STALE_LOCK_MS) {
+          await unlink(lockPath).catch(() => {});
+          continue;
+        }
+      } catch (statErr) {
+        if ((statErr as { code?: unknown }).code === "ENOENT") {
+          continue;
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for ritual lock (${lockHash})`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, LOCK_WAIT_MS));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    await unlink(lockPath).catch(() => {});
+  }
+}
+
+async function withVaultRitualLock<T>(
+  vaultId: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  return withInProcessLock(vaultId, () => withFileLock(vaultId, fn));
 }
 
 function buildHeadlessPrompt(ritual: CanonicalRitualType, localDate: string): string {
@@ -366,74 +442,104 @@ export async function runRitual(
   const now = opts?.now ?? new Date();
   const nowMs = now.getTime();
 
-  const [schedule, profileTz, existingRuns] = await Promise.all([
+  const manifest = await store.ensureInitialized();
+  const [schedule, profileTz] = await Promise.all([
     readScheduleConfig(store),
     readProfileTimezone(store),
-    store.list<RitualRunData>("ritual_run"),
   ]);
 
-  const effectiveTz = profileTz ?? schedule.timezone;
+  const effectiveTz = profileTz?.trim() || schedule.timezone;
   const { localDate, timeZone } = getLocalDateAndTime(now, effectiveTz);
   const effectiveSchedule: ScheduleConfig = { ...schedule, timezone: timeZone };
-
-  const alreadyRan = existingRuns.some(
-    (env) =>
-      canonicalRitualType(env.data.ritual_type) === canonicalRitual &&
-      env.data.local_date === localDate &&
-      env.data.status !== "failed"
-  );
-  if (alreadyRan) {
-    return { status: "skipped_duplicate" };
-  }
-
-  const briefing = await buildSessionBriefing(store, trust, now);
-
-  if (
-    canonicalRitual === "reminders" &&
-    briefing.urgent_tasks.length === 0 &&
-    briefing.pending_approvals.length === 0
-  ) {
-    return { status: "skipped_empty" };
-  }
-
-  const recentSentTimestampsMs = extractRecentSentTimestampsMs(existingRuns, nowMs);
-
-  // Enforce quiet hours and rate limit BEFORE recording "started" or invoking headless AI,
-  // so suppressed rituals do not burn quota and can retry cleanly once the window opens.
-  if (
-    isWithinQuietHours(
-      now,
-      effectiveSchedule.quiet_hours_start,
-      effectiveSchedule.quiet_hours_end,
-      effectiveSchedule.timezone
-    )
-  ) {
-    return { status: "skipped_empty", reason: "quiet_hours" };
-  }
-  const maxPerHour = effectiveSchedule.max_notifications_per_hour;
-  if (
-    !Number.isFinite(maxPerHour) ||
-    maxPerHour <= 0 ||
-    recentSentTimestampsMs.length >= maxPerHour
-  ) {
-    return { status: "skipped_empty", reason: "rate_limited" };
-  }
-
   const runId = makeRitualRunId(canonicalRitual, localDate);
   const ranAt = now.toISOString();
 
-  // Persist deduplication marker BEFORE invoking headless AI or delivering the notification.
-  await store.put<RitualRunData>(
-    "ritual_run",
-    runId,
-    {
-      ritual_type: canonicalRitual,
-      local_date: localDate,
-      status: "started",
-      ran_at: ranAt,
-    },
-    { mergeFields: false }
-  );
+  // Serialize dedup check, quiet-hours/rate-limit check, and "started" persistence
+  // across concurrent calls and processes without polluting vault/ with lock files.
+  const gate = await withVaultRitualLock(manifest.vault_id, async (): Promise<
+    | {
+        proceed: false;
+        result: {
+          status: "skipped_duplicate" | "skipped_empty";
+          reason?: "quiet_hours" | "rate_limited";
+        };
+      }
+    | {
+        proceed: true;
+        briefing: SessionBriefing;
+        recentSentTimestampsMs: number[];
+      }
+  > => {
+    const existingRuns = await store.list<RitualRunData>("ritual_run");
+    const alreadyRan = existingRuns.some(
+      (env) =>
+        canonicalRitualType(env.data.ritual_type) === canonicalRitual &&
+        env.data.local_date === localDate &&
+        env.data.status !== "failed"
+    );
+    if (alreadyRan) {
+      return { proceed: false, result: { status: "skipped_duplicate" } };
+    }
+
+    const briefing = await buildSessionBriefing(store, trust, now);
+
+    if (
+      canonicalRitual === "reminders" &&
+      briefing.urgent_tasks.length === 0 &&
+      briefing.pending_approvals.length === 0
+    ) {
+      return { proceed: false, result: { status: "skipped_empty" } };
+    }
+
+    const recentSentTimestampsMs = extractRecentSentTimestampsMs(existingRuns, nowMs);
+
+    // Enforce quiet hours and rate limit BEFORE recording "started" or invoking headless AI,
+    // so suppressed rituals do not burn quota and can retry cleanly once the window opens.
+    if (
+      isWithinQuietHours(
+        now,
+        effectiveSchedule.quiet_hours_start,
+        effectiveSchedule.quiet_hours_end,
+        effectiveSchedule.timezone
+      )
+    ) {
+      return {
+        proceed: false,
+        result: { status: "skipped_empty", reason: "quiet_hours" },
+      };
+    }
+    const maxPerHour = effectiveSchedule.max_notifications_per_hour;
+    if (
+      !Number.isFinite(maxPerHour) ||
+      maxPerHour <= 0 ||
+      recentSentTimestampsMs.length >= maxPerHour
+    ) {
+      return {
+        proceed: false,
+        result: { status: "skipped_empty", reason: "rate_limited" },
+      };
+    }
+
+    // Persist deduplication marker BEFORE invoking headless AI or delivering the notification.
+    await store.put<RitualRunData>(
+      "ritual_run",
+      runId,
+      {
+        ritual_type: canonicalRitual,
+        local_date: localDate,
+        status: "started",
+        ran_at: ranAt,
+      },
+      { mergeFields: false }
+    );
+
+    return { proceed: true, briefing, recentSentTimestampsMs };
+  });
+
+  if (!gate.proceed) {
+    return gate.result;
+  }
+  const { briefing, recentSentTimestampsMs } = gate;
 
   const activeEngine = opts?.activeEngine ?? "deterministic";
   const allowlist = buildHeadlessAllowlist(

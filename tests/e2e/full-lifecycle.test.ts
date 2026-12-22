@@ -1,0 +1,1044 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import {
+  exportEncryptedArchive,
+  importEncryptedArchive,
+} from "../../src/portability/archive.js";
+import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
+import { commitVaultChanges } from "../../src/vault/git-sync.js";
+import { VaultKeyMismatchError, VaultStore } from "../../src/vault/store.js";
+
+const execFileAsync = promisify(execFile);
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../..");
+const CLI_ENTRY = path.join(REPO_ROOT, "dist", "cli", "index.js");
+const BUNDLE_PATH = path.join(REPO_ROOT, "template", ".perry", "bin", "perry.mjs");
+const ASSETS_DIR = path.join(REPO_ROOT, "assets");
+
+const COMMIT_MSG_RE = /^perry: sync \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+const EXPECTED_MCP_TOOLS = [
+  "perry_session_briefing",
+  "perry_profile",
+  "perry_onboarding",
+  "perry_memory",
+  "perry_tasks",
+  "perry_life_tracker",
+  "perry_research",
+  "perry_files_index",
+  "perry_comms_snapshot",
+  "perry_trust",
+  "perry_approvals",
+  "perry_handoff",
+  "perry_transcripts",
+  "perry_notify",
+  "perry_schedule",
+];
+
+const DOC_FILES = [
+  "README.md",
+  "README.ru.md",
+  "docs/MODELS.md",
+  "docs/ru/MODELS.md",
+  "docs/CONNECTORS.md",
+  "docs/ru/CONNECTORS.md",
+  "docs/PRIVACY.md",
+  "docs/ru/PRIVACY.md",
+  "CONTRIBUTING.md",
+  "SECURITY.md",
+  "LICENSE",
+] as const;
+
+const MARKDOWN_DOCS = DOC_FILES.filter((f) => f.endsWith(".md"));
+
+function makeIsolatedEnv(homeDir: string, vaultKey?: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    XDG_CONFIG_HOME: path.join(homeDir, ".config"),
+    XDG_RUNTIME_DIR: path.join(homeDir, ".runtime"),
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_AUTHOR_NAME: "Perry Test",
+    GIT_AUTHOR_EMAIL: "test@example.invalid",
+    GIT_COMMITTER_NAME: "Perry Test",
+    GIT_COMMITTER_EMAIL: "test@example.invalid",
+  };
+  delete env.PERRY_AGENT_HOME;
+  delete env.PERRY_AGENT_KEY_CMD;
+  if (vaultKey !== undefined) {
+    env.PERRY_VAULT_KEY = vaultKey;
+  } else {
+    delete env.PERRY_VAULT_KEY;
+  }
+  return env;
+}
+
+async function runGit(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
+  const { stdout } = await execFileAsync("git", args, {
+    cwd,
+    env: env ?? {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_AUTHOR_NAME: "Perry Test",
+      GIT_AUTHOR_EMAIL: "test@example.invalid",
+      GIT_COMMITTER_NAME: "Perry Test",
+      GIT_COMMITTER_EMAIL: "test@example.invalid",
+    },
+    timeout: 15_000,
+  });
+  return stdout.trim();
+}
+
+async function configureGitIdentity(repoDir: string, env: NodeJS.ProcessEnv): Promise<void> {
+  await runGit(repoDir, ["config", "user.name", "Perry Test"], env);
+  await runGit(repoDir, ["config", "user.email", "test@example.invalid"], env);
+}
+
+async function runNodeCli(
+  entry: string,
+  args: string[],
+  opts: { cwd: string; env: NodeJS.ProcessEnv }
+): Promise<{ stdout: string; stderr: string }> {
+  return execFileAsync(process.execPath, [entry, ...args], {
+    cwd: opts.cwd,
+    env: opts.env,
+    timeout: 15_000,
+  });
+}
+
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await lstat(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface JsonRpcResponse {
+  jsonrpc: string;
+  id: number | string | null;
+  result?: unknown;
+  error?: { code: number; message: string };
+}
+
+class StdioMcpClient {
+  private readonly child;
+  private readonly pending = new Map<
+    number,
+    { resolve: (res: JsonRpcResponse) => void; reject: (err: Error) => void }
+  >();
+  private stderrBuf = "";
+  private nextId = 1;
+
+  constructor(bundlePath: string, cwd: string, env: NodeJS.ProcessEnv) {
+    this.child = spawn(process.execPath, [bundlePath, "mcp"], {
+      cwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    this.child.stderr.on("data", (chunk: Buffer) => {
+      this.stderrBuf += chunk.toString("utf8");
+    });
+
+    const rl = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      const msg = JSON.parse(trimmed) as JsonRpcResponse;
+      if (typeof msg.id === "number") {
+        const waiter = this.pending.get(msg.id);
+        if (waiter) {
+          this.pending.delete(msg.id);
+          waiter.resolve(msg);
+        }
+      }
+    });
+
+    this.child.on("exit", (code) => {
+      for (const [, waiter] of this.pending) {
+        waiter.reject(
+          new Error(`MCP process exited early (code=${String(code)}): ${this.stderrBuf}`)
+        );
+      }
+      this.pending.clear();
+    });
+  }
+
+  request(method: string, params?: Record<string, unknown>): Promise<JsonRpcResponse> {
+    const id = this.nextId++;
+    const payload: Record<string, unknown> = { jsonrpc: "2.0", id, method };
+    if (params !== undefined) {
+      payload.params = params;
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`MCP request timed out: ${method} (${this.stderrBuf})`));
+      }, 10_000);
+      this.pending.set(id, {
+        resolve: (res) => {
+          clearTimeout(timer);
+          resolve(res);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+    });
+  }
+
+  notify(method: string, params?: Record<string, unknown>): void {
+    const payload: Record<string, unknown> = { jsonrpc: "2.0", method };
+    if (params !== undefined) {
+      payload.params = params;
+    }
+    this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  async close(): Promise<number | null> {
+    if (this.child.exitCode !== null) {
+      return this.child.exitCode;
+    }
+    const exitPromise = new Promise<number | null>((resolve) => {
+      this.child.once("exit", (code) => resolve(code));
+    });
+    this.child.stdin.end();
+    return exitPromise;
+  }
+}
+
+function extractRelativeMarkdownLinks(markdown: string): string[] {
+  // Strip fenced code blocks and inline code spans before matching links.
+  const withoutFences = markdown.replace(/```[\s\S]*?```/g, "");
+  const withoutInlineCode = withoutFences.replace(/`[^`\n]*`/g, "");
+  const links: string[] = [];
+  const linkRe = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+  for (const match of withoutInlineCode.matchAll(linkRe)) {
+    const rawTarget = match[1].trim();
+    if (
+      !rawTarget ||
+      rawTarget.startsWith("http://") ||
+      rawTarget.startsWith("https://") ||
+      rawTarget.startsWith("mailto:") ||
+      rawTarget.startsWith("#")
+    ) {
+      continue;
+    }
+    links.push(rawTarget);
+  }
+  return links;
+}
+
+describe("full E2E lifecycle", () => {
+  it("runs init -> cross-AI onboarding -> conflict-free git merge -> transcript sync & PERRY1 migration -> uninstall", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "perry-e2e-"));
+    try {
+      const bareOrigin = path.join(tmpRoot, "origin.git");
+      const myPerry = path.join(tmpRoot, "my-perry");
+      const phoneClone = path.join(tmpRoot, "clone-phone");
+      const laptopClone = path.join(tmpRoot, "clone-laptop");
+      const restoredPerry = path.join(tmpRoot, "restored-perry");
+      const fakeHome = path.join(tmpRoot, "home");
+      const archivePath = path.join(tmpRoot, "backup.perry");
+
+      const key1 = generateMasterKey();
+      const key2 = generateMasterKey();
+      const envKey1 = makeIsolatedEnv(fakeHome, key1);
+      const envKey2 = makeIsolatedEnv(fakeHome, key2);
+
+      // Seed fake home with pre-existing configs for all 3 platforms.
+      const preExistingClaudeJson = {
+        theme: "dark",
+        mcpServers: {
+          github: {
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-github"],
+          },
+        },
+      };
+      const preExistingClaudeMd = "# Custom User Claude Rules\nAlways keep TypeScript strict.\n";
+      const preExistingClaudeSettings = {
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "Bash",
+              hooks: [{ type: "command", command: "echo user-custom-hook" }],
+            },
+          ],
+        },
+      };
+      const preExistingCodexToml = [
+        "# Existing Codex configuration",
+        'model = "gpt-6.2-sol"',
+        "",
+        "[mcp_servers.existing]",
+        'command = "custom-mcp"',
+        'args = ["--stdio"]',
+        "",
+      ].join("\n");
+      const preExistingCodexAgentsMd = "# Custom Codex Instructions\nKeep diffs small.\n";
+
+      await mkdir(path.join(fakeHome, ".gemini", "config"), { recursive: true });
+      await mkdir(path.join(fakeHome, ".claude"), { recursive: true });
+      await mkdir(path.join(fakeHome, ".codex"), { recursive: true });
+      await mkdir(path.join(fakeHome, ".runtime"), { recursive: true, mode: 0o700 });
+
+      await writeFile(
+        path.join(fakeHome, ".claude.json"),
+        `${JSON.stringify(preExistingClaudeJson, null, 2)}\n`,
+        "utf8"
+      );
+      await writeFile(path.join(fakeHome, ".claude", "CLAUDE.md"), preExistingClaudeMd, "utf8");
+      await writeFile(
+        path.join(fakeHome, ".claude", "settings.json"),
+        `${JSON.stringify(preExistingClaudeSettings, null, 2)}\n`,
+        "utf8"
+      );
+      await writeFile(path.join(fakeHome, ".codex", "config.toml"), preExistingCodexToml, "utf8");
+      await writeFile(path.join(fakeHome, ".codex", "AGENTS.md"), preExistingCodexAgentsMd, "utf8");
+
+      // 1. Bare origin + clone my-perry + vendor offline bundle + perry init
+      await runGit(tmpRoot, ["init", "--bare", "--initial-branch=main", bareOrigin], envKey1);
+      await runGit(tmpRoot, ["clone", bareOrigin, myPerry], envKey1);
+      await configureGitIdentity(myPerry, envKey1);
+
+      const vendoredBundle = path.join(myPerry, ".perry", "bin", "perry.mjs");
+      await mkdir(path.dirname(vendoredBundle), { recursive: true });
+      await copyFile(BUNDLE_PATH, vendoredBundle);
+      await writeFile(
+        path.join(myPerry, ".gitignore"),
+        ".env\n.env.*\n*.key\nnode_modules/\n*.tmp.*\n",
+        "utf8"
+      );
+
+      const initRes = await runNodeCli(
+        CLI_ENTRY,
+        [
+          "init",
+          "--workspace",
+          myPerry,
+          "--assets-dir",
+          ASSETS_DIR,
+          "--perry-bin",
+          vendoredBundle,
+          "--init-vault",
+          "--json",
+        ],
+        { cwd: myPerry, env: envKey1 }
+      );
+      const initJson = JSON.parse(initRes.stdout) as {
+        installed: string[];
+        vaultInitialized: boolean;
+      };
+      assert.equal(initJson.vaultInitialized, true);
+      assert.deepEqual([...initJson.installed].sort(), ["antigravity", "claude", "codex"]);
+
+      assert.equal(await pathExists(path.join(myPerry, "node_modules")), false);
+      assert.equal(await pathExists(path.join(myPerry, "vault", "manifest.json")), true);
+      assert.equal(await pathExists(path.join(myPerry, "vault", "keycheck.enc")), true);
+      assert.equal(
+        await pathExists(path.join(fakeHome, ".gemini", "config", "plugins", "perry-agent")),
+        true
+      );
+
+      // Verify vendored offline bundle works with zero node_modules
+      const offlineBriefing = await runNodeCli(vendoredBundle, ["briefing", "--json"], {
+        cwd: myPerry,
+        env: envKey1,
+      });
+      const initialBrief = JSON.parse(offlineBriefing.stdout) as {
+        onboarding_state: string;
+        bullets: string[];
+      };
+      assert.equal(initialBrief.onboarding_state, "not_started");
+      assert.ok(Array.isArray(initialBrief.bullets));
+
+      // 2. Onboarding in Claude CLI -> pause -> resume via Antigravity MCP stdio
+      await runNodeCli(
+        CLI_ENTRY,
+        [
+          "onboarding",
+          "record-turn",
+          "--workspace",
+          myPerry,
+          "--module",
+          "identity_and_rhythm",
+          "--question",
+          "Tell me briefly about yourself",
+          "--answer",
+          "I build audio tools and live in Zurich",
+          "--open-branches",
+          "projects,leaks",
+          "--json",
+        ],
+        { cwd: myPerry, env: envKey1 }
+      );
+      await runNodeCli(
+        CLI_ENTRY,
+        [
+          "onboarding",
+          "pause",
+          "--workspace",
+          myPerry,
+          "--current-module",
+          "work_projects_and_leaks",
+          "--open-branches",
+          "projects,leaks",
+          "--summary",
+          "Paused in Claude after module 1",
+          "--json",
+        ],
+        { cwd: myPerry, env: envKey1 }
+      );
+
+      const mcp = new StdioMcpClient(vendoredBundle, myPerry, envKey1);
+      try {
+        const initRpc = await mcp.request("initialize", {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "antigravity-e2e", version: "1.0.0" },
+        });
+        assert.equal(initRpc.error, undefined);
+        mcp.notify("notifications/initialized");
+
+        const listRpc = await mcp.request("tools/list");
+        const tools = ((listRpc.result as { tools: Array<{ name: string }> }).tools ?? []).map(
+          (t) => t.name
+        );
+        assert.equal(tools.length, 15);
+        assert.deepEqual([...tools].sort(), [...EXPECTED_MCP_TOOLS].sort());
+
+        const briefRpc = await mcp.request("tools/call", {
+          name: "perry_session_briefing",
+          arguments: {},
+        });
+        const briefPayload = JSON.parse(
+          (briefRpc.result as { content: Array<{ text: string }> }).content[0].text
+        ) as { onboarding_state: string };
+        assert.equal(briefPayload.onboarding_state, "paused");
+
+        const onboardRpc = await mcp.request("tools/call", {
+          name: "perry_onboarding",
+          arguments: { action: "status" },
+        });
+        const onboardPayload = JSON.parse(
+          (onboardRpc.result as { content: Array<{ text: string }> }).content[0].text
+        ) as {
+          state: string;
+          current_module: string;
+          covered_modules: string[];
+          open_branches: string[];
+          turns: Array<{ module: string; answer: string }>;
+        };
+        assert.equal(onboardPayload.state, "paused");
+        assert.equal(onboardPayload.current_module, "work_projects_and_leaks");
+        assert.ok(onboardPayload.covered_modules.includes("identity_and_rhythm"));
+        assert.deepEqual(onboardPayload.open_branches, ["projects", "leaks"]);
+        assert.equal(onboardPayload.turns.length, 1);
+        assert.equal(onboardPayload.turns[0].answer, "I build audio tools and live in Zurich");
+      } finally {
+        const mcpExit = await mcp.close();
+        assert.equal(mcpExit, 0);
+      }
+
+      // 3. Concurrent phone & laptop branch edits on same profile & task UUID -> real git merge
+      await runGit(myPerry, ["add", ".gitignore", ".perry"], envKey1);
+      await runGit(myPerry, ["commit", "-m", "chore: bootstrap workspace"], envKey1);
+      const initialVaultCommit = await commitVaultChanges(
+        myPerry,
+        new Date("2026-12-22T09:00:00Z")
+      );
+      assert.equal(initialVaultCommit.committed, true);
+      assert.match(initialVaultCommit.message ?? "", COMMIT_MSG_RE);
+      await runGit(myPerry, ["push", "-u", "origin", "main"], envKey1);
+
+      await runGit(tmpRoot, ["clone", bareOrigin, phoneClone], envKey1);
+      await runGit(tmpRoot, ["clone", bareOrigin, laptopClone], envKey1);
+      await configureGitIdentity(phoneClone, envKey1);
+      await configureGitIdentity(laptopClone, envKey1);
+
+      await runGit(phoneClone, ["checkout", "-b", "branch-phone"], envKey1);
+      await runGit(laptopClone, ["checkout", "-b", "branch-laptop"], envKey1);
+
+      const key1Buf = parseMasterKey(key1);
+      const taskUuid = "11111111-2222-4333-8444-555555555555";
+      try {
+        const phoneStore = new VaultStore(path.join(phoneClone, "vault"), key1Buf);
+        await phoneStore.put(
+          "profile",
+          "default",
+          { user_name: "Alex", language: "en" },
+          { mergeFields: true }
+        );
+        await phoneStore.put(
+          "task",
+          taskUuid,
+          {
+            title: "Review launch notes",
+            status: "open",
+            priority: "high",
+          },
+          { mergeFields: false }
+        );
+        const phoneCommit = await commitVaultChanges(
+          phoneClone,
+          new Date("2026-12-22T09:10:00Z")
+        );
+        assert.equal(phoneCommit.committed, true);
+        assert.match(phoneCommit.message ?? "", COMMIT_MSG_RE);
+        await runGit(phoneClone, ["push", "-u", "origin", "branch-phone"], envKey1);
+
+        // Ensure laptop revision timestamp sorts deterministically after phone's task edit.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        const laptopStore = new VaultStore(path.join(laptopClone, "vault"), key1Buf);
+        await laptopStore.put(
+          "profile",
+          "default",
+          { assistant_name: "Nova", timezone: "Europe/Zurich" },
+          { mergeFields: true }
+        );
+        await laptopStore.put(
+          "task",
+          taskUuid,
+          {
+            title: "Review launch notes",
+            status: "waiting",
+            waiting_on: "Elena",
+            priority: "urgent",
+          },
+          { mergeFields: false }
+        );
+        const laptopCommit = await commitVaultChanges(
+          laptopClone,
+          new Date("2026-12-22T09:11:00Z")
+        );
+        assert.equal(laptopCommit.committed, true);
+        assert.match(laptopCommit.message ?? "", COMMIT_MSG_RE);
+        await runGit(laptopClone, ["push", "-u", "origin", "branch-laptop"], envKey1);
+
+        // Real git merges into main — must have ZERO conflicts.
+        await runGit(myPerry, ["fetch", "origin"], envKey1);
+        await runGit(myPerry, ["merge", "--no-edit", "origin/branch-phone"], envKey1);
+        await runGit(myPerry, ["merge", "--no-edit", "origin/branch-laptop"], envKey1);
+
+        const mergedStore = new VaultStore(path.join(myPerry, "vault"), key1Buf);
+        const mergedProfile = await mergedStore.get<Record<string, unknown>>("profile", "default");
+        assert.ok(mergedProfile);
+        assert.equal(mergedProfile.data.user_name, "Alex");
+        assert.equal(mergedProfile.data.language, "en");
+        assert.equal(mergedProfile.data.assistant_name, "Nova");
+        assert.equal(mergedProfile.data.timezone, "Europe/Zurich");
+
+        const mergedTask = await mergedStore.get<Record<string, unknown>>("task", taskUuid);
+        assert.ok(mergedTask);
+        assert.equal(mergedTask.data.title, "Review launch notes");
+        assert.equal(mergedTask.data.status, "waiting");
+        assert.equal(mergedTask.data.waiting_on, "Elena");
+        assert.equal(mergedTask.data.priority, "urgent");
+
+        const trackedVaultFiles = await runGit(myPerry, ["ls-files", "vault/"], envKey1);
+        const commitSubjects = await runGit(myPerry, ["log", "--format=%s"], envKey1);
+        for (const secretText of ["Alex", "Nova", "Zurich", "launch notes", "Elena"]) {
+          assert.equal(trackedVaultFiles.includes(secretText), false);
+          assert.equal(commitSubjects.includes(secretText), false);
+        }
+
+        // 4. Transcript sync (perry-only protects work repos) + PERRY1 encrypted archive migration
+        const claudePersonalFile = path.join(
+          fakeHome,
+          ".claude",
+          "projects",
+          "-tmp-my-perry",
+          "personal-session.jsonl"
+        );
+        const claudeWorkFile = path.join(
+          fakeHome,
+          ".claude",
+          "projects",
+          "-tmp-work-client",
+          "work-session.jsonl"
+        );
+        const agPersonalFile = path.join(
+          fakeHome,
+          ".gemini",
+          "antigravity",
+          "brain",
+          "ag-perry-1",
+          ".system_generated",
+          "logs",
+          "transcript.jsonl"
+        );
+        const codexWorkFile = path.join(
+          fakeHome,
+          ".codex",
+          "sessions",
+          "2026",
+          "12",
+          "22",
+          "rollout-work-client.jsonl"
+        );
+
+        await mkdir(path.dirname(claudePersonalFile), { recursive: true });
+        await mkdir(path.dirname(claudeWorkFile), { recursive: true });
+        await mkdir(path.dirname(agPersonalFile), { recursive: true });
+        await mkdir(path.dirname(codexWorkFile), { recursive: true });
+
+        await writeFile(
+          claudePersonalFile,
+          [
+            JSON.stringify({
+              type: "user",
+              cwd: myPerry,
+              timestamp: "2026-12-22T09:15:00Z",
+              message: {
+                role: "user",
+                content: [{ type: "text", text: "PERSONAL_PERRY_CHAT_MARKER_7391 plan day" }],
+              },
+            }),
+            JSON.stringify({
+              type: "assistant",
+              cwd: myPerry,
+              timestamp: "2026-12-22T09:15:02Z",
+              message: {
+                role: "assistant",
+                content: [
+                  {
+                    type: "tool_use",
+                    name: "mcp__perry-agent__perry_tasks",
+                    input: { action: "list" },
+                  },
+                ],
+              },
+            }),
+          ].join("\n") + "\n",
+          "utf8"
+        );
+
+        const workContent =
+          JSON.stringify({
+            type: "user",
+            cwd: "/tmp/work-client",
+            timestamp: "2026-12-22T09:16:00Z",
+            message: {
+              role: "user",
+              content: [{ type: "text", text: "WORK_CLIENT_SECRET_CODE_8842 refactor API" }],
+            },
+          }) + "\n";
+        await writeFile(claudeWorkFile, workContent, "utf8");
+
+        await writeFile(
+          agPersonalFile,
+          [
+            JSON.stringify({
+              role: "user",
+              timestamp: "2026-12-22T09:17:00Z",
+              content: "AG_PERRY_BRIEF_4410 open morning briefing",
+            }),
+            JSON.stringify({
+              type: "planner_response",
+              timestamp: "2026-12-22T09:17:02Z",
+              parts: [{ functionCall: { name: "perry_session_briefing", args: {} } }],
+            }),
+          ].join("\n") + "\n",
+          "utf8"
+        );
+
+        const codexWorkContent =
+          [
+            JSON.stringify({
+              type: "session_meta",
+              payload: { id: "codex-work-1", cwd: "/tmp/work-client" },
+            }),
+            JSON.stringify({
+              type: "response_item",
+              timestamp: "2026-12-22T09:18:00Z",
+              payload: {
+                type: "message",
+                role: "user",
+                content: [{ type: "input_text", text: "CODEX_WORK_ONLY_5521 debug client SQL" }],
+              },
+            }),
+          ].join("\n") + "\n";
+        await writeFile(codexWorkFile, codexWorkContent, "utf8");
+
+        const syncRes = await runNodeCli(
+          CLI_ENTRY,
+          ["transcripts", "sync", "--scope", "perry-only", "--workspace", myPerry, "--json"],
+          { cwd: myPerry, env: envKey1 }
+        );
+        const syncJson = JSON.parse(syncRes.stdout) as {
+          synced: number;
+          skippedWorkSessions: number;
+          purged: number;
+        };
+        assert.equal(syncJson.synced, 2);
+        assert.equal(syncJson.skippedWorkSessions, 2);
+        assert.equal(syncJson.purged, 0);
+
+        // Work transcript files remain completely untouched on disk.
+        assert.equal(await readFile(claudeWorkFile, "utf8"), workContent);
+        assert.equal(await readFile(codexWorkFile, "utf8"), codexWorkContent);
+
+        const personalSearch = await runNodeCli(
+          CLI_ENTRY,
+          [
+            "transcripts",
+            "search",
+            "--query",
+            "PERSONAL_PERRY_CHAT_MARKER_7391",
+            "--workspace",
+            myPerry,
+            "--json",
+          ],
+          { cwd: myPerry, env: envKey1 }
+        );
+        assert.equal((JSON.parse(personalSearch.stdout) as unknown[]).length, 1);
+
+        const workSearch = await runNodeCli(
+          CLI_ENTRY,
+          [
+            "transcripts",
+            "search",
+            "--query",
+            "WORK_CLIENT_SECRET_CODE_8842",
+            "--workspace",
+            myPerry,
+            "--json",
+          ],
+          { cwd: myPerry, env: envKey1 }
+        );
+        assert.equal((JSON.parse(workSearch.stdout) as unknown[]).length, 0);
+
+        // Export encrypted PERRY1 archive and assert zero plaintext inside bytes.
+        const passphrase = "transfer-pass-strong-99";
+        const exported = await exportEncryptedArchive(
+          path.join(myPerry, "vault"),
+          key1Buf,
+          passphrase,
+          archivePath
+        );
+        assert.ok(exported.recordCount >= 3);
+        assert.equal(exported.transcriptCount, 2);
+
+        const archiveBytes = await readFile(archivePath);
+        assert.equal(archiveBytes.subarray(0, 6).toString("ascii"), "PERRY1");
+        assert.equal(archiveBytes[6], 1);
+        const archiveLatin1 = archiveBytes.toString("latin1");
+        for (const leaked of [
+          "Alex",
+          "Nova",
+          "Zurich",
+          "launch notes",
+          "Elena",
+          "PERSONAL_PERRY_CHAT_MARKER_7391",
+          "AG_PERRY_BRIEF_4410",
+          "WORK_CLIENT_SECRET_CODE_8842",
+          "CODEX_WORK_ONLY_5521",
+          passphrase,
+        ]) {
+          assert.equal(
+            archiveLatin1.includes(leaked),
+            false,
+            `Archive unexpectedly contained plaintext "${leaked}"`
+          );
+        }
+
+        // Import into a brand-new workspace with a DIFFERENT PERRY_VAULT_KEY.
+        const key2Buf = parseMasterKey(key2);
+        try {
+          await mkdir(restoredPerry, { recursive: true });
+          const imported = await importEncryptedArchive(
+            archivePath,
+            passphrase,
+            path.join(restoredPerry, "vault"),
+            key2Buf,
+            { mode: "restore" }
+          );
+          assert.equal(imported.importedRecords, exported.recordCount);
+          assert.equal(imported.importedTranscripts, 2);
+
+          // Wrong key (key1) must immediately fail on the restored vault.
+          const wrongKeyStore = new VaultStore(path.join(restoredPerry, "vault"), key1Buf);
+          await assert.rejects(() => wrongKeyStore.ensureInitialized(), VaultKeyMismatchError);
+
+          // Verify full continuity via CLI using key2.
+          const restoredProfile = JSON.parse(
+            (
+              await runNodeCli(
+                CLI_ENTRY,
+                ["profile", "get", "--workspace", restoredPerry, "--json"],
+                { cwd: restoredPerry, env: envKey2 }
+              )
+            ).stdout
+          ) as Record<string, unknown>;
+          assert.equal(restoredProfile.user_name, "Alex");
+          assert.equal(restoredProfile.assistant_name, "Nova");
+          assert.equal(restoredProfile.timezone, "Europe/Zurich");
+
+          const restoredBrief = JSON.parse(
+            (
+              await runNodeCli(
+                CLI_ENTRY,
+                ["briefing", "--workspace", restoredPerry, "--json"],
+                { cwd: restoredPerry, env: envKey2 }
+              )
+            ).stdout
+          ) as { onboarding_state: string };
+          assert.equal(restoredBrief.onboarding_state, "paused");
+
+          const restoredOnboarding = JSON.parse(
+            (
+              await runNodeCli(
+                CLI_ENTRY,
+                ["onboarding", "status", "--workspace", restoredPerry, "--json"],
+                { cwd: restoredPerry, env: envKey2 }
+              )
+            ).stdout
+          ) as {
+            state: string;
+            current_module: string;
+            covered_modules: string[];
+            turns: Array<{ answer: string }>;
+          };
+          assert.equal(restoredOnboarding.state, "paused");
+          assert.equal(restoredOnboarding.current_module, "work_projects_and_leaks");
+          assert.ok(restoredOnboarding.covered_modules.includes("identity_and_rhythm"));
+          assert.equal(
+            restoredOnboarding.turns[0].answer,
+            "I build audio tools and live in Zurich"
+          );
+
+          const restoredTasks = JSON.parse(
+            (
+              await runNodeCli(
+                CLI_ENTRY,
+                ["tasks", "list", "--workspace", restoredPerry, "--json"],
+                { cwd: restoredPerry, env: envKey2 }
+              )
+            ).stdout
+          ) as Array<{
+            id: string;
+            data: { title: string; status: string; waiting_on?: string };
+          }>;
+          assert.ok(
+            restoredTasks.some(
+              (t) =>
+                t.id === taskUuid &&
+                t.data.title === "Review launch notes" &&
+                t.data.status === "waiting" &&
+                t.data.waiting_on === "Elena"
+            )
+          );
+
+          const restoredTranscripts = JSON.parse(
+            (
+              await runNodeCli(
+                CLI_ENTRY,
+                [
+                  "transcripts",
+                  "search",
+                  "--query",
+                  "AG_PERRY_BRIEF_4410",
+                  "--workspace",
+                  restoredPerry,
+                  "--json",
+                ],
+                { cwd: restoredPerry, env: envKey2 }
+              )
+            ).stdout
+          ) as unknown[];
+          assert.equal(restoredTranscripts.length, 1);
+        } finally {
+          key2Buf.fill(0);
+        }
+      } finally {
+        key1Buf.fill(0);
+      }
+
+      // 5. Uninstall preserves pre-existing configs verbatim and removes Perry artifacts.
+      await runNodeCli(CLI_ENTRY, ["uninstall", "--workspace", myPerry, "--json"], {
+        cwd: myPerry,
+        env: envKey1,
+      });
+
+      const afterClaudeJson = JSON.parse(
+        await readFile(path.join(fakeHome, ".claude.json"), "utf8")
+      ) as { theme: string; mcpServers: Record<string, unknown> };
+      assert.equal(afterClaudeJson.theme, "dark");
+      assert.deepEqual(afterClaudeJson.mcpServers.github, preExistingClaudeJson.mcpServers.github);
+      assert.equal("perry-agent" in afterClaudeJson.mcpServers, false);
+
+      const afterClaudeMd = await readFile(path.join(fakeHome, ".claude", "CLAUDE.md"), "utf8");
+      assert.ok(afterClaudeMd.includes("Always keep TypeScript strict."));
+      assert.equal(afterClaudeMd.includes("PERRY-AGENT:START"), false);
+      assert.equal(afterClaudeMd.includes("PERRY-AGENT:END"), false);
+
+      const afterClaudeSettings = JSON.parse(
+        await readFile(path.join(fakeHome, ".claude", "settings.json"), "utf8")
+      ) as { hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> } };
+      const remainingCommands = afterClaudeSettings.hooks.PreToolUse.flatMap((e) =>
+        e.hooks.map((h) => h.command)
+      );
+      assert.deepEqual(remainingCommands, ["echo user-custom-hook"]);
+
+      const afterCodexToml = await readFile(path.join(fakeHome, ".codex", "config.toml"), "utf8");
+      assert.ok(afterCodexToml.includes("# Existing Codex configuration"));
+      assert.ok(afterCodexToml.includes("[mcp_servers.existing]"));
+      assert.ok(afterCodexToml.includes('command = "custom-mcp"'));
+      assert.equal(afterCodexToml.includes("mcp_servers.perry_agent"), false);
+
+      const afterCodexAgentsMd = await readFile(path.join(fakeHome, ".codex", "AGENTS.md"), "utf8");
+      assert.ok(afterCodexAgentsMd.includes("Keep diffs small."));
+      assert.equal(afterCodexAgentsMd.includes("PERRY-AGENT:START"), false);
+
+      assert.equal(
+        await pathExists(path.join(fakeHome, ".gemini", "config", "plugins", "perry-agent")),
+        false
+      );
+      for (const skillsDir of [
+        path.join(fakeHome, ".claude", "skills"),
+        path.join(fakeHome, ".codex", "skills"),
+      ]) {
+        if (await pathExists(skillsDir)) {
+          const entries = await readdir(skillsDir);
+          assert.deepEqual(
+            entries.filter((name) => name.startsWith("perry-")),
+            []
+          );
+        }
+      }
+
+      // Vault itself stays intact when --delete-vault is omitted.
+      assert.equal(await pathExists(path.join(myPerry, "vault", "manifest.json")), true);
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("ships complete bilingual EN/RU docs with valid cross-links and relative links", async () => {
+    for (const rel of DOC_FILES) {
+      const fullPath = path.join(REPO_ROOT, rel);
+      const info = await stat(fullPath);
+      assert.ok(info.isFile() && info.size > 0, `Missing or empty doc: ${rel}`);
+    }
+
+    const crossLinkPairs: Array<[string, string, string, string]> = [
+      ["README.md", "README.ru.md", "README.ru.md", "README.md"],
+      ["docs/MODELS.md", "ru/MODELS.md", "docs/ru/MODELS.md", "../MODELS.md"],
+      ["docs/CONNECTORS.md", "ru/CONNECTORS.md", "docs/ru/CONNECTORS.md", "../CONNECTORS.md"],
+      ["docs/PRIVACY.md", "ru/PRIVACY.md", "docs/ru/PRIVACY.md", "../PRIVACY.md"],
+    ];
+
+    for (const [enFile, enToRu, ruFile, ruToEn] of crossLinkPairs) {
+      const enText = await readFile(path.join(REPO_ROOT, enFile), "utf8");
+      const ruText = await readFile(path.join(REPO_ROOT, ruFile), "utf8");
+      assert.ok(
+        extractRelativeMarkdownLinks(enText).some((l) => l.split("#")[0] === enToRu),
+        `${enFile} must link to ${enToRu}`
+      );
+      assert.ok(
+        extractRelativeMarkdownLinks(ruText).some((l) => l.split("#")[0] === ruToEn),
+        `${ruFile} must link to ${ruToEn}`
+      );
+    }
+
+    // Verify every relative Markdown link resolves to an existing file on disk.
+    for (const rel of MARKDOWN_DOCS) {
+      const absDoc = path.join(REPO_ROOT, rel);
+      const content = await readFile(absDoc, "utf8");
+      const links = extractRelativeMarkdownLinks(content);
+      for (const rawLink of links) {
+        const cleanTarget = rawLink.split("#")[0];
+        if (!cleanTarget) continue;
+        const resolved = path.resolve(path.dirname(absDoc), cleanTarget);
+        assert.equal(
+          await pathExists(resolved),
+          true,
+          `Broken link in ${rel}: "${rawLink}" -> ${resolved}`
+        );
+      }
+    }
+
+    // Key content guarantees for release docs.
+    const readmeEn = await readFile(path.join(REPO_ROOT, "README.md"), "utf8");
+    const readmeRu = await readFile(path.join(REPO_ROOT, "README.ru.md"), "utf8");
+    for (const text of [readmeEn, readmeRu]) {
+      for (const token of [
+        "perry-agent-workspace-template",
+        "PERRY_VAULT_KEY",
+        "npx perry-agent init",
+        "brew install perry-agent",
+        "CODEOWNERS",
+        "perry-automerge.yml",
+        "perry upgrade",
+        "perry uninstall",
+        "perry sync",
+        "perry schedule apply",
+      ]) {
+        assert.ok(text.includes(token), `README missing required token: ${token}`);
+      }
+    }
+
+    for (const modelDoc of ["docs/MODELS.md", "docs/ru/MODELS.md"]) {
+      const text = await readFile(path.join(REPO_ROOT, modelDoc), "utf8");
+      for (const model of [
+        "Gemini 4 Neon",
+        "Orchestrator (Neon)",
+        "Gemini 4 Hydrogen",
+        "Gemini Helium",
+        "Claude Opus 5.6",
+        "Claude Sonnet 5.6",
+        "Claude Haiku 5.5",
+        "GPT-6.3 Astra",
+        "GPT-6.2 Sol",
+        "GPT-6 Luna",
+        "GPT-6.1 Terra",
+      ]) {
+        assert.ok(text.includes(model), `${modelDoc} missing model: ${model}`);
+      }
+    }
+
+    for (const privacyDoc of ["docs/PRIVACY.md", "docs/ru/PRIVACY.md"]) {
+      const text = await readFile(path.join(REPO_ROOT, privacyDoc), "utf8");
+      for (const token of [
+        "AES-256-GCM",
+        "scrypt",
+        "131072",
+        "perry_v1_",
+        "PERRY1",
+        "perry transcripts archive --purge-source",
+        "CODEOWNERS",
+        "perry-automerge.yml",
+      ]) {
+        assert.ok(text.includes(token), `${privacyDoc} missing required token: ${token}`);
+      }
+    }
+
+    const licenseText = await readFile(path.join(REPO_ROOT, "LICENSE"), "utf8");
+    assert.ok(licenseText.includes("MIT License"));
+    assert.ok(licenseText.includes("2026 perry-agent contributors"));
+  });
+});

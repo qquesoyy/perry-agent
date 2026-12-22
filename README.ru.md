@@ -1,0 +1,120 @@
+# perry-agent
+
+[English](README.md) | **Русский**
+
+Открытый (open-source), mobile-first и готовый к облачным рабочим пространствам проактивный личный ассистент для **Antigravity**, **Claude Code** и **OpenAI Codex**.
+
+Память, прогресс интервью, задачи, цели, исследования, политики доверия и нормализованная история чатов хранятся в одном переносимом приватном пространстве (`my-perry`) с **иммутабельным шифрованным Git-сейфом AES-256-GCM без единого слова открытого текста** — без runtime-зависимостей npm и без нативных аддонов (`node-gyp`).
+
+## Зачем нужен perry-agent
+
+- **Единая память на 3 площадках и всех устройствах:** бесшовное переключение между Antigravity (Mobile / Web / Desktop), Claude (Mobile Code / Web / CLI) и Codex (ChatGPT Mobile / Cloud / CLI) поверх одного шифрованного `vault/`.
+- **Mobile-first и облачный старт:** повседневные брифинги в чате (Контур 1) работают прямо с телефона, даже когда ноутбук выключен.
+- **Git-сейф без открытого текста:** каждая запись хранится как иммутабельный append-only `.enc`-файл со случайным ID и обезличенным коммитом `perry: sync <ISO>` — параллельные ветки с телефона и ноутбука сливаются без конфликтов.
+- **Ноль runtime-зависимостей:** вендоренный бандл `.perry/bin/perry.mjs` использует только встроенные модули Node.js `>= 22` и работает на 100% оффлайн в закрытых облачных песочницах.
+- **Честная приватность и доверие:** чтение и черновики идут автоматически; внешние действия требуют явного подтверждения, а ключи и пароли никогда не попадают в чат с ИИ.
+
+## Установка за пару минут (без Gatekeeper / SmartScreen)
+
+Все три пути обходятся без неподписанных standalone-бинарников — никаких предупреждений macOS Gatekeeper или Windows SmartScreen.
+
+### Путь 1 — Телефон / Web / Cloud (1 клик через GitHub Template)
+
+Идеально, если вы в основном работаете с телефона в Antigravity Mobile, Claude Mobile/Web или Codex Cloud — ПК для старта не нужен.
+
+1. Откройте шаблонный репозиторий `perry-agent-workspace-template` на GitHub и нажмите **Use this template**, чтобы создать свой **приватный** репозиторий `my-perry`.
+2. Сгенерируйте случайный 256-битный ключ сейфа (`perry_v1_...`) на оффлайн-странице Web Crypto генератора ([`assets/keygen/index.html`](assets/keygen/index.html) — без сети и сервера, можно открыть локально или разместить на GitHub Pages).
+3. Сохраните ключ в менеджер паролей (iCloud Keychain, 1Password или Bitwarden — **это одновременно ваш единственный ключ восстановления**).
+4. Добавьте его как секрет окружения `PERRY_VAULT_KEY` в настройках облачного проекта Antigravity, Claude и/или Codex (**никогда** не вставляйте ключ в чат).
+5. Откройте чат внутри `my-perry` с телефона. При первом запуске движок автоматически создаст `vault/manifest.json` и `vault/keycheck.enc` и начнёт знакомство (*«Кратко расскажи о себе»*).
+
+### Путь 2 — Установка одной фразой в чате (десктоп)
+
+Вставьте эту фразу в чат **Antigravity**, **Claude Code** или **Codex** на ноутбуке:
+
+```text
+Настрой мне perry-agent: запусти `npx perry-agent init` в моём личном пространстве (или создай `~/perry-agent`), не проси меня вставлять ключи или пароли в чат, помоги безопасно сохранить сгенерированный `PERRY_VAULT_KEY` через системный Keychain или терминал вне чата, проверь установку через `perry doctor` и начни интервью знакомства.
+```
+
+Агент неразрушающе подключит найденные площадки, не трогая ваши существующие MCP-серверы и пользовательские правила.
+
+### Путь 3 — 1-строчная локальная установка
+
+Требуется **Node.js `>= 22.0.0`**.
+
+```bash
+# Быстрый старт через npx
+npx perry-agent init
+
+# Или через официальные пакетные менеджеры (при публикации пакетов)
+brew install perry-agent        # macOS (Homebrew)
+winget install perry-agent      # Windows (WinGet)
+```
+
+На headless Linux, WSL или в контейнерах без OS Keychain используйте RAM-агент на Unix-сокете (`0600`, ключ не записывается на диск):
+
+```bash
+perry unlock --ttl-hours 8
+```
+
+## Умная активация (личное пространство vs рабочие репозитории)
+
+Файл [`assets/rules/PERRY_CORE.md`](assets/rules/PERRY_CORE.md) занимает менее 4 КБ и строго разделяет личный и рабочий контекст:
+
+- **Внутри `my-perry` (и явно одобренных личных папок):** Перри автоматически запускает `perry_session_briefing` и показывает компактный мобильный брифинг (максимум 5–7 пунктов), зависшие фоллоу-апы, пропущенный утренний план или продолжает онбординг.
+- **В сторонних рабочих и кодовых репозиториях:** Перри полностью молчит и не подмешивает личные данные (здоровье, финансы, семью, цели), пока вы явно не вызовете `/perry` или не обратитесь к нему по имени.
+
+## Два контура проактивности (без Telegram и без 24/7-демонов в v1)
+
+В v1 осознанно **нет Telegram-бота** и **нет фонового 24/7 polling-демона**.
+
+- **Контур 1 — Проактивность внутри чата (Mobile / Web / Desktop):** работает везде, даже если ноутбук выключен. Открывая `my-perry` с телефона, Перри проверяет журнал `ritual_run`, сразу выдаёт пропущенный утренний/вечерний план, срочные задачи и свежий `comms_snapshot`.
+- **Контур 2 — Опциональные ритуалы по расписанию (на включённом ПК / домашнем хосте):**
+  - **Antigravity:** создаёт шаблоны `sidecar.json` в `~/.gemini/config/sidecars/perry-agent-*/` (**выключены по умолчанию** до включения в панели Automations) для нативных мобильных push-уведомлений в Antigravity Mobile.
+  - **Claude Code и Codex:** генерирует задания нативного планировщика ОС (`launchd` на macOS, артефакты Task Scheduler на Windows, таймеры `systemd --user` на Linux), запускающие `perry run-ritual <morning|evening|weekly|reminders>` с системными уведомлениями, тихими часами, лимитом частоты, дедупликацией `(ritual_type, local_date)`, read-only allowlist и детерминированным фолбэком из сейфа при отсутствии квоты или сети.
+  - Чтобы применить изменения расписания, синхронизированные с телефона, выполните на ПК `perry schedule apply`.
+
+## Основные команды CLI
+
+Внутри любой песочницы без `node_modules` можно запускать `perry <cmd> --json` или `node .perry/bin/perry.mjs <cmd> --json`.
+
+| Команда | Назначение |
+| --- | --- |
+| `perry init [--platforms antigravity,claude,codex] [--init-vault]` | Неразрушающее подключение адаптеров, правил, скиллов и (опционально) создание `vault/` |
+| `perry doctor [--json]` | Проверка manifest, источника и совпадения ключа, найденных площадок и расписаний |
+| `perry sync [--no-pull] [--no-push]` | Обезличенный коммит `vault/`, `pull --rebase` и `push` |
+| `perry schedule apply [--dry-run]` | Применение синхронизированного расписания и тихих часов к планировщику ОС / sidecar |
+| `perry upgrade [--dry-run]` | Обновление вендоренного `.perry/bin/perry.mjs`, правил и скиллов (`vault/` не трогается) |
+| `perry uninstall [--delete-vault]` | Удаление только адаптеров, MCP-записей, скиллов и маркерных блоков (`vault/` сохраняется по умолчанию) |
+| `perry vault compact [--min-revisions <n>]` | Компактификация длинных историй ревизий (>20 ревизий на запись по умолчанию) |
+| `perry export <out.perry>` / `perry import <in.perry> [--merge]` | Экспорт/импорт зашифрованного архива `PERRY1` через out-of-band запрос пароля |
+| `perry transcripts sync --scope perry-only` | Архивация личных чатов без затрагивания рабочих репозиториев |
+| `perry transcripts archive --purge-source` | Архивация `perry-only` сессий и очистка исходных логов хоста с явным подтверждением |
+
+Все 15 доменных операций (`perry_session_briefing`, `perry_profile`, `perry_onboarding`, `perry_memory`, `perry_tasks`, `perry_life_tracker`, `perry_research`, `perry_files_index`, `perry_comms_snapshot`, `perry_trust`, `perry_approvals`, `perry_handoff`, `perry_transcripts`, `perry_notify`, `perry_schedule`) доступны одинаково через stdio MCP (`perry mcp`) и CLI (`perry <cmd> --json`).
+
+## Защита авто-мержа на GitHub (`perry-automerge.yml`)
+
+В шаблон входит [`template/.github/workflows/perry-automerge.yml`](template/.github/workflows/perry-automerge.yml): он работает на `pull_request` (никогда не на `pull_request_target`) и автоматически вливает PR **только** если все изменения — добавление новых `blob` (`100644`) в `vault/events/**/*.enc`, `vault/transcripts/**/*.enc` или первичное создание `vault/manifest.json`/`vault/keycheck.enc`.
+
+Чтобы создать жёсткий барьер от правки самого workflow или правил агента из той же ветки, **включите GitHub Branch Protection / Ruleset + `CODEOWNERS`** с обязательным ручным ревью для:
+
+- `.github/**`
+- `.perry/**`
+- `AGENTS.md`
+- `CLAUDE.md`
+- `.agents/**`
+- `.claude/**`
+- `.codex/**`
+
+Подробная модель защиты описана в [`docs/ru/PRIVACY.md`](docs/ru/PRIVACY.md).
+
+## Документация
+
+- [Гайд по выбору моделей (декабрь 2026)](docs/ru/MODELS.md) · [EN](docs/MODELS.md)
+- [Подключение почты и календаря (коннекторы)](docs/ru/CONNECTORS.md) · [EN](docs/CONNECTORS.md)
+- [Приватность, шифрование и модель угроз](docs/ru/PRIVACY.md) · [EN](docs/PRIVACY.md)
+- [Оффлайн-генератор ключа сейфа](assets/keygen/index.html)
+- [Участие в разработке (CONTRIBUTING)](CONTRIBUTING.md)
+- [Политика безопасности (SECURITY)](SECURITY.md)
+- [Лицензия (MIT)](LICENSE)

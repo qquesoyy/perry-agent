@@ -132,7 +132,7 @@ export async function sendOsNotification(
     }
 
     const maxPerHour = schedule.max_notifications_per_hour;
-    if (maxPerHour <= 0) {
+    if (!Number.isFinite(maxPerHour) || maxPerHour <= 0) {
       return { sent: false, reason: "rate_limited" };
     }
 

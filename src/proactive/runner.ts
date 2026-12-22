@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   DEFAULT_SCHEDULE_CONFIG,
   buildSessionBriefing,
@@ -11,9 +11,14 @@ import type {
   RitualType,
   ScheduleConfig,
   SessionBriefing,
+  VaultEventEnvelope,
 } from "../types.js";
 import type { VaultStore } from "../vault/store.js";
-import { sendOsNotification, type NotificationResult } from "./notifier.js";
+import {
+  isWithinQuietHours,
+  sendOsNotification,
+  type NotificationResult,
+} from "./notifier.js";
 
 export type CanonicalRitualType = "morning" | "evening" | "weekly" | "reminders";
 
@@ -39,10 +44,31 @@ export const SAFE_READ_ONLY_PERRY_TOOLS: readonly string[] = Object.freeze([
 
 const SAFE_READ_ONLY_PERRY_SET = new Set<string>(SAFE_READ_ONLY_PERRY_TOOLS);
 const SAFE_TOOL_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const ONE_HOUR_MS = 60 * 60 * 1000;
+
+const ALLOWED_READ_ONLY_VERBS = new Set<string>([
+  "list",
+  "get",
+  "read",
+  "search",
+  "find",
+  "fetch",
+  "lookup",
+  "query",
+  "view",
+  "show",
+  "count",
+  "summarize",
+  "digest",
+  "check",
+  "status",
+]);
 
 const FORBIDDEN_TOOL_TOKENS = new Set<string>([
   "write",
   "send",
+  "deliver",
+  "dm",
   "delete",
   "del",
   "remove",
@@ -53,9 +79,14 @@ const FORBIDDEN_TOOL_TOKENS = new Set<string>([
   "trash",
   "destroy",
   "drop",
+  "cancel",
+  "reschedule",
   "pay",
   "payment",
   "payments",
+  "invoice",
+  "checkout",
+  "wire",
   "charge",
   "purchase",
   "buy",
@@ -63,13 +94,19 @@ const FORBIDDEN_TOOL_TOKENS = new Set<string>([
   "refund",
   "exec",
   "execute",
+  "eval",
+  "spawn",
+  "curl",
+  "wget",
   "shell",
   "bash",
   "cmd",
   "powershell",
   "terminal",
+  "click",
   "submit",
   "post",
+  "push",
   "put",
   "patch",
   "update",
@@ -125,7 +162,11 @@ export type HeadlessInvoker = (input: {
 export type NotifyFn = (
   title: string,
   body: string,
-  opts?: { schedule?: ScheduleConfig; now?: Date }
+  opts?: {
+    schedule?: ScheduleConfig;
+    now?: Date;
+    recentSentTimestampsMs?: number[];
+  }
 ) => Promise<NotificationResult>;
 
 export function canonicalRitualType(ritual: RitualType): CanonicalRitualType {
@@ -154,19 +195,26 @@ function isSafeApprovedTool(rawName: string): boolean {
     return false;
   }
 
-  // Only curated SAFE_READ_ONLY_PERRY_TOOLS are permitted from the perry_* namespace.
   const segments = name.split(/[:/.]|__/).filter(Boolean);
   const lastSegment = segments[segments.length - 1] ?? name;
+  const allTokens = splitIdentifierTokens(name);
+
+  // Any reference to the perry/perry-agent namespace must match SAFE_READ_ONLY_PERRY_TOOLS verbatim.
   if (
-    /^perry_/i.test(name) ||
-    /^perry_/i.test(lastSegment)
+    segments.some((seg) => /^perry($|[_-])/i.test(seg)) ||
+    allTokens.includes("perry")
   ) {
     return SAFE_READ_ONLY_PERRY_SET.has(name);
   }
 
-  const tokens = splitIdentifierTokens(name);
-  if (tokens.length === 0) return false;
-  return !tokens.some((tok) => FORBIDDEN_TOOL_TOKENS.has(tok));
+  if (allTokens.length === 0) return false;
+  if (allTokens.some((tok) => FORBIDDEN_TOOL_TOKENS.has(tok))) {
+    return false;
+  }
+
+  // Third-party connectors must declare an explicit read-only action verb in the tool segment.
+  const actionTokens = splitIdentifierTokens(lastSegment);
+  return actionTokens.some((tok) => ALLOWED_READ_ONLY_VERBS.has(tok));
 }
 
 export function buildHeadlessAllowlist(approvedReadOnlyTools?: string[]): string[] {
@@ -255,6 +303,37 @@ function formatDeterministicSummary(
   return lines.join("\n");
 }
 
+function extractRecentSentTimestampsMs(
+  runs: VaultEventEnvelope<RitualRunData>[],
+  nowMs: number
+): number[] {
+  const timestamps: number[] = [];
+  for (const env of runs) {
+    if (env.data.status !== "completed") continue;
+    if (
+      env.data.delivered_via === "quiet_hours" ||
+      env.data.delivered_via === "rate_limited" ||
+      env.data.delivered_via === "suppressed"
+    ) {
+      continue;
+    }
+    const parsedRanAt = Date.parse(env.data.ran_at);
+    const ts = Number.isFinite(parsedRanAt) ? parsedRanAt : env.timestamp_ms;
+    if (Number.isFinite(ts) && ts <= nowMs && nowMs - ts < ONE_HOUR_MS) {
+      timestamps.push(ts);
+    }
+  }
+  return timestamps;
+}
+
+function makeRitualRunId(canonicalRitual: CanonicalRitualType, localDate: string): string {
+  const digest = createHash("sha256")
+    .update(`${canonicalRitual}|${localDate}`)
+    .digest("hex")
+    .slice(0, 32);
+  return `ritual-${digest}`;
+}
+
 export async function runRitual(
   store: VaultStore,
   trust: TrustManager,
@@ -269,9 +348,11 @@ export async function runRitual(
 ): Promise<{
   status: "sent" | "skipped_duplicate" | "skipped_empty" | "fallback_sent";
   summary?: string;
+  reason?: "quiet_hours" | "rate_limited";
 }> {
   const canonicalRitual = canonicalRitualType(ritual);
   const now = opts?.now ?? new Date();
+  const nowMs = now.getTime();
 
   const [schedule, profileTz, existingRuns] = await Promise.all([
     readScheduleConfig(store),
@@ -281,6 +362,7 @@ export async function runRitual(
 
   const effectiveTz = profileTz ?? schedule.timezone;
   const { localDate, timeZone } = getLocalDateAndTime(now, effectiveTz);
+  const effectiveSchedule: ScheduleConfig = { ...schedule, timezone: timeZone };
 
   const alreadyRan = existingRuns.some(
     (env) =>
@@ -301,6 +383,45 @@ export async function runRitual(
   ) {
     return { status: "skipped_empty" };
   }
+
+  const recentSentTimestampsMs = extractRecentSentTimestampsMs(existingRuns, nowMs);
+
+  // Enforce quiet hours and rate limit BEFORE recording "started" or invoking headless AI,
+  // so suppressed rituals do not burn quota and can retry cleanly once the window opens.
+  if (
+    isWithinQuietHours(
+      now,
+      effectiveSchedule.quiet_hours_start,
+      effectiveSchedule.quiet_hours_end,
+      effectiveSchedule.timezone
+    )
+  ) {
+    return { status: "skipped_empty", reason: "quiet_hours" };
+  }
+  const maxPerHour = effectiveSchedule.max_notifications_per_hour;
+  if (
+    !Number.isFinite(maxPerHour) ||
+    maxPerHour <= 0 ||
+    recentSentTimestampsMs.length >= maxPerHour
+  ) {
+    return { status: "skipped_empty", reason: "rate_limited" };
+  }
+
+  const runId = makeRitualRunId(canonicalRitual, localDate);
+  const ranAt = now.toISOString();
+
+  // Persist deduplication marker BEFORE invoking headless AI or delivering the notification.
+  await store.put<RitualRunData>(
+    "ritual_run",
+    runId,
+    {
+      ritual_type: canonicalRitual,
+      local_date: localDate,
+      status: "started",
+      ran_at: ranAt,
+    },
+    { mergeFields: false }
+  );
 
   const activeEngine = opts?.activeEngine ?? "deterministic";
   const allowlist = buildHeadlessAllowlist(
@@ -341,26 +462,66 @@ export async function runRitual(
 
   const title = `${briefing.assistant_name} — ${RITUAL_TITLES[canonicalRitual]} (${localDate})`;
   const notifyFn = opts?.notify ?? sendOsNotification;
-  const notifyResult = await notifyFn(title, summary, {
-    schedule: { ...schedule, timezone: timeZone },
-    now,
-  });
 
-  const runRecord: RitualRunData = {
-    ritual_type: canonicalRitual,
-    local_date: localDate,
-    status: notifyResult.sent ? "completed" : "skipped",
-    summary,
-    delivered_via: notifyResult.sent
-      ? "os_notification"
-      : (notifyResult.reason ?? "suppressed"),
-    fallback_used: fallbackUsed,
-    ran_at: now.toISOString(),
-  };
+  let notifyResult: NotificationResult;
+  try {
+    notifyResult = await notifyFn(title, summary, {
+      schedule: effectiveSchedule,
+      now,
+      recentSentTimestampsMs,
+    });
+  } catch (err) {
+    await store.put<RitualRunData>(
+      "ritual_run",
+      runId,
+      {
+        ritual_type: canonicalRitual,
+        local_date: localDate,
+        status: "failed",
+        summary,
+        fallback_used: fallbackUsed,
+        ran_at: ranAt,
+      },
+      { mergeFields: false }
+    );
+    throw err;
+  }
 
-  await store.put<RitualRunData>("ritual_run", randomUUID(), runRecord, {
-    mergeFields: false,
-  });
+  if (!notifyResult.sent) {
+    await store.put<RitualRunData>(
+      "ritual_run",
+      runId,
+      {
+        ritual_type: canonicalRitual,
+        local_date: localDate,
+        status: "failed",
+        summary,
+        delivered_via: notifyResult.reason ?? "suppressed",
+        fallback_used: fallbackUsed,
+        ran_at: ranAt,
+      },
+      { mergeFields: false }
+    );
+    return {
+      status: "skipped_empty",
+      ...(notifyResult.reason ? { reason: notifyResult.reason } : {}),
+    };
+  }
+
+  await store.put<RitualRunData>(
+    "ritual_run",
+    runId,
+    {
+      ritual_type: canonicalRitual,
+      local_date: localDate,
+      status: "completed",
+      summary,
+      delivered_via: "os_notification",
+      fallback_used: fallbackUsed,
+      ran_at: ranAt,
+    },
+    { mergeFields: false }
+  );
 
   return { status: resultStatus, summary };
 }

@@ -119,13 +119,19 @@ test("sendOsNotification enforces quiet hours, rate limit, and sanitization", as
   assert.equal(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(delivered[0].body), false);
   assert.ok(delivered[0].body.length <= 500);
 
-  // max_notifications_per_hour === 0 blocks immediately
+  // max_notifications_per_hour === 0 or NaN blocks immediately
   const zeroCapRes = await sendOsNotification("Hi", "Body", {
     schedule: { ...schedule, max_notifications_per_hour: 0 },
     now,
     transport,
   });
   assert.deepEqual(zeroCapRes, { sent: false, reason: "rate_limited" });
+  const nanCapRes = await sendOsNotification("Hi", "Body", {
+    schedule: { ...schedule, max_notifications_per_hour: Number.NaN },
+    now,
+    transport,
+  });
+  assert.deepEqual(nanCapRes, { sent: false, reason: "rate_limited" });
   assert.equal(delivered.length, 1);
 });
 
@@ -134,7 +140,27 @@ test("buildHeadlessAllowlist filters wildcards and unsafe write/send/delete/pay 
     "*",
     "mcp(*)",
     "gmail_list_messages",
+    "calendar_get_events",
     "mcp__google_calendar__get_events",
+    "mcp__perry__trust",
+    "mcp__perry_agent__transcripts",
+    "mcp__perry__files_index",
+    "mcp__perry__profile",
+    "mcp__perry__onboarding",
+    "perry:trust",
+    "calendar_cancel_event",
+    "calendar_reschedule_event",
+    "calendar_event",
+    "gmail_deliver",
+    "slack_dm",
+    "paypal_invoice",
+    "stripe_checkout",
+    "bank_wire",
+    "git_push",
+    "eval_code",
+    "curl_fetch",
+    "spawn_process",
+    "browser_click",
     "gmail_send",
     "gmailSendMessage",
     "calendar_write",
@@ -156,6 +182,7 @@ test("buildHeadlessAllowlist filters wildcards and unsafe write/send/delete/pay 
     assert.ok(allowlist.includes(safe), `Expected safe tool ${safe}`);
   }
   assert.ok(allowlist.includes("gmail_list_messages"));
+  assert.ok(allowlist.includes("calendar_get_events"));
   assert.ok(allowlist.includes("mcp__google_calendar__get_events"));
   assert.equal(
     allowlist.filter((t) => t === "gmail_list_messages").length,
@@ -165,6 +192,25 @@ test("buildHeadlessAllowlist filters wildcards and unsafe write/send/delete/pay 
   for (const forbidden of [
     "*",
     "mcp(*)",
+    "mcp__perry__trust",
+    "mcp__perry_agent__transcripts",
+    "mcp__perry__files_index",
+    "mcp__perry__profile",
+    "mcp__perry__onboarding",
+    "perry:trust",
+    "calendar_cancel_event",
+    "calendar_reschedule_event",
+    "calendar_event",
+    "gmail_deliver",
+    "slack_dm",
+    "paypal_invoice",
+    "stripe_checkout",
+    "bank_wire",
+    "git_push",
+    "eval_code",
+    "curl_fetch",
+    "spawn_process",
+    "browser_click",
     "gmail_send",
     "gmailSendMessage",
     "calendar_write",
@@ -428,5 +474,98 @@ test("runRitual passes only read-only allowlist to invokeHeadless and falls back
     });
     assert.equal(detRes.status, "sent");
     assert.equal(skippedCall, false);
+  });
+});
+
+test("runRitual enforces max_notifications_per_hour across rituals, respects quiet hours before AI/notify, and writes started marker before notify", async () => {
+  await withTempVault(async ({ store, trust }) => {
+    await seedSchedule(store, { max_notifications_per_hour: 1 });
+    await store.put<TaskData>(
+      "task",
+      "task-due-rate",
+      {
+        title: "Submit quarterly report",
+        status: "open",
+        priority: "urgent",
+        due_at: "2026-12-22T10:00:00Z",
+      },
+      { mergeFields: false }
+    );
+
+    // 1. Quiet hours prevents invokeHeadless/notify, does not return "sent", and allows retry later
+    let quietHeadlessCalled = false;
+    let quietNotifyCalled = false;
+    const quietRes = await runRitual(store, trust, "morning", {
+      now: new Date("2026-12-22T07:00:00Z"),
+      activeEngine: "claude",
+      invokeHeadless: async () => {
+        quietHeadlessCalled = true;
+        return "should not run";
+      },
+      notify: async () => {
+        quietNotifyCalled = true;
+        return { sent: true };
+      },
+    });
+    assert.equal(quietRes.status, "skipped_empty");
+    assert.equal(quietRes.reason, "quiet_hours");
+    assert.equal(quietHeadlessCalled, false);
+    assert.equal(quietNotifyCalled, false);
+    assert.equal((await store.list<RitualRunData>("ritual_run")).length, 0);
+
+    // 2. Retry after quiet hours succeeds, and "started" marker exists in VaultStore during notifyFn
+    let sawStartedDuringNotify = false;
+    let startedRunId = "";
+    let seenRecentTimestamps: number[] | undefined;
+    const morningRes = await runRitual(store, trust, "morning", {
+      now: new Date("2026-12-22T09:00:00Z"),
+      notify: async (_title, _body, notifyOpts) => {
+        seenRecentTimestamps = notifyOpts?.recentSentTimestampsMs;
+        const inFlight = await store.list<RitualRunData>("ritual_run");
+        const started = inFlight.find(
+          (r) =>
+            r.data.ritual_type === "morning" &&
+            r.data.local_date === "2026-12-22" &&
+            r.data.status === "started"
+        );
+        if (started) {
+          sawStartedDuringNotify = true;
+          startedRunId = started.id;
+        }
+        return { sent: true };
+      },
+    });
+    assert.equal(morningRes.status, "sent");
+    assert.equal(sawStartedDuringNotify, true);
+    assert.deepEqual(seenRecentTimestamps, []);
+    const completed = await store.get<RitualRunData>("ritual_run", startedRunId);
+    assert.equal(completed?.data.status, "completed");
+
+    // 3. Cross-ritual rate limit blocks reminders within 1h of morning
+    let rateNotifyCalled = false;
+    const rateRes = await runRitual(store, trust, "reminders", {
+      now: new Date("2026-12-22T09:30:00Z"),
+      notify: async () => {
+        rateNotifyCalled = true;
+        return { sent: true };
+      },
+    });
+    assert.equal(rateRes.status, "skipped_empty");
+    assert.equal(rateRes.reason, "rate_limited");
+    assert.equal(rateNotifyCalled, false);
+
+    // 4. Custom notify returning { sent: false, reason: "quiet_hours" } marks run failed so retry works
+    const suppressedRes = await runRitual(store, trust, "reminders", {
+      now: new Date("2026-12-22T10:30:00Z"),
+      notify: async () => ({ sent: false, reason: "quiet_hours" }),
+    });
+    assert.equal(suppressedRes.status, "skipped_empty");
+    assert.equal(suppressedRes.reason, "quiet_hours");
+
+    const retryRes = await runRitual(store, trust, "reminders", {
+      now: new Date("2026-12-22T10:35:00Z"),
+      notify: async () => ({ sent: true }),
+    });
+    assert.equal(retryRes.status, "sent");
   });
 });

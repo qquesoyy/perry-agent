@@ -1774,11 +1774,11 @@ describe("full E2E lifecycle", () => {
       // Build a real bare git repo directly from the repo's template/ directory.
       await cp(templateDir, templateStage, { recursive: true });
       await runGit(tmpRoot, ["init", "--bare", "--initial-branch=main", bareTemplateRepo], envNoKey);
-      await runGit(templateStage, ["init", "--initial-branch=main"], envNoKey);
+      await runGit(templateStage, ["-c", "core.autocrlf=false", "init", "--initial-branch=main"], envNoKey);
       await configureGitIdentity(templateStage, envNoKey);
-      await runGit(templateStage, ["add", "-A"], envNoKey);
-      await runGit(templateStage, ["commit", "-m", "chore: seed template"], envNoKey);
-      await runGit(templateStage, ["push", bareTemplateRepo, "main"], envNoKey);
+      await runGit(templateStage, ["-c", "core.autocrlf=false", "add", "-A"], envNoKey);
+      await runGit(templateStage, ["-c", "core.autocrlf=false", "commit", "-m", "chore: seed template"], envNoKey);
+      await runGit(templateStage, ["-c", "core.autocrlf=false", "push", bareTemplateRepo, "main"], envNoKey);
       const bareTemplateUrl = pathToFileURL(bareTemplateRepo).href;
 
       const templateBundleBytes = await readFile(BUNDLE_PATH);
@@ -1890,6 +1890,17 @@ describe("full E2E lifecycle", () => {
       await writeFile(automergePath, oldAutomergeText, "utf8");
       await writeFile(customCiPath, customCiBytes);
 
+      const assertUserFilesUnchanged = async (): Promise<void> => {
+        assert.equal((await readFile(customCiPath)).equals(customCiBytes), true);
+        assert.equal((await readFile(vaultManifestPath)).equals(vaultManifestBytes), true);
+        assert.equal((await readFile(vaultKeycheckPath)).equals(vaultKeycheckBytes), true);
+        assert.equal((await readFile(vaultEventPath)).equals(vaultEventBytes), true);
+        assert.equal((await readFile(customSkillPath)).equals(customSkillBytes), true);
+        assert.equal((await readFile(mcpJsonPath)).equals(mcpJsonBytes), true);
+        assert.equal((await readFile(gitignorePath)).equals(gitignoreBytes), true);
+        assert.equal((await readFile(readmePath)).equals(readmeBytes), true);
+      };
+
       assert.equal(await pathExists(path.join(myPerry, "node_modules")), false);
       assert.equal(await pathExists(updateWfPath), false);
 
@@ -1968,6 +1979,9 @@ describe("full E2E lifecycle", () => {
         );
       }
 
+      // Preserved files remain byte-identical after run1.
+      await assertUserFilesUnchanged();
+
       // 2. Run self-update without --skip-workflows: updates workflows, preserves everything else.
       const run2Res = await runNodeCli(
         isolatedBundle,
@@ -1995,15 +2009,8 @@ describe("full E2E lifecycle", () => {
       assert.ok(updatedAutomerge.includes("watcher|watcher_state"));
       assert.equal(await readFile(updateWfPath, "utf8"), templateUpdateWfText);
 
-      // Preserved files remain byte-identical.
-      assert.equal((await readFile(customCiPath)).equals(customCiBytes), true);
-      assert.equal((await readFile(vaultManifestPath)).equals(vaultManifestBytes), true);
-      assert.equal((await readFile(vaultKeycheckPath)).equals(vaultKeycheckBytes), true);
-      assert.equal((await readFile(vaultEventPath)).equals(vaultEventBytes), true);
-      assert.equal((await readFile(customSkillPath)).equals(customSkillBytes), true);
-      assert.equal((await readFile(mcpJsonPath)).equals(mcpJsonBytes), true);
-      assert.equal((await readFile(gitignorePath)).equals(gitignoreBytes), true);
-      assert.equal((await readFile(readmePath)).equals(readmeBytes), true);
+      // Preserved files remain byte-identical after run2.
+      await assertUserFilesUnchanged();
       assert.equal(await readFile(path.join(myPerry, "AGENTS.md"), "utf8"), expectedMergedAgents);
       assert.equal(await readFile(path.join(myPerry, "CLAUDE.md"), "utf8"), expectedMergedClaude);
       assert.equal(await pathExists(path.join(myPerry, "node_modules")), false);
@@ -2030,7 +2037,7 @@ describe("full E2E lifecycle", () => {
       assert.deepEqual(run3.skippedWorkflows, []);
       assert.equal("PERRY_VAULT_KEY" in envNoKey, false);
     } finally {
-      await rm(tmpRoot, { recursive: true, force: true });
+      await rm(tmpRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     }
   });
 

@@ -114,10 +114,13 @@ perry unlock --ttl-hours 8
 
 Обновление затрагивает только `.perry/`, маркерные блоки `AGENTS.md`/`CLAUDE.md`, скиллы `perry-*` и опциональные управляемые workflow — `vault/`, ваши заметки, свои скиллы и `.mcp.json` не трогаются, **`PERRY_VAULT_KEY` не нужен**.
 
-- **Телефон / Web (1 тап):** откройте **Actions → Update Perry → Run workflow**, затем проверьте и вручную влейте Pull Request из ветки `perry/update` (`perry-automerge.yml` никогда не авто-мержит обновления). Со стандартным `GITHUB_TOKEN` файлы workflow пропускаются (`--skip-workflows`); добавьте опциональный секрет `PERRY_UPDATE_TOKEN`, чтобы обновлять `.github/workflows/*`. При HTTP `403` в summary появится 1-тап ссылка `compare/...` для ручного создания PR.
+- **Телефон / Web (1 тап):**
+  - Откройте **Actions → Update Perry → Run workflow**, затем проверьте и вручную влейте Pull Request из ветки `perry/update` (`perry-automerge.yml` никогда не авто-мержит обновления).
+  - Со стандартным `GITHUB_TOKEN` файлы workflow пропускаются (`--skip-workflows`); добавьте опциональный секрет `PERRY_UPDATE_TOKEN`, чтобы обновлять `.github/workflows/*`.
+  - При HTTP `403` в summary появится 1-тап ссылка `compare/...` для ручного создания PR.
 - **Терминал / облачный чат:** запустите `node .perry/bin/perry.mjs self-update` (алиас: `update`; флаги: `--source`, `--ref`, `--dry-run`, `--skip-workflows`, `--json`) — или напишите *«Перри, обнови себя»*.
 - **Разовая миграция существующего `my-perry`:** одной командой обновит движок, маркерные правила, скиллы `perry-*`, добавит `watcher|watcher_state` в `perry-automerge.yml` и установит `perry-update.yml`:
-  - `npx --yes github:qquesoyy/perry-agent self-update --workspace /path/to/my-perry`
+  - `T=$(mktemp -d) && git clone --depth 1 https://github.com/qquesoyy/perry-agent-workspace-template.git "$T" && node "$T/.perry/bin/perry.mjs" self-update --source "$T" --workspace /path/to/my-perry && rm -rf "$T"`
   - или `node /path/to/perry-agent/template/.perry/bin/perry.mjs self-update --workspace /path/to/my-perry`
 
 ## Защита авто-мержа на GitHub (`perry-automerge.yml`)

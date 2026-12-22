@@ -23,10 +23,13 @@ Private personal workspace template for [`perry-agent`](https://github.com/qques
 
 ## Updating `my-perry`
 
-- **Phone / Web (1-tap):** **Actions → Update Perry → Run workflow**, then review and merge the `perry/update` PR (`perry-automerge.yml` never auto-merges updates; default `GITHUB_TOKEN` uses `--skip-workflows`, optional `PERRY_UPDATE_TOKEN` updates `.github/workflows/*`, HTTP `403` prints a 1-tap `compare/...` link in the summary).
+- **Phone / Web (1-tap):**
+  - Open **Actions → Update Perry → Run workflow**, then review and merge the `perry/update` PR (`perry-automerge.yml` never auto-merges updates).
+  - Default `GITHUB_TOKEN` uses `--skip-workflows`; add optional `PERRY_UPDATE_TOKEN` to update `.github/workflows/*`.
+  - On HTTP `403`, the summary prints a 1-tap `compare/...` link to open the PR manually.
 - **Terminal / Cloud Chat:** `node .perry/bin/perry.mjs self-update` (alias: `update`; flags: `--source`, `--ref`, `--dry-run`, `--skip-workflows`, `--json`; zero `PERRY_VAULT_KEY` needed) — or ask *"Perry, update yourself"*.
 - **Existing `my-perry` one-time migration:** updates engine, fenced rules, `perry-*` skills, adds `watcher|watcher_state` to `perry-automerge.yml`, and installs `perry-update.yml` in one command:
-  - `npx --yes github:qquesoyy/perry-agent self-update --workspace /path/to/my-perry`
+  - `T=$(mktemp -d) && git clone --depth 1 https://github.com/qquesoyy/perry-agent-workspace-template.git "$T" && node "$T/.perry/bin/perry.mjs" self-update --source "$T" --workspace /path/to/my-perry && rm -rf "$T"`
   - or `node /path/to/perry-agent/template/.perry/bin/perry.mjs self-update --workspace /path/to/my-perry`
 
 ## Universal Watchers
@@ -75,10 +78,13 @@ Full documentation: [github.com/qquesoyy/perry-agent](https://github.com/qquesoy
 
 ### Обновление `my-perry`
 
-- **Телефон / Web (1 тап):** **Actions → Update Perry → Run workflow**, затем проверьте и влейте PR `perry/update` (`perry-automerge.yml` никогда не авто-мержит обновления; со стандартным `GITHUB_TOKEN` используется `--skip-workflows`, опциональный `PERRY_UPDATE_TOKEN` обновляет `.github/workflows/*`, при HTTP `403` в summary появится 1-тап ссылка `compare/...`).
+- **Телефон / Web (1 тап):**
+  - Откройте **Actions → Update Perry → Run workflow**, затем проверьте и влейте PR `perry/update` (`perry-automerge.yml` никогда не авто-мержит обновления).
+  - Со стандартным `GITHUB_TOKEN` используется `--skip-workflows`; добавьте опциональный `PERRY_UPDATE_TOKEN`, чтобы обновлять `.github/workflows/*`.
+  - При HTTP `403` в summary появится 1-тап ссылка `compare/...`.
 - **Терминал / облачный чат:** `node .perry/bin/perry.mjs self-update` (алиас: `update`; флаги: `--source`, `--ref`, `--dry-run`, `--skip-workflows`, `--json`; `PERRY_VAULT_KEY` не нужен) — или напишите *«Перри, обнови себя»*.
 - **Разовая миграция существующего `my-perry`:** одной командой обновит движок, маркерные правила, скиллы `perry-*`, добавит `watcher|watcher_state` в `perry-automerge.yml` и установит `perry-update.yml`:
-  - `npx --yes github:qquesoyy/perry-agent self-update --workspace /path/to/my-perry`
+  - `T=$(mktemp -d) && git clone --depth 1 https://github.com/qquesoyy/perry-agent-workspace-template.git "$T" && node "$T/.perry/bin/perry.mjs" self-update --source "$T" --workspace /path/to/my-perry && rm -rf "$T"`
   - или `node /path/to/perry-agent/template/.perry/bin/perry.mjs self-update --workspace /path/to/my-perry`
 
 ### Универсальные вотчеры

@@ -114,10 +114,13 @@ All 16 domain operations (`perry_session_briefing`, `perry_profile`, `perry_onbo
 
 Updates refresh only `.perry/`, fenced `AGENTS.md`/`CLAUDE.md` rules, `perry-*` skills, and optional managed workflows — `vault/`, custom notes, custom skills, and `.mcp.json` stay untouched, and **no `PERRY_VAULT_KEY` is needed**.
 
-- **Phone / Web (1-tap):** open **Actions → Update Perry → Run workflow**, then review and merge the `perry/update` Pull Request (`perry-automerge.yml` never auto-merges updates). With the default `GITHUB_TOKEN`, workflows are skipped (`--skip-workflows`); add an optional `PERRY_UPDATE_TOKEN` repository secret to update `.github/workflows/*`. On HTTP `403`, the workflow summary gives a 1-tap `compare/...` link to open the PR manually.
+- **Phone / Web (1-tap):**
+  - Open **Actions → Update Perry → Run workflow**, then review and merge the `perry/update` PR (`perry-automerge.yml` never auto-merges updates).
+  - Default `GITHUB_TOKEN` skips workflows (`--skip-workflows`); add an optional `PERRY_UPDATE_TOKEN` repository secret to update `.github/workflows/*`.
+  - On HTTP `403`, the workflow summary gives a 1-tap `compare/...` link to open the PR manually.
 - **Terminal / Cloud Chat:** run `node .perry/bin/perry.mjs self-update` (alias: `update`; flags: `--source`, `--ref`, `--dry-run`, `--skip-workflows`, `--json`) — or ask *"Perry, update yourself"*.
 - **Existing `my-perry` one-time migration:** update engine, fenced rules, `perry-*` skills, add `watcher|watcher_state` to `perry-automerge.yml`, and install `perry-update.yml` in one command:
-  - `npx --yes github:qquesoyy/perry-agent self-update --workspace /path/to/my-perry`
+  - `T=$(mktemp -d) && git clone --depth 1 https://github.com/qquesoyy/perry-agent-workspace-template.git "$T" && node "$T/.perry/bin/perry.mjs" self-update --source "$T" --workspace /path/to/my-perry && rm -rf "$T"`
   - or `node /path/to/perry-agent/template/.perry/bin/perry.mjs self-update --workspace /path/to/my-perry`
 
 ## Hardening GitHub Auto-Merge (`perry-automerge.yml`)

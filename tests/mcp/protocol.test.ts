@@ -12,6 +12,7 @@ import { StdioMcpServer } from "../../src/mcp/protocol.js";
 import {
   MCP_TOOL_DEFINITIONS,
   READ_ONLY_MCP_ACTIONS,
+  WATCHER_MODE_MCP_ACTIONS,
 } from "../../src/mcp/tools.js";
 import { SAFE_READ_ONLY_PERRY_TOOLS } from "../../src/proactive/runner.js";
 
@@ -31,6 +32,7 @@ const EXPECTED_TOOLS = [
   "perry_transcripts",
   "perry_notify",
   "perry_schedule",
+  "perry_watchers",
 ];
 
 async function withTempEngine(
@@ -82,8 +84,8 @@ function collectPropertyNames(schema: unknown, acc: string[] = []): string[] {
   return acc;
 }
 
-test("static schema audit: exact 15 tools, zero secret/key props, trust cannot loosen", () => {
-  assert.equal(MCP_TOOL_DEFINITIONS.length, 15);
+test("static schema audit: exact 16 tools, zero secret/key props, trust cannot loosen", () => {
+  assert.equal(MCP_TOOL_DEFINITIONS.length, 16);
   const names = MCP_TOOL_DEFINITIONS.map((t) => t.name);
   assert.deepEqual(names, EXPECTED_TOOLS);
 
@@ -93,12 +95,42 @@ test("static schema audit: exact 15 tools, zero secret/key props, trust cannot l
   for (const tool of MCP_TOOL_DEFINITIONS) {
     const props = collectPropertyNames(tool.inputSchema);
     for (const prop of props) {
+      if (tool.name === "perry_watchers" && prop === "item_key") {
+        // item_key is the non-secret watcher deduplication identifier hashed with SHA-256 in core.
+        continue;
+      }
       assert.ok(
         !forbiddenPropPattern.test(prop),
         `Tool ${tool.name} exposes forbidden property name "${prop}"`
       );
     }
   }
+
+  const watchersTool = MCP_TOOL_DEFINITIONS.find((t) => t.name === "perry_watchers");
+  assert.ok(watchersTool);
+  assert.equal(watchersTool.inputSchema.additionalProperties, false);
+  const watcherProps = watchersTool.inputSchema.properties as Record<string, Record<string, unknown>>;
+  const autoActionSchema = watcherProps.auto_action as {
+    additionalProperties?: boolean;
+    properties: Record<string, { enum?: string[] }>;
+  };
+  assert.equal(autoActionSchema.additionalProperties, false);
+  assert.ok(Array.isArray(autoActionSchema.properties.category.enum));
+  assert.equal(autoActionSchema.properties.category.enum.includes("payments"), false);
+  assert.equal(
+    (watcherProps.active_hours as { additionalProperties?: boolean }).additionalProperties,
+    false
+  );
+  assert.equal(
+    ((watcherProps.deferred_alerts as { items: { additionalProperties?: boolean } }).items)
+      .additionalProperties,
+    false
+  );
+  assert.equal(
+    ((watcherProps.executed_actions as { items: { additionalProperties?: boolean } }).items)
+      .additionalProperties,
+    false
+  );
 
   const trustTool = MCP_TOOL_DEFINITIONS.find((t) => t.name === "perry_trust");
   assert.ok(trustTool);
@@ -148,13 +180,13 @@ test("StdioMcpServer handles initialize, notifications, ping, tools/list, tools/
     assert.ok(pingRaw);
     assert.deepEqual(JSON.parse(pingRaw), { jsonrpc: "2.0", id: "p-1", result: {} });
 
-    // tools/list returns exact 15 tools
+    // tools/list returns exact 16 tools
     const listRaw = await server.handleMessage(
       JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })
     );
     assert.ok(listRaw);
     const list = JSON.parse(listRaw);
-    assert.equal(list.result.tools.length, 15);
+    assert.equal(list.result.tools.length, 16);
     assert.deepEqual(
       list.result.tools.map((t: { name: string }) => t.name),
       EXPECTED_TOOLS
@@ -647,6 +679,12 @@ test("StdioMcpServer readOnly mode filters tools/list and blocks all mutating ca
       return origNotify(...a);
     };
 
+    const createdWatcher = await engine.watchers.upsert({
+      title: "Studio bookings",
+      source_kind: "calendar",
+      condition: "New booking with Kirill",
+    });
+
     const server = new StdioMcpServer(engine, undefined, { readOnly: true });
 
     const listRaw = await server.handleMessage(
@@ -656,10 +694,15 @@ test("StdioMcpServer readOnly mode filters tools/list and blocks all mutating ca
     const listedNames = (JSON.parse(listRaw).result.tools as Array<{ name: string }>).map(
       (t) => t.name
     );
-    assert.deepEqual([...listedNames].sort(), [...SAFE_READ_ONLY_PERRY_TOOLS].sort());
+    assert.equal(SAFE_READ_ONLY_PERRY_TOOLS.length, 9);
+    assert.equal(SAFE_READ_ONLY_PERRY_TOOLS.includes("perry_watchers"), false);
+    assert.deepEqual(
+      [...listedNames].sort(),
+      [...SAFE_READ_ONLY_PERRY_TOOLS, "perry_watchers"].sort()
+    );
     assert.deepEqual(
       Object.keys(READ_ONLY_MCP_ACTIONS).sort(),
-      [...SAFE_READ_ONLY_PERRY_TOOLS].sort()
+      [...SAFE_READ_ONLY_PERRY_TOOLS, "perry_watchers"].sort()
     );
 
     const call = async (name: string, args: Record<string, unknown>) => {
@@ -689,12 +732,35 @@ test("StdioMcpServer readOnly mode filters tools/list and blocks all mutating ca
       ["perry_handoff", { action: "latest" }],
       ["perry_schedule", { action: "get" }],
       ["perry_schedule", { action: "list_runs" }],
+      ["perry_watchers", { action: "list" }],
+      ["perry_watchers", { action: "get", id: createdWatcher.id }],
+      ["perry_watchers", { action: "due" }],
+      ["perry_watchers", { action: "render_setup", platform: "claude" }],
     ] as const) {
       const res = await call(tool, args);
       assert.equal(res.isError, false, `Expected ${tool} ${JSON.stringify(args)} to succeed`);
     }
 
     // Mutating actions and non-read-only tools fail closed BEFORE engine
+    let watcherCanAutoActCalled = false;
+    let watcherRecordCalled = false;
+    let watcherAckCalled = false;
+    const origCanAutoAct = engine.watchers.can_auto_act;
+    const origRecordCheck = engine.watchers.record_check;
+    const origAckDeferred = engine.watchers.ack_deferred;
+    engine.watchers.can_auto_act = async (...a) => {
+      watcherCanAutoActCalled = true;
+      return origCanAutoAct(...a);
+    };
+    engine.watchers.record_check = async (...a) => {
+      watcherRecordCalled = true;
+      return origRecordCheck(...a);
+    };
+    engine.watchers.ack_deferred = async (...a) => {
+      watcherAckCalled = true;
+      return origAckDeferred(...a);
+    };
+
     for (const [tool, args] of [
       ["perry_tasks", { action: "upsert", title: "Hack" }],
       ["perry_schedule", { action: "update", morning_time: "06:00" }],
@@ -712,6 +778,17 @@ test("StdioMcpServer readOnly mode filters tools/list and blocks all mutating ca
       ],
       ["perry_memory", { action: "upsert", topic: "t", content: "c" }],
       ["perry_memory", { action: "forget", id: "id-1" }],
+      ["perry_watchers", { action: "can_auto_act", id: createdWatcher.id }],
+      ["perry_watchers", { action: "record_check", id: createdWatcher.id, status: "ok_silent" }],
+      ["perry_watchers", { action: "ack_deferred", id: createdWatcher.id }],
+      [
+        "perry_watchers",
+        { action: "upsert", title: "X", source_kind: "web", condition: "c" },
+      ],
+      ["perry_watchers", { action: "set_mode", id: createdWatcher.id, action_mode: "notify_only" }],
+      ["perry_watchers", { action: "pause", id: createdWatcher.id }],
+      ["perry_watchers", { action: "resume", id: createdWatcher.id }],
+      ["perry_watchers", { action: "delete", id: createdWatcher.id }],
       ["perry_notify", { title: "hi", body: "there" }],
       ["perry_trust", { action: "list_policies" }],
       ["perry_profile", { action: "get" }],
@@ -730,6 +807,9 @@ test("StdioMcpServer readOnly mode filters tools/list and blocks all mutating ca
     assert.equal(approvalReqCalled, false);
     assert.equal(memoryUpsertCalled, false);
     assert.equal(notifyCalled, false);
+    assert.equal(watcherCanAutoActCalled, false);
+    assert.equal(watcherRecordCalled, false);
+    assert.equal(watcherAckCalled, false);
   });
 });
 
@@ -789,5 +869,358 @@ test("MCP blocks privileged schedule fields and non-perry-only transcript sync o
     assert.equal(syncPersonalDirs.isError, true);
     assert.match(syncPersonalDirs.content[0].text, /approved_personal_dirs/i);
     assert.equal(syncCalled, false);
+  });
+});
+
+test("StdioMcpServer perry_watchers enforces confirmed_auto_act, bans payments, and supports full lifecycle", async () => {
+  await withTempEngine(async ({ engine }) => {
+    let upsertCalls = 0;
+    const origUpsert = engine.watchers.upsert;
+    engine.watchers.upsert = async (...a) => {
+      upsertCalls += 1;
+      return origUpsert(...a);
+    };
+
+    const server = new StdioMcpServer(engine);
+    const callRaw = async (name: string, args: Record<string, unknown>) => {
+      const raw = await server.handleMessage(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        })
+      );
+      assert.ok(raw);
+      return JSON.parse(raw).result as { isError: boolean; content: { text: string }[] };
+    };
+
+    // auto_act rejected without confirmed_auto_act: true
+    const noConfirm = await callRaw("perry_watchers", {
+      action: "upsert",
+      title: "Copy Studio Booking",
+      source_kind: "calendar",
+      condition: "Booking with Kirill",
+      action_mode: "auto_act",
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Copy booking to Stability calendar",
+        target_scope: "Stability calendar only",
+        allowed_tools: ["create_event"],
+      },
+    });
+    assert.equal(noConfirm.isError, true);
+    assert.match(noConfirm.content[0].text, /confirmed_auto_act/i);
+
+    // payments permanently rejected before calling engine even with confirmed_auto_act: true
+    const callsBeforePayments = upsertCalls;
+    const payReject = await callRaw("perry_watchers", {
+      action: "upsert",
+      title: "Pay invoices",
+      source_kind: "email",
+      condition: "Invoice arrives",
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      auto_action: {
+        category: "payments",
+        instruction: "Pay automatically",
+        target_scope: "All invoices",
+      },
+    });
+    assert.equal(payReject.isError, true);
+    assert.match(payReject.content[0].text, /payments/i);
+    assert.equal(upsertCalls, callsBeforePayments);
+
+    // Nested unknown properties rejected
+    const badNested = await callRaw("perry_watchers", {
+      action: "upsert",
+      title: "Bad nested",
+      source_kind: "web",
+      condition: "Price drop",
+      active_hours: { start: "09:00", end: "18:00", extra: "nope" },
+    });
+    assert.equal(badNested.isError, true);
+    assert.match(badNested.content[0].text, /unexpected property "extra"/i);
+
+    // auto_act allowed with confirmed_auto_act: true in interactive MCP chat
+    const createdRes = await callRaw("perry_watchers", {
+      action: "upsert",
+      title: "Copy Studio Booking",
+      source_kind: "calendar",
+      condition: "Booking with Kirill",
+      interval_minutes: 15,
+      active_hours: { start: "09:00", end: "22:00" },
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      seed_seen_keys: ["evt-existing-1"],
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Copy booking to Stability calendar",
+        target_scope: "Stability calendar only",
+        allowed_tools: ["create_event"],
+        max_actions_per_hour: 3,
+      },
+    });
+    assert.equal(createdRes.isError, false, createdRes.content[0].text);
+    const created = JSON.parse(createdRes.content[0].text);
+    assert.equal(created.watcher.action_mode, "auto_act");
+    assert.equal(created.watcher.auto_action.approved_via, "interactive_chat");
+
+    const id = created.id as string;
+    const listRes = await callRaw("perry_watchers", { action: "list", enabled_only: true });
+    assert.equal(listRes.isError, false);
+    assert.equal(JSON.parse(listRes.content[0].text).length, 1);
+
+    const getRes = await callRaw("perry_watchers", { action: "get", id });
+    assert.equal(getRes.isError, false);
+    assert.equal(JSON.parse(getRes.content[0].text).id, id);
+
+    const dueRes = await callRaw("perry_watchers", { action: "due", platform: "codex" });
+    assert.equal(dueRes.isError, false);
+    assert.equal(JSON.parse(dueRes.content[0].text).due.length, 1);
+
+    const setupRes = await callRaw("perry_watchers", {
+      action: "render_setup",
+      platform: "antigravity",
+      watcher_id: id,
+    });
+    assert.equal(setupRes.isError, false);
+    assert.ok(JSON.parse(setupRes.content[0].text).sidecar);
+
+    const recordRes = await callRaw("perry_watchers", {
+      action: "record_check",
+      id,
+      status: "deferred_quiet",
+      new_seen_keys: ["evt-new-1"],
+      deferred_alerts: [
+        {
+          item_key: "evt-new-1",
+          title: "New booking",
+          summary: "Kirill booked 14:00",
+          urgency: "normal",
+        },
+      ],
+      executed_actions: [
+        {
+          status: "executed",
+          target: "Stability calendar",
+          preview: "Copied Kirill booking",
+          item_key: "evt-new-1",
+        },
+      ],
+    });
+    assert.equal(recordRes.isError, false, recordRes.content[0].text);
+    const recorded = JSON.parse(recordRes.content[0].text);
+    assert.equal(recorded.written, true);
+    assert.equal(recorded.state.deferred_alerts.length, 1);
+
+    const itemHash = recorded.state.deferred_alerts[0].item_hash as string;
+    const ackRes = await callRaw("perry_watchers", {
+      action: "ack_deferred",
+      id,
+      item_hashes: [itemHash],
+    });
+    assert.equal(ackRes.isError, false, ackRes.content[0].text);
+    assert.equal(JSON.parse(ackRes.content[0].text).remaining, 0);
+
+    const setNotify = await callRaw("perry_watchers", {
+      action: "set_mode",
+      id,
+      action_mode: "notify_only",
+    });
+    assert.equal(setNotify.isError, false);
+    assert.equal(JSON.parse(setNotify.content[0].text).watcher.action_mode, "notify_only");
+
+    const paused = await callRaw("perry_watchers", { action: "pause", id });
+    assert.equal(paused.isError, false);
+    assert.equal(JSON.parse(paused.content[0].text).enabled, false);
+
+    const resumed = await callRaw("perry_watchers", { action: "resume", id });
+    assert.equal(resumed.isError, false);
+    assert.equal(JSON.parse(resumed.content[0].text).enabled, true);
+
+    const deleted = await callRaw("perry_watchers", { action: "delete", id });
+    assert.equal(deleted.isError, false);
+    assert.equal(JSON.parse(deleted.content[0].text).deleted, true);
+  });
+});
+
+test("StdioMcpServer watcherMode isolates writes to watcher state only and yields to readOnly", async () => {
+  await withTempEngine(async ({ engine }) => {
+    const created = await engine.watchers.upsert({
+      title: "Email watch",
+      source_kind: "email",
+      condition: "VIP email",
+    });
+    const id = created.id;
+
+    let watcherUpsertCalled = false;
+    let watcherSetModeCalled = false;
+    let watcherPauseCalled = false;
+    let watcherResumeCalled = false;
+    let watcherDeleteCalled = false;
+    let memoryUpsertCalled = false;
+    let tasksUpsertCalled = false;
+    let trustTightenCalled = false;
+    let scheduleUpdateCalled = false;
+    let approvalsRequestCalled = false;
+    let notifyCalled = false;
+
+    const origWUpsert = engine.watchers.upsert;
+    const origWSetMode = engine.watchers.set_mode;
+    const origWPause = engine.watchers.pause;
+    const origWResume = engine.watchers.resume;
+    const origWDelete = engine.watchers.delete;
+    const origMemUpsert = engine.memory.upsert;
+    const origTaskUpsert = engine.tasks.upsert;
+    const origTrustTighten = engine.trust.tighten;
+    const origSchedUpdate = engine.schedule.update;
+    const origAppReq = engine.approvals.request;
+    const origNotify = engine.notify.bind(engine);
+
+    engine.watchers.upsert = async (...a) => {
+      watcherUpsertCalled = true;
+      return origWUpsert(...a);
+    };
+    engine.watchers.set_mode = async (...a) => {
+      watcherSetModeCalled = true;
+      return origWSetMode(...a);
+    };
+    engine.watchers.pause = async (...a) => {
+      watcherPauseCalled = true;
+      return origWPause(...a);
+    };
+    engine.watchers.resume = async (...a) => {
+      watcherResumeCalled = true;
+      return origWResume(...a);
+    };
+    engine.watchers.delete = async (...a) => {
+      watcherDeleteCalled = true;
+      return origWDelete(...a);
+    };
+    engine.memory.upsert = async (...a) => {
+      memoryUpsertCalled = true;
+      return origMemUpsert(...a);
+    };
+    engine.tasks.upsert = async (...a) => {
+      tasksUpsertCalled = true;
+      return origTaskUpsert(...a);
+    };
+    engine.trust.tighten = async (...a) => {
+      trustTightenCalled = true;
+      return origTrustTighten(...a);
+    };
+    engine.schedule.update = async (...a) => {
+      scheduleUpdateCalled = true;
+      return origSchedUpdate(...a);
+    };
+    engine.approvals.request = async (...a) => {
+      approvalsRequestCalled = true;
+      return origAppReq(...a);
+    };
+    engine.notify = async (...a) => {
+      notifyCalled = true;
+      return origNotify(...a);
+    };
+
+    const server = new StdioMcpServer(engine, undefined, { watcherMode: true });
+    const listRaw = await server.handleMessage(
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })
+    );
+    assert.ok(listRaw);
+    const listedNames = (JSON.parse(listRaw).result.tools as Array<{ name: string }>).map(
+      (t) => t.name
+    );
+    assert.deepEqual(
+      [...listedNames].sort(),
+      Object.keys(WATCHER_MODE_MCP_ACTIONS).sort()
+    );
+    assert.deepEqual(
+      Object.keys(WATCHER_MODE_MCP_ACTIONS).sort(),
+      [...SAFE_READ_ONLY_PERRY_TOOLS, "perry_watchers"].sort()
+    );
+
+    const call = async (srv: StdioMcpServer, name: string, args: Record<string, unknown>) => {
+      const raw = await srv.handleMessage(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name, arguments: args },
+        })
+      );
+      assert.ok(raw);
+      return JSON.parse(raw).result as { isError: boolean; content: { text: string }[] };
+    };
+
+    // Allowed watcher-mode calls succeed
+    for (const [tool, args] of [
+      ["perry_watchers", { action: "list" }],
+      ["perry_watchers", { action: "get", id }],
+      ["perry_watchers", { action: "due", platform: "claude" }],
+      ["perry_watchers", { action: "render_setup", platform: "codex" }],
+      ["perry_watchers", { action: "can_auto_act", id }],
+      ["perry_watchers", { action: "record_check", id, status: "ok_silent" }],
+      ["perry_watchers", { action: "ack_deferred", id }],
+      ["perry_session_briefing", {}],
+      ["perry_tasks", { action: "list" }],
+      ["perry_memory", { action: "search", query: "" }],
+    ] as const) {
+      const res = await call(server, tool, args);
+      assert.equal(res.isError, false, `Expected ${tool} ${JSON.stringify(args)} to succeed`);
+    }
+
+    // Mutating watcher rule actions and writes on other tools fail closed BEFORE engine
+    for (const [tool, args] of [
+      [
+        "perry_watchers",
+        { action: "upsert", title: "Injected", source_kind: "web", condition: "evil" },
+      ],
+      ["perry_watchers", { action: "set_mode", id, action_mode: "auto_act", confirmed_auto_act: true }],
+      ["perry_watchers", { action: "pause", id }],
+      ["perry_watchers", { action: "resume", id }],
+      ["perry_watchers", { action: "delete", id }],
+      ["perry_memory", { action: "upsert", topic: "t", content: "c" }],
+      ["perry_memory", { action: "forget", id }],
+      ["perry_tasks", { action: "upsert", title: "Injected task" }],
+      ["perry_trust", { action: "tighten", category: "comms_send", mode: "deny" }],
+      ["perry_schedule", { action: "update", morning_time: "05:00" }],
+      [
+        "perry_approvals",
+        { action: "request", category: "comms_send", operation: "send", preview: "p" },
+      ],
+      ["perry_notify", { title: "hi", body: "spam" }],
+    ] as const) {
+      const res = await call(server, tool, args);
+      assert.equal(res.isError, true, `Expected ${tool} ${JSON.stringify(args)} to be blocked`);
+    }
+
+    assert.equal(watcherUpsertCalled, false);
+    assert.equal(watcherSetModeCalled, false);
+    assert.equal(watcherPauseCalled, false);
+    assert.equal(watcherResumeCalled, false);
+    assert.equal(watcherDeleteCalled, false);
+    assert.equal(memoryUpsertCalled, false);
+    assert.equal(tasksUpsertCalled, false);
+    assert.equal(trustTightenCalled, false);
+    assert.equal(scheduleUpdateCalled, false);
+    assert.equal(approvalsRequestCalled, false);
+    assert.equal(notifyCalled, false);
+
+    // When both readOnly and watcherMode are set, readOnly (stricter) wins
+    const bothServer = new StdioMcpServer(engine, undefined, {
+      readOnly: true,
+      watcherMode: true,
+    });
+    for (const action of ["can_auto_act", "record_check", "ack_deferred"] as const) {
+      const res = await call(
+        bothServer,
+        "perry_watchers",
+        action === "record_check"
+          ? { action, id, status: "ok_silent" }
+          : { action, id }
+      );
+      assert.equal(res.isError, true, `Expected readOnly to override watcherMode for ${action}`);
+    }
   });
 });

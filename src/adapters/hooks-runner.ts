@@ -1,4 +1,5 @@
 import type { TrustManager } from "../core/trust.js";
+import { consumeMatchingWatcherGrant } from "../security/watcher-grants.js";
 import type { TrustCategory, TrustMode } from "../types.js";
 
 export interface HookInput {
@@ -123,6 +124,17 @@ const PERRY_TOOL_ACTIONS: Readonly<
     list_runs: "read_only",
     record_run: "drafts_and_vault",
   },
+  perry_watchers: {
+    list: "read_only",
+    get: "read_only",
+    due: "read_only",
+    render_setup: "read_only",
+    can_auto_act: "read_only",
+    record_check: "drafts_and_vault",
+    ack_deferred: "drafts_and_vault",
+    pause: "drafts_and_vault",
+    resume: "drafts_and_vault",
+  },
 };
 
 const COMMS_PHRASES = [
@@ -196,6 +208,25 @@ function classifyPerryTool(
   const actionMap = PERRY_TOOL_ACTIONS[tool];
   const action =
     typeof toolInput?.action === "string" ? toolInput.action.trim().toLowerCase() : "";
+  if (tool === "perry_watchers" && (action === "upsert" || action === "set_mode")) {
+    const inputObj =
+      toolInput !== null && typeof toolInput === "object" && !Array.isArray(toolInput)
+        ? toolInput
+        : undefined;
+    const hasAutoActMode =
+      inputObj !== undefined &&
+      Object.prototype.hasOwnProperty.call(inputObj, "action_mode") &&
+      inputObj.action_mode !== undefined &&
+      inputObj.action_mode !== "notify_only";
+    const hasAutoAction =
+      inputObj !== undefined &&
+      Object.prototype.hasOwnProperty.call(inputObj, "auto_action") &&
+      inputObj.auto_action !== undefined;
+    return {
+      matched: true,
+      category: hasAutoActMode || hasAutoAction ? null : "drafts_and_vault",
+    };
+  }
   const category = Object.prototype.hasOwnProperty.call(actionMap, action)
     ? actionMap[action]
     : null;
@@ -290,7 +321,8 @@ function modeToDecision(mode: TrustMode): "allow" | "ask" | "deny" {
 
 export async function evaluateGuardHook(
   payload: HookInput,
-  trust: Pick<TrustManager, "check">
+  trust: Pick<TrustManager, "check">,
+  opts?: { grantsDir?: string }
 ): Promise<GuardHookDecision> {
   const toolName = getToolName(payload);
   if (toolName.length === 0) {
@@ -311,6 +343,17 @@ export async function evaluateGuardHook(
 
   const policy = await trust.check(category);
   const decision = modeToDecision(policy.mode);
+  if (decision === "ask" && category !== "payments") {
+    const grant = await consumeMatchingWatcherGrant(category, toolName, {
+      grantsDir: opts?.grantsDir,
+    });
+    if (grant) {
+      return {
+        decision: "allow",
+        reason: `watcher_auto_act:${grant.watcher_id}`,
+      };
+    }
+  }
   return {
     decision,
     reason: `Trust policy for "${category}" is "${policy.mode}" (tool: ${toolName}).`,

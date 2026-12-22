@@ -4,6 +4,7 @@ import type { PerryEngine } from "../core/engine.js";
 import {
   MCP_TOOL_DEFINITIONS,
   READ_ONLY_MCP_ACTIONS,
+  WATCHER_MODE_MCP_ACTIONS,
   dispatchMcpTool,
 } from "./tools.js";
 
@@ -47,12 +48,14 @@ function jsonRpcError(id: JsonRpcId, code: number, message: string): string {
 
 export interface StdioMcpServerOptions {
   readOnly?: boolean;
+  watcherMode?: boolean;
 }
 
 export class StdioMcpServer {
   private readonly engine: PerryEngine;
   private readonly io: StdioIo;
   private readonly readOnly: boolean;
+  private readonly watcherMode: boolean;
   private started = false;
   private chain: Promise<void> = Promise.resolve();
   private closePromise: Promise<void> | null = null;
@@ -65,6 +68,7 @@ export class StdioMcpServer {
       error: process.stderr,
     };
     this.readOnly = opts?.readOnly === true;
+    this.watcherMode = opts?.watcherMode === true;
   }
 
   private logError(message: string): void {
@@ -162,9 +166,14 @@ export class StdioMcpServer {
         return jsonRpcResult(id, {});
 
       case "tools/list": {
-        const tools = this.readOnly
+        const allowedTools = this.readOnly
+          ? READ_ONLY_MCP_ACTIONS
+          : this.watcherMode
+            ? WATCHER_MODE_MCP_ACTIONS
+            : null;
+        const tools = allowedTools
           ? MCP_TOOL_DEFINITIONS.filter((tool) =>
-              Object.hasOwn(READ_ONLY_MCP_ACTIONS, tool.name)
+              Object.hasOwn(allowedTools, tool.name)
             )
           : MCP_TOOL_DEFINITIONS;
         return jsonRpcResult(id, { tools });
@@ -181,7 +190,7 @@ export class StdioMcpServer {
             this.engine,
             toolName,
             toolArgs as Record<string, unknown>,
-            { readOnly: this.readOnly }
+            { readOnly: this.readOnly, watcherMode: this.watcherMode }
           );
           return jsonRpcResult(id, {
             content: [{ type: "text", text: JSON.stringify(result) }],

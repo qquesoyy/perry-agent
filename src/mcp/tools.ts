@@ -1,6 +1,11 @@
 import { TRUST_CATEGORIES, type TrustCategory, type TrustMode } from "../types.js";
 import type { PerryEngine } from "../core/engine.js";
 import { TRUST_MODES, type ApprovalOutcome } from "../core/trust.js";
+import type {
+  WatcherAutoActionInput,
+  WatcherDeferredAlertInput,
+  WatcherExecutedActionInput,
+} from "../core/watchers.js";
 
 export interface McpToolInputSchema {
   type: "object";
@@ -35,6 +40,30 @@ const GOAL_STATUSES = ["active", "paused", "completed", "archived"] as const;
 const RESEARCH_STATUSES = ["active", "monitoring", "archived"] as const;
 const APPROVAL_OUTCOMES = ["executed", "declined", "failed"] as const;
 const TRANSCRIPT_SCOPES = ["perry-only", "all"] as const;
+const WATCHER_SOURCE_KINDS = [
+  "calendar",
+  "email",
+  "web",
+  "github",
+  "tasks",
+  "custom",
+] as const;
+const WATCHER_TRIGGER_MODES = ["auto", "event", "schedule"] as const;
+const WATCHER_URGENCIES = ["normal", "urgent"] as const;
+const WATCHER_ACTION_MODES = ["notify_only", "auto_act"] as const;
+const WATCHER_STATUSES = [
+  "ok_silent",
+  "notified",
+  "auto_acted",
+  "deferred_quiet",
+  "rate_limited",
+  "error",
+] as const;
+const WATCHER_EXEC_STATUSES = ["executed", "failed"] as const;
+const AUTO_ACT_TRUST_CATEGORIES = TRUST_CATEGORIES.filter(
+  (c): c is Exclude<TrustCategory, "payments"> => c !== "payments"
+);
+
 export const READ_ONLY_MCP_ACTIONS: Readonly<Record<string, ReadonlySet<string>>> =
   Object.freeze({
     perry_session_briefing: new Set([""]),
@@ -46,21 +75,41 @@ export const READ_ONLY_MCP_ACTIONS: Readonly<Record<string, ReadonlySet<string>>
     perry_approvals: new Set(["list_pending", "audit_log"]),
     perry_handoff: new Set(["latest"]),
     perry_schedule: new Set(["get", "list_runs"]),
+    perry_watchers: new Set(["list", "get", "due", "render_setup"]),
+  });
+
+export const WATCHER_MODE_MCP_ACTIONS: Readonly<Record<string, ReadonlySet<string>>> =
+  Object.freeze({
+    ...READ_ONLY_MCP_ACTIONS,
+    perry_watchers: new Set([
+      "list",
+      "get",
+      "due",
+      "render_setup",
+      "can_auto_act",
+      "record_check",
+      "ack_deferred",
+    ]),
   });
 
 export interface DispatchMcpToolOptions {
   readOnly?: boolean;
+  watcherMode?: boolean;
 }
 
-function isReadOnlyMcpCall(name: string, args: Record<string, unknown>): boolean {
-  if (!Object.hasOwn(READ_ONLY_MCP_ACTIONS, name)) {
+function isAllowedMcpCall(
+  actionMap: Readonly<Record<string, ReadonlySet<string>>>,
+  name: string,
+  args: Record<string, unknown>
+): boolean {
+  if (!Object.hasOwn(actionMap, name)) {
     return false;
   }
   if (name === "perry_session_briefing") {
     return Object.keys(args).length === 0;
   }
   const action = typeof args.action === "string" ? args.action : "";
-  return READ_ONLY_MCP_ACTIONS[name].has(action);
+  return actionMap[name].has(action);
 }
 
 const RITUAL_STATUSES = ["started", "completed", "skipped", "failed"] as const;
@@ -403,6 +452,113 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "perry_watchers",
+    description:
+      "Manage universal encrypted watchers across Antigravity, Claude, and Codex (list, get, upsert, set_mode, pause, resume, delete, due, can_auto_act, record_check, ack_deferred, render_setup). Enabling or widening auto_act requires confirmed_auto_act: true in interactive chat; payments are permanently forbidden.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: [
+            "list",
+            "get",
+            "upsert",
+            "set_mode",
+            "pause",
+            "resume",
+            "delete",
+            "due",
+            "can_auto_act",
+            "record_check",
+            "ack_deferred",
+            "render_setup",
+          ],
+        },
+        id: { type: "string" },
+        watcher_id: { type: "string" },
+        enabled_only: { type: "boolean" },
+        enabled: { type: "boolean" },
+        title: { type: "string" },
+        source_kind: { type: "string", enum: [...WATCHER_SOURCE_KINDS] },
+        condition: { type: "string" },
+        trigger_mode: { type: "string", enum: [...WATCHER_TRIGGER_MODES] },
+        interval_minutes: { type: "integer", minimum: 5, maximum: 1440 },
+        active_hours: {
+          type: "object",
+          properties: {
+            start: { type: "string" },
+            end: { type: "string" },
+          },
+          required: ["start", "end"],
+          additionalProperties: false,
+        },
+        urgency: { type: "string", enum: [...WATCHER_URGENCIES] },
+        action_mode: { type: "string", enum: [...WATCHER_ACTION_MODES] },
+        suggested_action: { type: "string" },
+        auto_action: {
+          type: "object",
+          properties: {
+            category: { type: "string", enum: [...AUTO_ACT_TRUST_CATEGORIES] },
+            instruction: { type: "string" },
+            target_scope: { type: "string" },
+            allowed_tools: { type: "array", items: { type: "string" } },
+            max_actions_per_hour: { type: "integer", minimum: 1, maximum: 20 },
+            notify_on_action: { type: "boolean" },
+          },
+          additionalProperties: false,
+        },
+        confirmed_auto_act: { type: "boolean" },
+        seed_seen_keys: { type: "array", items: { type: "string" } },
+        now: { type: "string" },
+        platform: { type: "string", enum: [...PLATFORMS] },
+        event_only: { type: "boolean" },
+        include_event_covered: { type: "boolean" },
+        status: { type: "string", enum: [...WATCHER_STATUSES] },
+        new_seen_keys: { type: "array", items: { type: "string" } },
+        deferred_alerts: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              item_key: { type: "string" },
+              title: { type: "string" },
+              summary: { type: "string" },
+              suggested_action: { type: "string" },
+              urgency: { type: "string", enum: [...WATCHER_URGENCIES] },
+              detected_at: { type: "string" },
+            },
+            required: ["item_key", "title", "summary"],
+            additionalProperties: false,
+          },
+        },
+        notified_count: { type: "integer", minimum: 0 },
+        executed_actions: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              status: { type: "string", enum: [...WATCHER_EXEC_STATUSES] },
+              target: { type: "string" },
+              preview: { type: "string" },
+              item_key: { type: "string" },
+              executed_at: { type: "string" },
+              note: { type: "string" },
+            },
+            required: ["status", "target", "preview"],
+            additionalProperties: false,
+          },
+        },
+        error: { type: "string" },
+        checked_at: { type: "string" },
+        force_touch_checked_at: { type: "boolean" },
+        item_hashes: { type: "array", items: { type: "string" } },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -512,6 +668,143 @@ const MEETING_ALLOWED_KEYS = new Set([
   "attendees",
 ]);
 
+const ACTIVE_HOURS_ALLOWED_KEYS = new Set(["start", "end"]);
+const AUTO_ACTION_ALLOWED_KEYS = new Set([
+  "category",
+  "instruction",
+  "target_scope",
+  "allowed_tools",
+  "max_actions_per_hour",
+  "notify_on_action",
+]);
+const DEFERRED_ALERT_ALLOWED_KEYS = new Set([
+  "item_key",
+  "title",
+  "summary",
+  "suggested_action",
+  "urgency",
+  "detected_at",
+]);
+const EXECUTED_ACTION_ALLOWED_KEYS = new Set([
+  "status",
+  "target",
+  "preview",
+  "item_key",
+  "executed_at",
+  "note",
+]);
+
+function optionalActiveHours(
+  args: Record<string, unknown>
+): { start: string; end: string } | undefined {
+  const value = args.active_hours;
+  if (value === undefined) return undefined;
+  if (!isPlainObject(value)) {
+    throw new Error("Invalid object field: active_hours");
+  }
+  assertAllowedKeys(value, ACTIVE_HOURS_ALLOWED_KEYS, "perry_watchers.active_hours");
+  return {
+    start: requireString(value, "start"),
+    end: requireString(value, "end"),
+  };
+}
+
+function optionalAutoAction(
+  args: Record<string, unknown>
+): WatcherAutoActionInput | undefined {
+  const value = args.auto_action;
+  if (value === undefined) return undefined;
+  if (!isPlainObject(value)) {
+    throw new Error("Invalid object field: auto_action");
+  }
+  assertAllowedKeys(value, AUTO_ACTION_ALLOWED_KEYS, "perry_watchers.auto_action");
+  if (Object.hasOwn(value, "category") && value.category === "payments") {
+    throw new Error('auto_act is permanently forbidden for category "payments"');
+  }
+  const category = optionalEnum(value, "category", AUTO_ACT_TRUST_CATEGORIES);
+  const instruction = optionalString(value, "instruction");
+  const target_scope = optionalString(value, "target_scope");
+  const allowed_tools = optionalStringArray(value, "allowed_tools");
+  const max_actions_per_hour = optionalNumber(value, "max_actions_per_hour");
+  const notify_on_action = optionalBoolean(value, "notify_on_action");
+  return {
+    ...(category !== undefined ? { category } : {}),
+    ...(instruction !== undefined ? { instruction } : {}),
+    ...(target_scope !== undefined ? { target_scope } : {}),
+    ...(allowed_tools !== undefined ? { allowed_tools } : {}),
+    ...(max_actions_per_hour !== undefined ? { max_actions_per_hour } : {}),
+    ...(notify_on_action !== undefined ? { notify_on_action } : {}),
+  };
+}
+
+function optionalDeferredAlerts(
+  args: Record<string, unknown>
+): WatcherDeferredAlertInput[] | undefined {
+  const value = args.deferred_alerts;
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw new Error("Invalid array field: deferred_alerts");
+  }
+  return value.map((item) => {
+    if (!isPlainObject(item)) {
+      throw new Error("Each deferred_alert must be an object");
+    }
+    assertAllowedKeys(
+      item,
+      DEFERRED_ALERT_ALLOWED_KEYS,
+      "perry_watchers.deferred_alerts[]"
+    );
+    const item_key = requireString(item, "item_key");
+    const title = requireString(item, "title");
+    const summary = requireString(item, "summary");
+    const suggested_action = optionalString(item, "suggested_action");
+    const urgency = optionalEnum(item, "urgency", WATCHER_URGENCIES);
+    const detected_at = optionalString(item, "detected_at");
+    return {
+      item_key,
+      title,
+      summary,
+      ...(suggested_action !== undefined ? { suggested_action } : {}),
+      ...(urgency !== undefined ? { urgency } : {}),
+      ...(detected_at !== undefined ? { detected_at } : {}),
+    };
+  });
+}
+
+function optionalExecutedActions(
+  args: Record<string, unknown>
+): WatcherExecutedActionInput[] | undefined {
+  const value = args.executed_actions;
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw new Error("Invalid array field: executed_actions");
+  }
+  return value.map((item) => {
+    if (!isPlainObject(item)) {
+      throw new Error("Each executed_action must be an object");
+    }
+    assertAllowedKeys(
+      item,
+      EXECUTED_ACTION_ALLOWED_KEYS,
+      "perry_watchers.executed_actions[]"
+    );
+    const status = requireEnum(item, "status", WATCHER_EXEC_STATUSES);
+    const target = requireString(item, "target");
+    const preview = requireString(item, "preview");
+    const item_key = optionalString(item, "item_key");
+    const executed_at = optionalString(item, "executed_at");
+    const note = optionalString(item, "note");
+    return {
+      status,
+      target,
+      preview,
+      ...(item_key !== undefined ? { item_key } : {}),
+      ...(executed_at !== undefined ? { executed_at } : {}),
+      ...(note !== undefined ? { note } : {}),
+    };
+  });
+}
+
 function assertAllowedKeys(
   obj: Record<string, unknown>,
   allowedKeys: ReadonlySet<string> | Record<string, unknown>,
@@ -584,8 +877,15 @@ export async function dispatchMcpTool(
   rawArgs: Record<string, unknown>,
   opts?: DispatchMcpToolOptions
 ): Promise<unknown> {
-  if (opts?.readOnly && !Object.hasOwn(READ_ONLY_MCP_ACTIONS, name)) {
-    throw new Error(`Tool "${name}" is not allowed in read-only MCP mode`);
+  // If both flags are set, readOnly takes the stricter subset.
+  const modeMap = opts?.readOnly
+    ? READ_ONLY_MCP_ACTIONS
+    : opts?.watcherMode
+      ? WATCHER_MODE_MCP_ACTIONS
+      : null;
+  const modeLabel = opts?.readOnly ? "read-only" : "watcher-mode";
+  if (modeMap && !Object.hasOwn(modeMap, name)) {
+    throw new Error(`Tool "${name}" is not allowed in ${modeLabel} MCP mode`);
   }
   const toolDef = TOOL_BY_NAME.get(name);
   if (!toolDef) {
@@ -596,10 +896,10 @@ export async function dispatchMcpTool(
   }
   assertAllowedKeys(rawArgs, toolDef.inputSchema.properties, name);
   const args = rawArgs;
-  if (opts?.readOnly && !isReadOnlyMcpCall(name, args)) {
+  if (modeMap && !isAllowedMcpCall(modeMap, name, args)) {
     const actionLabel =
       typeof args.action === "string" ? ` action "${args.action}"` : "";
-    throw new Error(`Tool "${name}"${actionLabel} is not allowed in read-only MCP mode`);
+    throw new Error(`Tool "${name}"${actionLabel} is not allowed in ${modeLabel} MCP mode`);
   }
 
   switch (name) {
@@ -979,6 +1279,103 @@ export async function dispatchMcpTool(
           local_date: optionalString(args, "local_date"),
           limit: optionalNumber(args, "limit"),
         });
+      }
+      return invalidAction(name, action);
+    }
+
+    case "perry_watchers": {
+      const action = requireString(args, "action");
+      const autoActOpts =
+        !opts?.readOnly && !opts?.watcherMode
+          ? { allowAutoAct: true, approvedVia: "interactive_chat" as const }
+          : { allowAutoAct: false };
+      if (action === "list") {
+        return engine.watchers.list({
+          enabled_only: optionalBoolean(args, "enabled_only"),
+          source_kind: optionalEnum(args, "source_kind", WATCHER_SOURCE_KINDS),
+        });
+      }
+      if (action === "get") {
+        return engine.watchers.get(requireString(args, "id"));
+      }
+      if (action === "upsert") {
+        return engine.watchers.upsert(
+          {
+            id: optionalString(args, "id"),
+            title: requireString(args, "title"),
+            enabled: optionalBoolean(args, "enabled"),
+            source_kind: requireEnum(args, "source_kind", WATCHER_SOURCE_KINDS),
+            condition: requireString(args, "condition"),
+            trigger_mode: optionalEnum(args, "trigger_mode", WATCHER_TRIGGER_MODES),
+            interval_minutes: optionalNumber(args, "interval_minutes"),
+            active_hours: optionalActiveHours(args),
+            urgency: optionalEnum(args, "urgency", WATCHER_URGENCIES),
+            action_mode: optionalEnum(args, "action_mode", WATCHER_ACTION_MODES),
+            suggested_action: optionalString(args, "suggested_action"),
+            auto_action: optionalAutoAction(args),
+            confirmed_auto_act: optionalBoolean(args, "confirmed_auto_act"),
+            seed_seen_keys: optionalStringArray(args, "seed_seen_keys"),
+          },
+          autoActOpts
+        );
+      }
+      if (action === "set_mode") {
+        return engine.watchers.set_mode(
+          {
+            id: requireString(args, "id"),
+            action_mode: requireEnum(args, "action_mode", WATCHER_ACTION_MODES),
+            auto_action: optionalAutoAction(args),
+            confirmed_auto_act: optionalBoolean(args, "confirmed_auto_act"),
+          },
+          autoActOpts
+        );
+      }
+      if (action === "pause") {
+        return engine.watchers.pause(requireString(args, "id"));
+      }
+      if (action === "resume") {
+        return engine.watchers.resume(requireString(args, "id"));
+      }
+      if (action === "delete") {
+        return engine.watchers.delete(requireString(args, "id"));
+      }
+      if (action === "due") {
+        return engine.watchers.due({
+          now: optionalString(args, "now"),
+          platform: optionalEnum(args, "platform", PLATFORMS),
+          source_kind: optionalEnum(args, "source_kind", WATCHER_SOURCE_KINDS),
+          event_only: optionalBoolean(args, "event_only"),
+          include_event_covered: optionalBoolean(args, "include_event_covered"),
+          watcher_id: optionalString(args, "watcher_id"),
+        });
+      }
+      if (action === "can_auto_act") {
+        return engine.watchers.can_auto_act(requireString(args, "id"));
+      }
+      if (action === "record_check") {
+        return engine.watchers.record_check({
+          id: requireString(args, "id"),
+          status: requireEnum(args, "status", WATCHER_STATUSES),
+          new_seen_keys: optionalStringArray(args, "new_seen_keys"),
+          deferred_alerts: optionalDeferredAlerts(args),
+          notified_count: optionalNumber(args, "notified_count"),
+          executed_actions: optionalExecutedActions(args),
+          error: optionalString(args, "error"),
+          checked_at: optionalString(args, "checked_at"),
+          force_touch_checked_at: optionalBoolean(args, "force_touch_checked_at"),
+        });
+      }
+      if (action === "ack_deferred") {
+        return engine.watchers.ack_deferred(
+          requireString(args, "id"),
+          optionalStringArray(args, "item_hashes")
+        );
+      }
+      if (action === "render_setup") {
+        return engine.watchers.render_setup(
+          requireEnum(args, "platform", PLATFORMS),
+          optionalString(args, "watcher_id")
+        );
       }
       return invalidAction(name, action);
     }

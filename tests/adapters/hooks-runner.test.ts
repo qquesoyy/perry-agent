@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
 import { VaultStore } from "../../src/vault/store.js";
 import { TrustManager } from "../../src/core/trust.js";
+import { issueWatcherGrant } from "../../src/security/watcher-grants.js";
 import {
   classifyToolCategory,
   evaluateGuardHook,
@@ -380,6 +382,180 @@ test("handlePostToolUseHook appends recordOutcome using approval_id or unambiguo
     assert.ok(
       (await trust.listPending()).some((r) => r.approval_id === nestedTarget.approval_id)
     );
+  } finally {
+    await cleanup();
+  }
+});
+
+test("evaluateGuardHook classifies perry_watchers actions strictly", async () => {
+  const { trust, cleanup } = await setupTrust();
+  try {
+    for (const action of ["list", "get", "due", "render_setup", "can_auto_act"]) {
+      assert.equal(
+        classifyToolCategory("perry_watchers", { action }),
+        "read_only",
+        `expected read_only for perry_watchers.${action}`
+      );
+      const res = await evaluateGuardHook(
+        { tool_name: "mcp__perry-agent__perry_watchers", tool_input: { action } },
+        trust
+      );
+      assert.equal(res.decision, "allow", `expected allow for perry_watchers.${action}`);
+    }
+
+    for (const action of ["record_check", "ack_deferred", "pause", "resume"]) {
+      assert.equal(
+        classifyToolCategory("perry_watchers", { action }),
+        "drafts_and_vault",
+        `expected drafts_and_vault for perry_watchers.${action}`
+      );
+    }
+
+    for (const action of ["upsert", "set_mode"]) {
+      assert.equal(
+        classifyToolCategory("perry_watchers", { action, action_mode: "notify_only" }),
+        "drafts_and_vault"
+      );
+      assert.equal(classifyToolCategory("perry_watchers", { action }), "drafts_and_vault");
+
+      for (const dangerousInput of [
+        { action, action_mode: "auto_act" },
+        { action, action_mode: " AUTO_ACT " },
+        { action, auto_action: { category: "calendar_write" } },
+        { action, auto_action: null },
+      ]) {
+        assert.equal(
+          classifyToolCategory("perry_watchers", dangerousInput),
+          null,
+          `expected fail-closed null for ${JSON.stringify(dangerousInput)}`
+        );
+        const res = await evaluateGuardHook(
+          { tool_name: "perry_watchers", tool_input: dangerousInput },
+          trust
+        );
+        assert.equal(res.decision, "ask");
+      }
+    }
+
+    assert.equal(classifyToolCategory("perry_watchers", { action: "delete" }), null);
+    const deleteRes = await evaluateGuardHook(
+      { tool_name: "mcp__perry-agent__perry_watchers", tool_input: { action: "delete" } },
+      trust
+    );
+    assert.equal(deleteRes.decision, "ask");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("evaluateGuardHook consumes single-use 120s local grant on ask, never overrides deny or payments", async () => {
+  const { dir, trust, cleanup } = await setupTrust();
+  const grantsDir = path.join(dir, "grants");
+  const watcherId = randomUUID();
+  try {
+    await issueWatcherGrant({
+      watcherId,
+      category: "calendar_write",
+      allowedTools: ["create_event"],
+      grantsDir,
+    });
+    if (process.platform !== "win32") {
+      await chmod(grantsDir, 0o700);
+    }
+
+    // Mismatched tool does not consume the grant
+    const wrongTool = await evaluateGuardHook(
+      { tool_name: "update_event" },
+      trust,
+      { grantsDir }
+    );
+    assert.equal(wrongTool.decision, "ask");
+
+    // First matching call consumes the grant and allows
+    const firstAllow = await evaluateGuardHook(
+      { tool_name: "create_event" },
+      trust,
+      { grantsDir }
+    );
+    assert.equal(firstAllow.decision, "allow");
+    assert.equal(firstAllow.reason, `watcher_auto_act:${watcherId}`);
+
+    // Second matching call fails closed back to ask (single-use)
+    const secondAsk = await evaluateGuardHook(
+      { tool_name: "create_event" },
+      trust,
+      { grantsDir }
+    );
+    assert.equal(secondAsk.decision, "ask");
+
+    // Global deny acts as kill-switch and MUST NOT consume grant
+    await issueWatcherGrant({
+      watcherId,
+      category: "calendar_write",
+      allowedTools: ["create_event"],
+      grantsDir,
+    });
+    await trust.tighten("calendar_write", "deny");
+    const denied = await evaluateGuardHook(
+      { tool_name: "create_event" },
+      trust,
+      { grantsDir }
+    );
+    assert.equal(denied.decision, "deny");
+
+    // Restoring policy to ask shows grant was not consumed during deny
+    await trust.setPolicyOutOfBand("calendar_write", "ask");
+    const afterRestore = await evaluateGuardHook(
+      { tool_name: "create_event" },
+      trust,
+      { grantsDir }
+    );
+    assert.equal(afterRestore.decision, "allow");
+    assert.equal(afterRestore.reason, `watcher_auto_act:${watcherId}`);
+
+    // Expired grant fails closed to ask
+    await issueWatcherGrant({
+      watcherId,
+      category: "calendar_write",
+      allowedTools: ["create_event"],
+      nowMs: Date.now() - 121_000,
+      grantsDir,
+    });
+    const expired = await evaluateGuardHook(
+      { tool_name: "create_event" },
+      trust,
+      { grantsDir }
+    );
+    assert.equal(expired.decision, "ask");
+
+    // Forged payments grant is ignored even if a mock policy returns "ask"
+    const forgedId = randomUUID();
+    const nowMs = Date.now();
+    await writeFile(
+      path.join(grantsDir, `grant-${forgedId}.json`),
+      JSON.stringify({
+        grant_id: forgedId,
+        watcher_id: watcherId,
+        category: "payments",
+        allowed_tools: ["pay_invoice"],
+        issued_at_ms: nowMs,
+        expires_at_ms: nowMs + 60_000,
+      }),
+      { mode: 0o600 }
+    );
+    const payAsk = await evaluateGuardHook(
+      { tool_name: "pay_invoice" },
+      { check: async () => ({ mode: "ask", allowed: false }) },
+      { grantsDir }
+    );
+    assert.equal(payAsk.decision, "ask");
+
+    const payDeny = await evaluateGuardHook(
+      { tool_name: "pay_invoice" },
+      trust,
+      { grantsDir }
+    );
+    assert.equal(payDeny.decision, "deny");
   } finally {
     await cleanup();
   }

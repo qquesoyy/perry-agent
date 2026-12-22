@@ -8,7 +8,11 @@ import {
   getLocalDateAndTime,
 } from "../core/briefing.js";
 import type { TrustManager } from "../core/trust.js";
-import { WatcherManager } from "../core/watchers.js";
+import {
+  WatcherManager,
+  collectDeferredAlerts,
+  pushUniqueTimestamp,
+} from "../core/watchers.js";
 import type {
   ProfileData,
   RitualRunData,
@@ -44,7 +48,6 @@ const VALID_RITUAL_TYPES = new Set<RitualType>([
 ]);
 
 const ONE_HOUR_MS = 60 * 60 * 1000;
-const ONE_DAY_MS = 24 * ONE_HOUR_MS;
 const STALE_LOCK_MS = 60 * 1000;
 const LOCK_WAIT_MS = 15;
 const LOCK_MAX_WAIT_MS = 10 * 1000;
@@ -312,37 +315,6 @@ export function extractRecentWatcherNotificationTimestampsMs(
   return timestamps;
 }
 
-function makeUniqueTimestampMs(used: Set<number>, candidateMs: number): number {
-  let ts = candidateMs;
-  while (used.has(ts) && ts > 0) {
-    ts -= 1;
-  }
-  used.add(ts);
-  return ts;
-}
-
-function pruneTimestamps24h(timestamps: number[], refMs: number): number[] {
-  const unique = new Set<number>();
-  let maxMs = refMs;
-  for (const ts of timestamps) {
-    if (typeof ts === "number" && Number.isFinite(ts) && ts > maxMs) {
-      maxMs = ts;
-    }
-  }
-  for (const ts of timestamps) {
-    if (
-      typeof ts === "number" &&
-      Number.isFinite(ts) &&
-      ts >= 0 &&
-      ts <= maxMs &&
-      maxMs - ts <= ONE_DAY_MS
-    ) {
-      unique.add(ts);
-    }
-  }
-  return [...unique].sort((a, b) => a - b);
-}
-
 export async function flushDeferredWatcherAlerts(
   store: VaultStore,
   trust: TrustManager,
@@ -355,16 +327,23 @@ export async function flushDeferredWatcherAlerts(
   const now = opts?.now ?? new Date();
   const nowMs = now.getTime();
   const manifest = await store.ensureInitialized();
-  const [schedule, profileTz] = await Promise.all([
-    readScheduleConfig(store),
-    readProfileTimezone(store),
-  ]);
-  const effectiveTz = profileTz?.trim() || schedule.timezone;
-  const { timeZone } = getLocalDateAndTime(now, effectiveTz);
-  const effectiveSchedule: ScheduleConfig = { ...schedule, timezone: timeZone };
   const notifyFn = opts?.notify ?? sendOsNotification;
 
   return withVaultRitualLock(manifest.vault_id, async () => {
+    const [schedule, profileTz] = await Promise.all([
+      readScheduleConfig(store),
+      readProfileTimezone(store),
+    ]);
+    const effectiveTz = profileTz?.trim() || schedule.timezone;
+    const { timeZone } = getLocalDateAndTime(now, effectiveTz);
+    const effectiveSchedule: ScheduleConfig = { ...schedule, timezone: timeZone };
+    const inQuietHours = isWithinQuietHours(
+      now,
+      effectiveSchedule.quiet_hours_start,
+      effectiveSchedule.quiet_hours_end,
+      effectiveSchedule.timezone
+    );
+
     const manager = new WatcherManager(store, trust);
     const enabledWatchers = await manager.list({ enabled_only: true });
     const hasAnyDeferred = enabledWatchers.some((entry) => {
@@ -375,8 +354,7 @@ export async function flushDeferredWatcherAlerts(
       return { flushed: 0, skipped_reason: "empty", written: false };
     }
 
-    const { alerts: readyAlerts, in_quiet_hours: inQuietHours } =
-      await manager.listDeferredReady(now);
+    const readyAlerts = collectDeferredAlerts(enabledWatchers, inQuietHours);
     if (readyAlerts.length === 0) {
       return { flushed: 0, skipped_reason: "quiet_hours", written: false };
     }
@@ -410,10 +388,11 @@ export async function flushDeferredWatcherAlerts(
       string,
       { hashes: string[]; timestamps: number[] }
     >();
-    const usedTs = new Set<number>(recentSentTimestampsMs);
     let flushed = 0;
     let skippedReason: "quiet_hours" | "rate_limited" | undefined;
     let written = false;
+    let notifyError: unknown;
+    let hasNotifyError = false;
 
     try {
       for (const alert of readyAlerts) {
@@ -434,8 +413,7 @@ export async function flushDeferredWatcherAlerts(
           skippedReason = notifyResult.reason;
           break;
         }
-        const ts = makeUniqueTimestampMs(usedTs, nowMs);
-        recentSentTimestampsMs.push(ts);
+        const ts = pushUniqueTimestamp(recentSentTimestampsMs, nowMs);
         flushed += 1;
         let bucket = deliveredByWatcher.get(alert.watcher_id);
         if (!bucket) {
@@ -445,36 +423,35 @@ export async function flushDeferredWatcherAlerts(
         bucket.hashes.push(alert.item_hash);
         bucket.timestamps.push(ts);
       }
-    } finally {
-      for (const [watcherId, bucket] of deliveredByWatcher.entries()) {
-        const ackRes = await manager.ackDeferred(watcherId, bucket.hashes);
+    } catch (err) {
+      notifyError = err;
+      hasNotifyError = true;
+    }
+
+    let firstPersistError: unknown;
+    let hasPersistError = false;
+    for (const [watcherId, bucket] of deliveredByWatcher.entries()) {
+      try {
+        const ackRes = await manager.ackDeferred(watcherId, bucket.hashes, {
+          notificationTimestampsMs: bucket.timestamps,
+          refMs: nowMs,
+        });
         if (ackRes.written) {
           written = true;
         }
-        const refreshed = await store.get<WatcherStateData>(
-          "watcher_state",
-          watcherId
-        );
-        if (refreshed) {
-          const nextNotificationTs = pruneTimestamps24h(
-            [
-              ...(refreshed.data.recent_notification_timestamps_ms ?? []),
-              ...bucket.timestamps,
-            ],
-            nowMs
-          );
-          await store.put<WatcherStateData>(
-            "watcher_state",
-            watcherId,
-            {
-              ...refreshed.data,
-              recent_notification_timestamps_ms: nextNotificationTs,
-            },
-            { mergeFields: true }
-          );
-          written = true;
+      } catch (err) {
+        if (!hasPersistError) {
+          firstPersistError = err;
+          hasPersistError = true;
         }
       }
+    }
+
+    if (hasNotifyError) {
+      throw notifyError;
+    }
+    if (hasPersistError) {
+      throw firstPersistError;
     }
 
     if (flushed === 0) {
@@ -756,10 +733,15 @@ export async function runRitual(
   );
 
   if (canonicalRitual === "reminders") {
-    await flushDeferredWatcherAlerts(store, trust, {
-      now,
-      notify: opts?.notify,
-    });
+    try {
+      await flushDeferredWatcherAlerts(store, trust, {
+        now,
+        notify: opts?.notify,
+      });
+    } catch {
+      // Reminders ritual is already completed and deduplicated; un-acked
+      // deferred watcher alerts remain queued for the next reminders run.
+    }
   }
 
   return { status: resultStatus, summary };

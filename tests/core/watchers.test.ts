@@ -1336,3 +1336,54 @@ test("fix round 2 regressions: perry_ isolation, atomic executed_actions, future
     assert.equal(wsErr.state.last_error, "network timeout");
   });
 });
+
+test("ackDeferred persists notificationTimestampsMs atomically in one write even when hash is already acked", async () => {
+  await withTempWatchers(async ({ vaultDir, manager }) => {
+    const nowMs = Math.floor(Date.now() / 60_000) * 60_000 - 10 * 60_000;
+    const w = await manager.upsert({
+      title: "Atomic ack",
+      source_kind: "calendar",
+      condition: "booking",
+    });
+    const checkedIso = new Date(nowMs - 5 * 60_000).toISOString();
+    await manager.recordCheck({
+      id: w.id,
+      status: "deferred_quiet",
+      checked_at: checkedIso,
+      deferred_alerts: [
+        {
+          item_key: "evt-atomic",
+          title: "Atomic",
+          summary: "One write",
+          detected_at: checkedIso,
+        },
+      ],
+    });
+    const stateDir = path.join(vaultDir, "events", "watcher_state", w.id);
+    const before = (await readdir(stateDir)).filter((f) => f.endsWith(".enc")).length;
+    const hash = hashWatcherItemKey("calendar", "evt-atomic");
+
+    const first = await manager.ackDeferred(w.id, [hash], {
+      notificationTimestampsMs: [nowMs],
+      refMs: nowMs,
+    });
+    assert.deepEqual(first, { remaining: 0, written: true });
+    assert.equal((await readdir(stateDir)).filter((f) => f.endsWith(".enc")).length, before + 1);
+    const afterFirst = await manager.get(w.id);
+    assert.equal(afterFirst.state.last_checked_at, checkedIso);
+    assert.equal(afterFirst.state.last_status, "deferred_quiet");
+    assert.deepEqual(afterFirst.state.recent_notification_timestamps_ms, [nowMs]);
+
+    // Already-acked hash with a new timestamp still writes; same timestamp is silent
+    const second = await manager.ackDeferred(w.id, [hash], {
+      notificationTimestampsMs: [nowMs + 1000],
+      refMs: nowMs + 1000,
+    });
+    assert.deepEqual(second, { remaining: 0, written: true });
+    const noop = await manager.ackDeferred(w.id, [hash], {
+      notificationTimestampsMs: [nowMs + 1000],
+      refMs: nowMs + 1000,
+    });
+    assert.deepEqual(noop, { remaining: 0, written: false });
+  });
+});

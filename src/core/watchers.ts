@@ -470,13 +470,17 @@ function pruneTimestamps24h(timestamps: number[], refMs: number): number[] {
   return [...unique].sort((a, b) => a - b);
 }
 
-function pushUniqueTimestamp(timestamps: number[], candidateMs: number): void {
+export function pushUniqueTimestamp(
+  timestamps: number[],
+  candidateMs: number
+): number {
   const existing = new Set(timestamps);
   let ts = candidateMs;
   while (existing.has(ts) && ts > 0) {
     ts -= 1;
   }
   timestamps.push(ts);
+  return ts;
 }
 
 function countInLastHour(timestamps: number[], nowMs: number): number {
@@ -700,7 +704,7 @@ function sanitizeAutoActionFields(
   };
 }
 
-function collectDeferredAlerts(
+export function collectDeferredAlerts(
   watchers: WatcherWithState[],
   inQuietHours: boolean
 ): DeferredBriefingAlert[] {
@@ -1569,11 +1573,25 @@ export class WatcherManager {
 
   async ackDeferred(
     id: string,
-    itemHashes?: string[]
+    itemHashes?: string[],
+    opts?: { notificationTimestampsMs?: number[]; refMs?: number }
   ): Promise<{ remaining: number; written: boolean }> {
     const { state } = await this.get(id);
     if (itemHashes !== undefined && !Array.isArray(itemHashes)) {
       throw new Error("Invalid item_hashes: expected array");
+    }
+    const extraTsRaw = opts?.notificationTimestampsMs;
+    if (extraTsRaw !== undefined) {
+      if (!Array.isArray(extraTsRaw)) {
+        throw new Error("Invalid notificationTimestampsMs: expected array");
+      }
+      for (const ts of extraTsRaw) {
+        if (typeof ts !== "number" || !Number.isFinite(ts) || ts < 0) {
+          throw new Error(
+            "Invalid notificationTimestampsMs entry: expected finite non-negative number"
+          );
+        }
+      }
     }
     const targets =
       itemHashes && itemHashes.length > 0
@@ -1587,7 +1605,8 @@ export class WatcherManager {
           })
         : state.deferred_alerts.map((a) => a.item_hash);
 
-    if (targets.length === 0) {
+    const extraTs = extraTsRaw ?? [];
+    if (targets.length === 0 && extraTs.length === 0) {
       return { remaining: state.deferred_alerts.length, written: false };
     }
 
@@ -1601,9 +1620,24 @@ export class WatcherManager {
       (a) => !ackedSet.has(a.item_hash)
     );
 
+    const refMs =
+      typeof opts?.refMs === "number" && Number.isFinite(opts.refMs)
+        ? opts.refMs
+        : Date.now();
+    const prevNotificationTs = state.recent_notification_timestamps_ms;
+    const nextNotificationTs =
+      extraTs.length > 0
+        ? pruneTimestamps24h([...prevNotificationTs, ...extraTs], refMs)
+        : prevNotificationTs;
+    const notifTsChanged =
+      extraTs.length > 0 &&
+      (nextNotificationTs.length !== prevNotificationTs.length ||
+        nextNotificationTs.some((ts, idx) => ts !== prevNotificationTs[idx]));
+
     if (
       mergedAcked.addedCount === 0 &&
-      remainingAlerts.length === state.deferred_alerts.length
+      remainingAlerts.length === state.deferred_alerts.length &&
+      !notifTsChanged
     ) {
       return { remaining: remainingAlerts.length, written: false };
     }
@@ -1620,7 +1654,7 @@ export class WatcherManager {
       acked_deferred_hashes: mergedAcked.hashes,
       deferred_alerts: remainingAlerts,
       recent_action_timestamps_ms: state.recent_action_timestamps_ms,
-      recent_notification_timestamps_ms: state.recent_notification_timestamps_ms,
+      recent_notification_timestamps_ms: nextNotificationTs,
       ...(state.last_error !== undefined ? { last_error: state.last_error } : {}),
     };
 

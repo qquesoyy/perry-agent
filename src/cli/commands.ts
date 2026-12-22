@@ -18,6 +18,7 @@ import {
 import {
   DEFAULT_SELF_UPDATE_REF,
   DEFAULT_SELF_UPDATE_SOURCE,
+  redactUrlAndSecrets,
   runSelfUpdate,
   type SelfUpdateResult,
 } from "../adapters/self-update.js";
@@ -117,6 +118,18 @@ const BOOLEAN_FLAGS = new Set([
   "event-only",
   "include-event-covered",
   "skip-workflows",
+]);
+
+const SELF_UPDATE_ALLOWED_FLAGS = new Set([
+  "source",
+  "ref",
+  "dry-run",
+  "skip-workflows",
+  "json",
+  "workspace",
+  "home",
+  "help",
+  "h",
 ]);
 
 const VAULT_COMMANDS = new Set([
@@ -241,7 +254,7 @@ interface ParsedArgs {
 }
 
 function redactSecrets(message: string): string {
-  return message.replace(/perry_v1_[A-Za-z0-9_-]+/g, "perry_v1_[REDACTED]");
+  return redactUrlAndSecrets(message);
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -914,7 +927,10 @@ export async function runCli(
 
   const emit = (label: string, result: unknown): void => {
     if (wantJson) {
-      stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      const serialized = JSON.stringify(result, null, 2);
+      stdout.write(
+        `${label === "self_update" ? redactSecrets(serialized) : serialized}\n`
+      );
     } else {
       stdout.write(formatHuman(label, result));
     }
@@ -1059,7 +1075,9 @@ export async function runCli(
     }
 
     if (canonicalCmd === "self_update" || canonicalCmd === "update") {
-      const readOptionalNonEmptyFlag = (name: "source" | "ref"): string | undefined => {
+      const readOptionalNonEmptyFlag = (
+        name: "source" | "ref" | "workspace" | "home"
+      ): string | undefined => {
         if (!parsed.flags.has(name)) return undefined;
         const raw = parsed.flags.get(name);
         if (typeof raw !== "string" || raw.trim().length === 0) {
@@ -1067,8 +1085,20 @@ export async function runCli(
         }
         return raw;
       };
+      readOptionalNonEmptyFlag("workspace");
+      readOptionalNonEmptyFlag("home");
       const source = readOptionalNonEmptyFlag("source") ?? DEFAULT_SELF_UPDATE_SOURCE;
       const ref = readOptionalNonEmptyFlag("ref") ?? DEFAULT_SELF_UPDATE_REF;
+      for (const flag of parsed.flags.keys()) {
+        if (!SELF_UPDATE_ALLOWED_FLAGS.has(flag)) {
+          throw new Error(`Unknown flag "--${flag}" for self-update.`);
+        }
+      }
+      if (parsed.positionals.length > 1) {
+        throw new Error(
+          `Unexpected positional argument "${parsed.positionals[1]}" for self-update.`
+        );
+      }
       const res = await runSelfUpdate({
         workspaceDir,
         source,

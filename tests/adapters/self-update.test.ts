@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import {
   chmod,
+  cp,
   lstat,
   mkdir,
   mkdtemp,
@@ -21,6 +22,7 @@ import {
   DEFAULT_SELF_UPDATE_SOURCE,
   MANAGED_WORKFLOW_FILES,
   MAX_BUNDLE_BYTES,
+  redactUrlAndSecrets,
   runSelfUpdate,
   validateBundleText,
   validateSelfUpdateRef,
@@ -744,6 +746,54 @@ describe("runSelfUpdate", () => {
       await readFile(path.join(ws.dir, ".perry", "bin", "perry.mjs"), "utf8"),
       VALID_BUNDLE_V2
     );
+  });
+
+  it("redacts URL credentials and perry_v1_* tokens in helper, validation errors, and SelfUpdateResult.source", async () => {
+    assert.equal(
+      redactUrlAndSecrets("https://user:secret@github.com/org/repo.git perry_v1_tok123"),
+      "https://[REDACTED]@github.com/org/repo.git perry_v1_[REDACTED]"
+    );
+    assert.equal(
+      redactUrlAndSecrets("git+https://user:secret@github.com/org/repo.git"),
+      "git+https://[REDACTED]@github.com/org/repo.git"
+    );
+
+    assert.throws(
+      () => validateSelfUpdateRef("https://user:secret@github.com/org/repo.git"),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message.includes("user:secret"), false);
+        assert.equal(err.message.includes("secret"), false);
+        assert.ok(err.message.includes("https://[REDACTED]@github.com/org/repo.git"));
+        return true;
+      }
+    );
+
+    await assert.rejects(
+      () => validateSelfUpdateSource("git+https://user:secret@github.com/org/repo.git"),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message.includes("user:secret"), false);
+        assert.equal(err.message.includes("secret"), false);
+        assert.match(err.message, /Invalid self-update source URL/i);
+        assert.ok(err.message.includes("git+https://[REDACTED]@github.com/org/repo.git"));
+        return true;
+      }
+    );
+
+    const upstream = await createUpstreamFixture();
+    const secretDir = path.join(path.dirname(upstream), "upstream-perry_v1_sourceSecret");
+    await mkdir(secretDir, { recursive: true });
+    await cp(upstream, secretDir, { recursive: true });
+    tempDirs.push(secretDir);
+    const ws = await createWorkspaceFixture();
+    const res = await runSelfUpdate({
+      workspaceDir: ws.dir,
+      source: secretDir,
+      dryRun: true,
+    });
+    assert.equal(res.source.includes("sourceSecret"), false);
+    assert.ok(res.source.includes("perry_v1_[REDACTED]"));
   });
 
   it("fails closed before writing any workspace file when upstream or destination validation fails", async () => {

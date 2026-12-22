@@ -3048,7 +3048,35 @@ test("CLI self-update (alias update) works without vault key, validates flags, r
     assert.doesNotMatch(humanLeakRes.stdout, /fakeToken123/);
     assert.match(humanLeakRes.stdout, /perry_v1_\[REDACTED\]/);
 
-    // 6. Rejects valueless, empty, whitespace, and malformed --source / --ref flags
+    // 5b. Redacts perry_v1_* substrings in --json stdout for both fromVersion, toVersion, and source
+    const leakWsDir = path.join(root, "ws-leak");
+    await writeFixtureFile(leakWsDir, ".perry/bin/perry.mjs", bundleV1);
+    await writeFixtureFile(
+      leakWsDir,
+      ".perry/version.json",
+      JSON.stringify({
+        name: "perry-agent",
+        version: "0.1.0-perry_v1_fromSecret",
+        schema_ver: 1,
+      }) + "\n"
+    );
+    const jsonLeakRes = await capture([
+      "self-update",
+      `--source=${leakFixtureDir}`,
+      "--ref=main",
+      "--workspace",
+      leakWsDir,
+      "--dry-run",
+      "--json",
+    ]);
+    assert.equal(jsonLeakRes.exitCode, 0, jsonLeakRes.stderr);
+    assert.doesNotMatch(jsonLeakRes.stdout, /fakeToken123|fromSecret/);
+    const jsonLeakParsed = JSON.parse(jsonLeakRes.stdout);
+    assert.equal(jsonLeakParsed.fromVersion, "0.1.0-perry_v1_[REDACTED]");
+    assert.equal(jsonLeakParsed.toVersion, "0.3.0-perry_v1_[REDACTED]");
+    assert.equal(jsonLeakParsed.ref, "main");
+
+    // 6. Rejects valueless, empty, whitespace, and malformed --source / --ref / --workspace flags
     for (const badArgs of [
       ["self-update", "--source"],
       ["self-update", "--source", "--json"],
@@ -3070,6 +3098,29 @@ test("CLI self-update (alias update) works without vault key, validates flags, r
       assert.match(res.stderr, /--(source|ref)/i);
     }
 
+    for (const badWsArgs of [
+      ["self-update", "--source", fixtureDir, "--workspace"],
+      ["self-update", "--source", fixtureDir, "--workspace="],
+      ["self-update", "--source", fixtureDir, "--workspace", "   "],
+    ]) {
+      const res = await capture(badWsArgs);
+      assert.notEqual(res.exitCode, 0, `expected failure for ${badWsArgs.join(" ")}`);
+      assert.equal(res.stdout, "");
+      assert.match(res.stderr, /--workspace/i);
+    }
+
+    // 6b. Rejects unknown flags and extra positional arguments cleanly
+    for (const [unknownArgs, pattern] of [
+      [["self-update", "--source", fixtureDir, "--branch", "dev", "--workspace", wsDir], /unknown flag.*--branch/i],
+      [["self-update", "--source", fixtureDir, "--skip-workflow", "--workspace", wsDir], /unknown flag.*--skip-workflow/i],
+      [["self-update", "--source", fixtureDir, "extra-arg", "--workspace", wsDir], /unexpected positional.*extra-arg/i],
+    ] as const) {
+      const res = await capture([...unknownArgs]);
+      assert.notEqual(res.exitCode, 0, `expected failure for ${unknownArgs.join(" ")}`);
+      assert.equal(res.stdout, "");
+      assert.match(res.stderr, pattern);
+    }
+
     // 7. Rejects secret flags via FORBIDDEN_SECRET_FLAGS
     for (const secretFlag of ["--key=perry_v1_secret", "--passphrase=hunter2"]) {
       const res = await capture([
@@ -3084,7 +3135,7 @@ test("CLI self-update (alias update) works without vault key, validates flags, r
       assert.match(res.stderr, /CLI arguments|secret/i);
     }
 
-    // 8. Rejects invalid --ref / --source with redacted stderr
+    // 8. Rejects invalid --ref / --source with redacted stderr (tokens + URL userinfo)
     const badRefRes = await capture([
       "self-update",
       "--source",
@@ -3098,6 +3149,48 @@ test("CLI self-update (alias update) works without vault key, validates flags, r
     assert.doesNotMatch(badRefRes.stderr, /topsecret/);
     assert.match(badRefRes.stderr, /perry_v1_\[REDACTED\]/);
 
+    const badRefUrlRes = await capture([
+      "self-update",
+      "--source",
+      fixtureDir,
+      "--ref",
+      "https://user:secret@github.com/org/repo.git",
+      "--workspace",
+      wsDir,
+    ]);
+    assert.notEqual(badRefUrlRes.exitCode, 0);
+    assert.doesNotMatch(badRefUrlRes.stderr, /user:secret|secret/);
+    assert.match(badRefUrlRes.stderr, /https:\/\/\[REDACTED\]@github\.com\/org\/repo\.git/);
+
+    for (const extraFlags of [[], ["--json"]]) {
+      const badCredSourceRes = await capture([
+        "self-update",
+        "--source",
+        "https://user:secret@127.0.0.1:1/repo.git",
+        "--workspace",
+        wsDir,
+        ...extraFlags,
+      ]);
+      assert.notEqual(badCredSourceRes.exitCode, 0);
+      assert.equal(badCredSourceRes.stdout, "");
+      assert.doesNotMatch(badCredSourceRes.stderr, /user:secret|secret/);
+      assert.match(badCredSourceRes.stderr, /https:\/\/\[REDACTED\]@127\.0\.0\.1:1\/repo\.git/);
+    }
+
+    const badSchemeSourceRes = await capture([
+      "self-update",
+      "--source",
+      "git+https://user:secret@github.com/org/repo.git",
+      "--workspace",
+      wsDir,
+    ]);
+    assert.notEqual(badSchemeSourceRes.exitCode, 0);
+    assert.doesNotMatch(badSchemeSourceRes.stderr, /user:secret|secret/);
+    assert.match(
+      badSchemeSourceRes.stderr,
+      /git\+https:\/\/\[REDACTED\]@github\.com\/org\/repo\.git/
+    );
+
     const badSourceRes = await capture([
       "self-update",
       "--source",
@@ -3108,6 +3201,38 @@ test("CLI self-update (alias update) works without vault key, validates flags, r
     assert.notEqual(badSourceRes.exitCode, 0);
     assert.doesNotMatch(badSourceRes.stderr, /hidden999/);
     assert.match(badSourceRes.stderr, /perry_v1_\[REDACTED\]/);
+
+    // 8b. Accepts valid = syntax and non-default --ref pass-through via bare git repo
+    const bareRepo = path.join(root, "bare.git");
+    const customBranch = "v0.2-test";
+    await execFileAsync("git", ["init", "--bare", "--initial-branch=main", bareRepo]);
+    await execFileAsync("git", ["-C", fixtureDir, "init", "--initial-branch=main"]);
+    await execFileAsync("git", ["-C", fixtureDir, "config", "user.name", "Test User"]);
+    await execFileAsync("git", ["-C", fixtureDir, "config", "user.email", "test@example.com"]);
+    await execFileAsync("git", ["-C", fixtureDir, "add", "-A"]);
+    await execFileAsync("git", ["-C", fixtureDir, "commit", "-m", "v2"]);
+    await execFileAsync("git", ["-C", fixtureDir, "checkout", "-b", customBranch]);
+    await execFileAsync("git", ["-C", fixtureDir, "remote", "add", "origin", bareRepo]);
+    await execFileAsync("git", ["-C", fixtureDir, "push", "origin", "main", customBranch]);
+
+    const refWsDir = path.join(root, "ws-ref");
+    await writeFixtureFile(refWsDir, ".perry/bin/perry.mjs", bundleV1);
+    const refRes = await capture([
+      "self-update",
+      `--source=file://${bareRepo}`,
+      `--ref=${customBranch}`,
+      `--workspace=${refWsDir}`,
+      "--json",
+    ]);
+    assert.equal(refRes.exitCode, 0, refRes.stderr);
+    const refJson = JSON.parse(refRes.stdout);
+    assert.equal(refJson.ref, customBranch);
+    assert.equal(refJson.toVersion, "0.2.0");
+    assert.equal(refJson.changed, true);
+    assert.equal(
+      await readFile(path.join(refWsDir, ".perry/bin/perry.mjs"), "utf8"),
+      bundleV2
+    );
 
     // 9. perry mcp tools/list still exposes exactly 16 tools (no self-update tool)
     const keyStr = generateMasterKey();

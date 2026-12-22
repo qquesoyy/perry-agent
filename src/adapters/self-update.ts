@@ -47,6 +47,7 @@ const SKILL_ROOTS = [
 
 const REF_REGEX = /^[A-Za-z0-9._/-]{1,128}$/;
 const GIT_URL_PREFIXES = ["https://", "ssh://", "git@", "file://"] as const;
+const URL_SCHEME_REGEX = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
 const GIT_SCP_URL_REGEX = /^git@([A-Za-z0-9][A-Za-z0-9.-]*):([^\s]+)$/;
 const CONTROL_OR_WS_REGEX = /[\s\0-\x1f\x7f]/;
 const SECRET_TOKEN_REGEX = /perry_v1_[A-Za-z0-9_-]+/g;
@@ -85,7 +86,7 @@ const ASI_KEYWORDS = new Set([
   "yield",
 ]);
 
-function redactUrlAndSecrets(text: string): string {
+export function redactUrlAndSecrets(text: string): string {
   return text
     .replace(URL_USERINFO_REGEX, "$1[REDACTED]@")
     .replace(SECRET_TOKEN_REGEX, "perry_v1_[REDACTED]");
@@ -142,7 +143,9 @@ export function validateSelfUpdateRef(ref: string): string {
     ref.includes("@{") ||
     ref.includes("//")
   ) {
-    throw new Error(`Invalid self-update ref: ${JSON.stringify(ref)}`);
+    throw new Error(
+      `Invalid self-update ref: ${JSON.stringify(redactUrlAndSecrets(ref))}`
+    );
   }
   return ref;
 }
@@ -211,20 +214,30 @@ export async function validateSelfUpdateSource(
     return { kind: "git_url", value: trimmed };
   }
 
+  if (URL_SCHEME_REGEX.test(trimmed)) {
+    throw new Error(
+      `Invalid self-update source URL: ${redactUrlAndSecrets(trimmed)}`
+    );
+  }
+
   const resolved = path.resolve(trimmed);
   let st: Stats;
   try {
     st = await lstat(resolved);
   } catch {
-    throw new Error(`Self-update source directory does not exist: ${resolved}`);
+    throw new Error(
+      `Self-update source directory does not exist: ${redactUrlAndSecrets(resolved)}`
+    );
   }
   if (st.isSymbolicLink()) {
     throw new Error(
-      `Refusing symlink at self-update source directory: ${resolved}`
+      `Refusing symlink at self-update source directory: ${redactUrlAndSecrets(resolved)}`
     );
   }
   if (!st.isDirectory()) {
-    throw new Error(`Self-update source path is not a directory: ${resolved}`);
+    throw new Error(
+      `Self-update source path is not a directory: ${redactUrlAndSecrets(resolved)}`
+    );
   }
   return { kind: "local_dir", value: resolved };
 }
@@ -1784,7 +1797,7 @@ export async function runSelfUpdate(
     }
 
     return {
-      source: validatedSource.value,
+      source: redactUrlAndSecrets(validatedSource.value),
       ref,
       dryRun,
       skipWorkflows,

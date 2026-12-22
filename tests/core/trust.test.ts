@@ -341,9 +341,26 @@ test("recordDirectOutcome appends a single executed or failed approval record wi
       trust.recordDirectOutcome({
         category: "calendar_write",
         action: "Do thing",
+        status: "declined" as never,
+        preview: "preview",
+      })
+    );
+    await assert.rejects(() =>
+      trust.recordDirectOutcome({
+        category: "calendar_write",
+        action: "Do thing",
         status: "executed",
         preview: "preview",
         executed_at: "   ",
+      })
+    );
+    await assert.rejects(() =>
+      trust.recordDirectOutcome({
+        category: "calendar_write",
+        action: "Do thing",
+        status: "executed",
+        preview: "preview",
+        executed_at: "not-a-timestamp",
       })
     );
   });

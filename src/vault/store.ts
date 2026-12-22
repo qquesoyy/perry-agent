@@ -460,9 +460,10 @@ function compareRevision<T>(a: RevisionEntry<T>, b: RevisionEntry<T>): number {
 function compareDetectedAt(a: string, b: string): number {
   const aMs = Date.parse(a);
   const bMs = Date.parse(b);
-  if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
-    return aMs - bMs;
-  }
+  const aFinite = Number.isFinite(aMs);
+  const bFinite = Number.isFinite(bMs);
+  if (aFinite !== bFinite) return aFinite ? 1 : -1;
+  if (aFinite && aMs !== bMs) return aMs - bMs;
   return compareLex(a, b);
 }
 
@@ -505,14 +506,26 @@ function reduceWatcherStateRevisions<T>(
     }
     if (Array.isArray(data.recent_action_timestamps_ms)) {
       for (const ts of data.recent_action_timestamps_ms) {
-        if (typeof ts === "number" && Number.isFinite(ts) && maxTs - ts <= DAY_MS) {
+        if (
+          typeof ts === "number" &&
+          Number.isFinite(ts) &&
+          ts >= 0 &&
+          ts <= maxTs &&
+          maxTs - ts <= DAY_MS
+        ) {
           actionTsSet.add(ts);
         }
       }
     }
     if (Array.isArray(data.recent_notification_timestamps_ms)) {
       for (const ts of data.recent_notification_timestamps_ms) {
-        if (typeof ts === "number" && Number.isFinite(ts) && maxTs - ts <= DAY_MS) {
+        if (
+          typeof ts === "number" &&
+          Number.isFinite(ts) &&
+          ts >= 0 &&
+          ts <= maxTs &&
+          maxTs - ts <= DAY_MS
+        ) {
           notificationTsSet.add(ts);
         }
       }
@@ -539,11 +552,10 @@ function reduceWatcherStateRevisions<T>(
 
   const seenHashes = [...seenSet].slice(-WATCHER_HASH_LIMIT);
   const ackedDeferredHashes = [...ackedSet].slice(-WATCHER_HASH_LIMIT);
-  const ackedLookup = new Set(ackedDeferredHashes);
   const recentActionTimestampsMs = [...actionTsSet].sort((a, b) => a - b);
   const recentNotificationTimestampsMs = [...notificationTsSet].sort((a, b) => a - b);
   const deferredAlerts = [...alertMap.values()]
-    .filter((alert) => !ackedLookup.has(alert.item_hash as string))
+    .filter((alert) => !ackedSet.has(alert.item_hash as string))
     .sort((a, b) => {
       const cmp = compareDetectedAt(a.detected_at as string, b.detected_at as string);
       if (cmp !== 0) return cmp;

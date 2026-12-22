@@ -1314,13 +1314,14 @@ test("merges concurrent watcher_state revisions by union and preserves acked_def
       assert.equal(state.last_status, "ok_silent");
       assert.equal(state.last_error, undefined);
 
-      // seen_hashes: 510 unique total, oldest 10 dropped (1..10), re-seen 0 moved to tail
+      // seen_hashes: 510 unique total, oldest 10 dropped (1..10), re-seen 0 moved to its rev2 position
       assert.equal(state.seen_hashes.length, 500);
       assert.equal(state.seen_hashes.includes(makeHash(1)), false);
       assert.equal(state.seen_hashes.includes(makeHash(10)), false);
       assert.equal(state.seen_hashes.includes(makeHash(11)), true);
       assert.equal(state.seen_hashes.includes(makeHash(0)), true);
       assert.equal(state.seen_hashes[0], makeHash(11));
+      assert.equal(state.seen_hashes[289], makeHash(0));
       assert.equal(state.seen_hashes[499], makeHash(509));
 
       // acked_deferred_hashes: 506 unique total, oldest 6 dropped (5000..5005)
@@ -1383,7 +1384,7 @@ test("merges concurrent watcher_state revisions by union and preserves acked_def
       recent_action_timestamps_ms: [Date.now()],
       recent_notification_timestamps_ms: [Date.now()],
     });
-    await store.put<WatcherStateData>(
+    const tombEnv = await store.put<WatcherStateData>(
       "watcher_state",
       tombId,
       {
@@ -1408,6 +1409,28 @@ test("merges concurrent watcher_state revisions by union and preserves acked_def
       recent_action_timestamps_ms: [],
       recent_notification_timestamps_ms: [],
     });
+    await store.compact(2);
+    // Late pre-tombstone branch must not resurrect watcher_state after compact
+    await writeRawEventFile<WatcherStateData>(
+      vaultDir,
+      key,
+      "0000000000001-dead0000.enc",
+      {
+        id: tombId,
+        kind: "watcher_state",
+        timestamp_ms: tombEnv.timestamp_ms - 1,
+        schema_ver: SCHEMA_VER,
+        data: {
+          watcher_id: tombId,
+          last_status: "notified",
+          seen_hashes: [makeHash(123)],
+          acked_deferred_hashes: [makeHash(124)],
+          deferred_alerts: [makeAlert(123, 1, "zombie")],
+          recent_action_timestamps_ms: [],
+          recent_notification_timestamps_ms: [],
+        },
+      }
+    );
     const afterTombRecreate = await store.get<WatcherStateData>("watcher_state", tombId);
     assert.ok(afterTombRecreate);
     assert.deepEqual(afterTombRecreate.data.seen_hashes, [makeHash(9)]);
@@ -1484,6 +1507,129 @@ test("merges concurrent watcher_state revisions by union and preserves acked_def
     assert.deepEqual(afterReplace.data.seen_hashes, [makeHash(88)]);
     assert.deepEqual(afterReplace.data.acked_deferred_hashes, []);
     assert.deepEqual(afterReplace.data.deferred_alerts, []);
+
+    // Edge cases: future/negative timestamps filtered, valid ISO beats invalid date in any order,
+    // equal detected_at tie-breaks to later revision, and overflowed acked_deferred_hashes (>500)
+    // still exclude matching alerts before slicing.
+    const edgeId = "watcher-edges";
+    const edgeMaxTs = 1_700_000_500_000;
+    const validIso = "2026-12-22T10:00:00.000Z";
+    const evictedAckHash = makeHash(9000);
+    const overflowAcked = [
+      evictedAckHash,
+      ...Array.from({ length: 505 }, (_, i) => makeHash(9001 + i)),
+    ];
+    await writeRawEventFile<WatcherStateData>(
+      vaultDir,
+      key,
+      "0000000001000-00000001.enc",
+      {
+        id: edgeId,
+        kind: "watcher_state",
+        timestamp_ms: edgeMaxTs - 1000,
+        schema_ver: SCHEMA_VER,
+        data: {
+          watcher_id: edgeId,
+          last_status: "deferred_quiet",
+          seen_hashes: [],
+          acked_deferred_hashes: overflowAcked,
+          deferred_alerts: [
+            {
+              item_hash: evictedAckHash,
+              title: "Evicted ack target",
+              summary: "must be excluded by full ackedSet",
+              detected_at: validIso,
+            },
+            {
+              item_hash: makeHash(9901),
+              title: "Valid first",
+              summary: "valid-wins-over-later-invalid",
+              detected_at: validIso,
+            },
+            {
+              item_hash: makeHash(9902),
+              title: "Invalid first",
+              summary: "invalid-loses-to-later-valid",
+              detected_at: "not-a-date",
+            },
+            {
+              item_hash: makeHash(9903),
+              title: "Tie earlier",
+              summary: "earlier-rev",
+              detected_at: validIso,
+            },
+          ],
+          recent_action_timestamps_ms: [-1, edgeMaxTs + 1, edgeMaxTs - 500],
+          recent_notification_timestamps_ms: [-5, edgeMaxTs + 60_000, edgeMaxTs - 100],
+        },
+      }
+    );
+    await writeRawEventFile<WatcherStateData>(
+      vaultDir,
+      key,
+      "0000000002000-00000002.enc",
+      {
+        id: edgeId,
+        kind: "watcher_state",
+        timestamp_ms: edgeMaxTs,
+        schema_ver: SCHEMA_VER,
+        data: {
+          watcher_id: edgeId,
+          last_status: "deferred_quiet",
+          seen_hashes: [],
+          acked_deferred_hashes: [],
+          deferred_alerts: [
+            {
+              item_hash: makeHash(9901),
+              title: "Invalid later",
+              summary: "must-lose-to-valid",
+              detected_at: "zzz-invalid",
+            },
+            {
+              item_hash: makeHash(9902),
+              title: "Valid later",
+              summary: "valid-later-wins",
+              detected_at: validIso,
+            },
+            {
+              item_hash: makeHash(9903),
+              title: "Tie later",
+              summary: "later-rev-wins",
+              detected_at: validIso,
+            },
+          ],
+          recent_action_timestamps_ms: [edgeMaxTs],
+          recent_notification_timestamps_ms: [edgeMaxTs + 10],
+        },
+      }
+    );
+    const edgeState = await store.get<WatcherStateData>("watcher_state", edgeId);
+    assert.ok(edgeState);
+    assert.deepEqual(edgeState.data.recent_action_timestamps_ms, [
+      edgeMaxTs - 500,
+      edgeMaxTs,
+    ]);
+    assert.deepEqual(edgeState.data.recent_notification_timestamps_ms, [
+      edgeMaxTs - 100,
+    ]);
+    assert.equal(edgeState.data.acked_deferred_hashes.length, 500);
+    assert.equal(edgeState.data.acked_deferred_hashes.includes(evictedAckHash), false);
+    assert.equal(
+      edgeState.data.deferred_alerts.some((a) => a.item_hash === evictedAckHash),
+      false
+    );
+    assert.equal(
+      edgeState.data.deferred_alerts.find((a) => a.item_hash === makeHash(9901))?.summary,
+      "valid-wins-over-later-invalid"
+    );
+    assert.equal(
+      edgeState.data.deferred_alerts.find((a) => a.item_hash === makeHash(9902))?.summary,
+      "valid-later-wins"
+    );
+    assert.equal(
+      edgeState.data.deferred_alerts.find((a) => a.item_hash === makeHash(9903))?.summary,
+      "later-rev-wins"
+    );
   } finally {
     await rm(vaultDir, { recursive: true, force: true });
   }

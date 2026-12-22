@@ -250,6 +250,9 @@ export class TrustManager {
       input.executed_at !== undefined
         ? assertNonEmptyText(input.executed_at, "executed_at")
         : new Date().toISOString();
+    if (!Number.isFinite(Date.parse(executedAt))) {
+      throw new Error("executed_at must be a valid timestamp");
+    }
     const approvalId = randomUUID();
     const record: ApprovalRecord = {
       approval_id: approvalId,

@@ -30,9 +30,10 @@ const PREFIX_BYTES = 6 + 1 + 4; // magic (6) + version (1) + headerLen uint32BE 
 const MAX_HEADER_BYTES = 16 * 1024;
 const MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024;
 const SCRYPT_MAXMEM = 256 * 1024 * 1024;
-const MAX_SCRYPT_N = 1048576;
-const MAX_SCRYPT_R = 32;
-const MAX_SCRYPT_P = 16;
+const MAX_SCRYPT_N = 262144;
+const MAX_SCRYPT_R = 16;
+const MAX_SCRYPT_P = 4;
+const MAX_SCRYPT_WORK = 1048576 * 4;
 const KEY_BYTES = 32;
 const SALT_BYTES = 32;
 
@@ -96,7 +97,7 @@ function assertSafeSegment(value: string, label: string): string {
     value.includes("\\") ||
     value.includes("\0")
   ) {
-    throw new Error(`Invalid ${label}: unsafe path segment`);
+    throw new VaultIntegrityError(`Invalid ${label}: unsafe path segment`);
   }
   return value;
 }
@@ -108,7 +109,7 @@ function assertInsideDir(baseDir: string, targetPath: string): void {
     ? resolvedBase
     : resolvedBase + path.sep;
   if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(prefix)) {
-    throw new Error("Resolved path escapes vault directory");
+    throw new VaultIntegrityError("Resolved path escapes vault directory");
   }
 }
 
@@ -120,13 +121,24 @@ function assertScryptParams(params: ScryptParams): void {
     N > MAX_SCRYPT_N ||
     (N & (N - 1)) !== 0
   ) {
-    throw new Error("Invalid archive scrypt parameter N");
+    throw new VaultIntegrityError("Invalid archive scrypt parameter N");
   }
   if (!Number.isSafeInteger(r) || r < 1 || r > MAX_SCRYPT_R) {
-    throw new Error("Invalid archive scrypt parameter r");
+    throw new VaultIntegrityError("Invalid archive scrypt parameter r");
   }
   if (!Number.isSafeInteger(p) || p < 1 || p > MAX_SCRYPT_P) {
-    throw new Error("Invalid archive scrypt parameter p");
+    throw new VaultIntegrityError("Invalid archive scrypt parameter p");
+  }
+  const estimatedMem = 128 * r * (N + p + 2);
+  if (estimatedMem > SCRYPT_MAXMEM) {
+    throw new VaultIntegrityError(
+      "Archive scrypt parameters exceed maximum allowed memory"
+    );
+  }
+  if (N * r * p > MAX_SCRYPT_WORK) {
+    throw new VaultIntegrityError(
+      "Archive scrypt parameters exceed maximum allowed cost"
+    );
   }
 }
 
@@ -316,7 +328,10 @@ function parseBundle(raw: Buffer): PerryArchiveBundleV1 {
       throw new VaultIntegrityError(`Invalid archive record kind: ${String(entry.kind)}`);
     }
     const kind = entry.kind as RecordKind;
-    const id = assertSafeSegment(String(entry.id ?? ""), "archive record id");
+    if (typeof entry.id !== "string") {
+      throw new VaultIntegrityError("Invalid archive record id: expected string");
+    }
+    const id = assertSafeSegment(entry.id, "archive record id");
     if (!Array.isArray(entry.revisions)) {
       throw new VaultIntegrityError(`Invalid archive revisions for ${kind}/${id}`);
     }
@@ -523,12 +538,19 @@ export async function importEncryptedArchive(
   const envelope = raw.subarray(PREFIX_BYTES + headerLen);
   const aad = `PERRY1|${ARCHIVE_VERSION}|${headerJson}`;
 
-  const kek = scryptSync(exportPassphrase, header.saltBytes, KEY_BYTES, {
-    N: header.N,
-    r: header.r,
-    p: header.p,
-    maxmem: SCRYPT_MAXMEM,
-  });
+  let kek: Buffer;
+  try {
+    kek = scryptSync(exportPassphrase, header.saltBytes, KEY_BYTES, {
+      N: header.N,
+      r: header.r,
+      p: header.p,
+      maxmem: SCRYPT_MAXMEM,
+    });
+  } catch (err) {
+    throw new VaultIntegrityError("Archive key derivation failed", {
+      cause: err,
+    });
+  }
   let compressed: Buffer;
   try {
     compressed = decryptEnvelope(kek, envelope, aad);

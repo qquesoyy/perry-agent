@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -483,6 +483,149 @@ test("syncHostTranscripts ignores Antigravity transcripts reached via symlinked 
     assert.equal((await store.listTranscripts()).length, 0);
     assert.equal(await exists(externalSysFile), true);
     assert.equal(await exists(externalLogsFile), true);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("syncHostTranscripts deduplicates repeated syncs, filters by sinceMs, and honors approvedPersonalDirs", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "perry-sync-dedup-"));
+  try {
+    const vaultDir = path.join(tmp, "vault");
+    const claudeDir = path.join(tmp, "claude");
+    const approvedDir = path.join(tmp, "personal-journal");
+
+    const oldFile = path.join(claudeDir, "-tmp-personal-journal", "old-sess.jsonl");
+    const newFile = path.join(claudeDir, "-tmp-personal-journal", "new-sess.jsonl");
+    await mkdir(path.dirname(oldFile), { recursive: true });
+    await writeFile(
+      oldFile,
+      JSON.stringify({
+        type: "user",
+        cwd: approvedDir,
+        timestamp: "2026-12-20T08:00:00Z",
+        message: { role: "user", content: "Old journal entry" },
+      }) + "\n"
+    );
+    await writeFile(
+      newFile,
+      JSON.stringify({
+        type: "user",
+        cwd: approvedDir,
+        timestamp: "2026-12-22T08:00:00Z",
+        message: { role: "user", content: "Fresh journal entry" },
+      }) + "\n"
+    );
+
+    const oldDate = new Date("2026-12-20T08:00:00Z");
+    await utimes(oldFile, oldDate, oldDate);
+
+    const roots = {
+      antigravityDir: path.join(tmp, "none-ag"),
+      claudeDir,
+      codexDir: path.join(tmp, "none-cx"),
+    };
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+
+    // Without approvedPersonalDirs, both are skipped as work sessions.
+    const skipped = await syncHostTranscripts(store, { roots, scope: "perry-only" });
+    assert.deepEqual(skipped, { synced: 0, skippedWorkSessions: 2, purged: 0 });
+
+    // With approvedPersonalDirs + sinceMs, only newFile is synced.
+    const cutoffMs = Date.parse("2026-12-21T00:00:00Z");
+    const first = await syncHostTranscripts(store, {
+      roots,
+      scope: "perry-only",
+      approvedPersonalDirs: [approvedDir],
+      sinceMs: cutoffMs,
+    });
+    assert.deepEqual(first, { synced: 1, skippedWorkSessions: 0, purged: 0 });
+
+    // Running again without purgeSource must NOT duplicate already-synced transcript.
+    const second = await syncHostTranscripts(store, {
+      roots,
+      scope: "perry-only",
+      approvedPersonalDirs: [approvedDir],
+      sinceMs: cutoffMs,
+    });
+    assert.deepEqual(second, { synced: 0, skippedWorkSessions: 0, purged: 0 });
+    assert.equal((await store.listTranscripts()).length, 1);
+
+    // Purging an already-synced file still cleans up source without duplicating vault chunk.
+    const purgedRes = await syncHostTranscripts(store, {
+      roots,
+      scope: "perry-only",
+      approvedPersonalDirs: [approvedDir],
+      sinceMs: cutoffMs,
+      purgeSource: true,
+      confirmedPurge: true,
+    });
+    assert.deepEqual(purgedRes, { synced: 0, skippedWorkSessions: 0, purged: 1 });
+    assert.equal(await exists(newFile), false);
+    assert.equal(await exists(oldFile), true);
+    assert.equal((await store.listTranscripts()).length, 1);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("syncHostTranscripts ignores symlinks in Claude and Codex roots even with sinceMs and confirmedPurge", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "perry-sync-cc-cx-sym-"));
+  try {
+    const vaultDir = path.join(tmp, "vault");
+    const claudeDir = path.join(tmp, "claude");
+    const codexDir = path.join(tmp, "codex");
+    const externalDir = path.join(tmp, "external");
+    const extClaudeFile = path.join(externalDir, "secret.jsonl");
+    const extCodexFile = path.join(externalDir, "rollout-secret.jsonl");
+    await mkdir(externalDir, { recursive: true });
+    await writeFile(
+      extClaudeFile,
+      JSON.stringify({
+        type: "user",
+        cwd: "/Users/alice/my-perry",
+        timestamp: "2026-12-22T08:00:00Z",
+        message: { role: "user", content: "External Claude note" },
+      }) + "\n"
+    );
+    await writeFile(
+      extCodexFile,
+      JSON.stringify({
+        type: "session_meta",
+        timestamp: "2026-12-22T08:00:00Z",
+        payload: { id: "rollout-secret", cwd: "/Users/alice/my-perry" },
+      }) + "\n"
+    );
+
+    // Claude symlinked project dir and symlinked leaf file.
+    await mkdir(path.join(claudeDir, "proj-real"), { recursive: true });
+    await symlink(externalDir, path.join(claudeDir, "proj-symlink"));
+    await symlink(extClaudeFile, path.join(claudeDir, "proj-real", "leaf-sym.jsonl"));
+
+    // Codex symlinked dir and symlinked rollout file.
+    const codexDay = path.join(codexDir, "2026", "12", "22");
+    await mkdir(codexDay, { recursive: true });
+    await symlink(externalDir, path.join(codexDir, "2026", "sym-dir"));
+    await symlink(extCodexFile, path.join(codexDay, "rollout-sym.jsonl"));
+
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+    const res = await syncHostTranscripts(store, {
+      roots: {
+        antigravityDir: path.join(tmp, "none-ag"),
+        claudeDir,
+        codexDir,
+      },
+      scope: "all",
+      sinceMs: 0,
+      purgeSource: true,
+      confirmedPurge: true,
+    });
+    assert.deepEqual(res, { synced: 0, skippedWorkSessions: 0, purged: 0 });
+    assert.equal(await exists(extClaudeFile), true);
+    assert.equal(await exists(extCodexFile), true);
+    assert.equal((await store.listTranscripts()).length, 0);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

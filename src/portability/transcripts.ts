@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { lstat, readdir, readFile, stat, unlink } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open, readdir, realpath, unlink, type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { TranscriptPlatform, TranscriptV1 } from "../types.js";
@@ -61,11 +62,56 @@ function isInsideRoot(rootDir: string, filePath: string): boolean {
   return resolvedFile.startsWith(prefix);
 }
 
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => (v === undefined ? "null" : canonicalJson(v))).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const entries: string[] = [];
+  for (const key of keys) {
+    const val = obj[key];
+    if (val === undefined) continue;
+    entries.push(`${JSON.stringify(key)}:${canonicalJson(val)}`);
+  }
+  return `{${entries.join(",")}}`;
+}
+
+function sha256Hex(input: string): string {
+  return createHash("sha256").update(input, "utf8").digest("hex");
+}
+
 function makeOpaqueSessionId(platform: TranscriptPlatform, relPath: string): string {
-  return createHash("sha256")
-    .update(`${platform}:${relPath}`)
-    .digest("hex")
-    .slice(0, 32);
+  return sha256Hex(`${platform}:${relPath}`).slice(0, 32);
+}
+
+async function resolveRealRoot(rootDir: string): Promise<string | null> {
+  try {
+    return await realpath(rootDir);
+  } catch (err) {
+    if (isEnoent(err)) return null;
+    throw err;
+  }
+}
+
+async function verifyParentInsideRealRoot(
+  rootReal: string,
+  filePath: string
+): Promise<string | null> {
+  let parentReal: string;
+  try {
+    parentReal = await realpath(path.dirname(filePath));
+  } catch (err) {
+    if (isEnoent(err)) return null;
+    throw err;
+  }
+  if (parentReal !== rootReal && !isInsideRoot(rootReal, parentReal)) {
+    return null;
+  }
+  return parentReal;
 }
 
 async function isRealDirectory(dirPath: string): Promise<boolean> {
@@ -245,28 +291,79 @@ export async function syncHostTranscripts(
     ...(await discoverCodex(roots.codexDir)),
   ];
 
+  if (discovered.length === 0) {
+    return { synced: 0, skippedWorkSessions: 0, purged: 0 };
+  }
+
+  const realRoots = new Map<string, string | null>();
+  for (const rootDir of new Set(discovered.map((d) => d.rootDir))) {
+    realRoots.set(rootDir, await resolveRealRoot(rootDir));
+  }
+
+  const existingTranscripts = await store.listTranscripts();
+  const existingHashes = new Set(
+    existingTranscripts.map((t) => sha256Hex(canonicalJson(t)))
+  );
+
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
   let synced = 0;
   let skippedWorkSessions = 0;
   let purged = 0;
 
   for (const item of discovered) {
-    if (opts?.sinceMs !== undefined) {
-      let st;
-      try {
-        st = await stat(item.filePath);
-      } catch (err) {
-        if (isEnoent(err)) continue;
-        throw err;
-      }
-      if (st.mtimeMs < opts.sinceMs) continue;
-    }
+    const rootReal = realRoots.get(item.rootDir);
+    if (!rootReal) continue;
 
-    let rawContent: string;
+    const parentReal = await verifyParentInsideRealRoot(rootReal, item.filePath);
+    if (!parentReal) continue;
+
+    let leafStat;
     try {
-      rawContent = await readFile(item.filePath, "utf8");
+      leafStat = await lstat(item.filePath);
     } catch (err) {
       if (isEnoent(err)) continue;
       throw err;
+    }
+    if (!leafStat.isFile() || leafStat.isSymbolicLink()) continue;
+
+    let realFilePath: string;
+    try {
+      realFilePath = await realpath(item.filePath);
+    } catch (err) {
+      if (isEnoent(err)) continue;
+      throw err;
+    }
+    if (!isInsideRoot(rootReal, realFilePath) || path.dirname(realFilePath) !== parentReal) {
+      continue;
+    }
+
+    let fh: FileHandle | undefined;
+    let rawContent: string;
+    let openedDev: number;
+    let openedIno: number;
+    try {
+      try {
+        fh = await open(item.filePath, openFlags);
+      } catch (err) {
+        if (isEnoent(err)) continue;
+        const code = (err as { code?: unknown } | null)?.code;
+        if (code === "ELOOP") continue;
+        throw err;
+      }
+      const fstat = await fh.stat();
+      if (!fstat.isFile() || fstat.dev !== leafStat.dev || fstat.ino !== leafStat.ino) {
+        continue;
+      }
+      if (opts?.sinceMs !== undefined && fstat.mtimeMs < opts.sinceMs) {
+        continue;
+      }
+      openedDev = fstat.dev;
+      openedIno = fstat.ino;
+      rawContent = await fh.readFile("utf8");
+    } finally {
+      if (fh) {
+        await fh.close().catch(() => {});
+      }
     }
 
     const transcript = parseByPlatform(item, rawContent);
@@ -278,15 +375,39 @@ export async function syncHostTranscripts(
       continue;
     }
 
-    const opaqueSessionId = makeOpaqueSessionId(item.platform, item.relPath);
-    await store.putTranscriptChunk(item.platform, opaqueSessionId, transcript);
-    synced += 1;
+    const transcriptHash = sha256Hex(canonicalJson(transcript));
+    if (!existingHashes.has(transcriptHash)) {
+      const opaqueSessionId = makeOpaqueSessionId(item.platform, item.relPath);
+      await store.putTranscriptChunk(item.platform, opaqueSessionId, transcript);
+      existingHashes.add(transcriptHash);
+      synced += 1;
+    }
 
-    if (shouldPurge && isInsideRoot(item.rootDir, item.filePath)) {
-      const st = await lstat(item.filePath);
-      if (st.isFile() && !st.isSymbolicLink()) {
+    if (shouldPurge) {
+      const purgeParentReal = await verifyParentInsideRealRoot(rootReal, item.filePath);
+      if (!purgeParentReal) continue;
+      try {
+        const currentStat = await lstat(item.filePath);
+        if (
+          !currentStat.isFile() ||
+          currentStat.isSymbolicLink() ||
+          currentStat.dev !== openedDev ||
+          currentStat.ino !== openedIno
+        ) {
+          continue;
+        }
+        const currentReal = await realpath(item.filePath);
+        if (
+          !isInsideRoot(rootReal, currentReal) ||
+          path.dirname(currentReal) !== purgeParentReal
+        ) {
+          continue;
+        }
         await unlink(item.filePath);
         purged += 1;
+      } catch (err) {
+        if (isEnoent(err)) continue;
+        throw err;
       }
     }
   }

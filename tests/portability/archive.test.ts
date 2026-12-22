@@ -1,15 +1,66 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { randomBytes, scryptSync } from "node:crypto";
+import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import {
   exportEncryptedArchive,
   importEncryptedArchive,
 } from "../../src/portability/archive.js";
 import type { MemoryData, TaskData, TranscriptV1 } from "../../src/types.js";
-import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
-import { VaultStore } from "../../src/vault/store.js";
+import {
+  encryptEnvelope,
+  generateMasterKey,
+  parseMasterKey,
+} from "../../src/vault/crypto.js";
+import {
+  VaultIntegrityError,
+  VaultKeyMismatchError,
+  VaultStore,
+} from "../../src/vault/store.js";
+
+function buildSyntheticArchive(
+  passphrase: string,
+  payload: Buffer,
+  opts?: { N?: number; r?: number; p?: number; headerOverride?: Record<string, unknown>; skipGzip?: boolean }
+): Buffer {
+  const N = opts?.N ?? 16384;
+  const r = opts?.r ?? 8;
+  const p = opts?.p ?? 1;
+  const salt = randomBytes(32);
+  const header = opts?.headerOverride ?? {
+    v: 1,
+    kdf: "scrypt",
+    N,
+    r,
+    p,
+    salt: salt.toString("base64url"),
+  };
+  const headerJson = JSON.stringify(header);
+  const headerBuf = Buffer.from(headerJson, "utf8");
+  const lenBuf = Buffer.allocUnsafe(4);
+  lenBuf.writeUInt32BE(headerBuf.length, 0);
+  const body = opts?.skipGzip ? payload : gzipSync(payload);
+  const kek = scryptSync(passphrase, salt, 32, { N, r, p, maxmem: 256 * 1024 * 1024 });
+  try {
+    const aad = `PERRY1|1|${headerJson}`;
+    const envelope = encryptEnvelope(kek, body, aad);
+    return Buffer.concat([Buffer.from("PERRY1", "ascii"), Buffer.from([1]), lenBuf, headerBuf, envelope]);
+  } finally {
+    kek.fill(0);
+  }
+}
+
+async function pathExists(p: string): Promise<boolean> {
+  try {
+    await access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 test("PERRY1 archive round-trips records, histories, tombstones & transcripts across different vault keys with zero plaintext", async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), "perry-archive-test-"));
@@ -223,6 +274,200 @@ test("archive rejects bad magic, bad version, oversized headerLen, and empty pas
     await assert.rejects(
       () => importEncryptedArchive(badPath, "pass", targetDir, key),
       /header/i
+    );
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("archive mode merge adds new revision and transcript without duplicating existing items", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "perry-archive-merge-"));
+  try {
+    const srcDir = path.join(tmp, "src");
+    const dstDir = path.join(tmp, "dst");
+    const archivePath = path.join(tmp, "merge.perry");
+    const srcKey = parseMasterKey(generateMasterKey());
+    const dstKey = parseMasterKey(generateMasterKey());
+    const pass = "merge-passphrase-123";
+
+    const srcStore = new VaultStore(srcDir, srcKey);
+    const taskId = "44444444-4444-4444-8444-444444444444";
+    const rev1 = await srcStore.put<TaskData>("task", taskId, {
+      title: "Renew passport",
+      status: "open",
+    });
+
+    const t1: TranscriptV1 = {
+      schema_ver: 1,
+      source_platform: "claude",
+      session_id: "sess-1",
+      started_at: "2026-12-22T08:00:00.000Z",
+      messages: [{ role: "user", text: "Existing transcript" }],
+      digest: "Existing transcript",
+    };
+    const t2: TranscriptV1 = {
+      schema_ver: 1,
+      source_platform: "codex",
+      session_id: "sess-2",
+      started_at: "2026-12-22T09:00:00.000Z",
+      messages: [{ role: "user", text: "New transcript from another device" }],
+      digest: "New transcript from another device",
+    };
+    await srcStore.putTranscriptChunk("claude", "b".repeat(32), t1);
+
+    // Seed target vault with rev1 + t1 via initial restore.
+    await exportEncryptedArchive(srcDir, srcKey, pass, archivePath);
+    await importEncryptedArchive(archivePath, pass, dstDir, dstKey, { mode: "restore" });
+
+    // Add a new revision, a brand-new record, and a new transcript to source vault.
+    await srcStore.put<TaskData>("task", taskId, {
+      title: "Renew passport",
+      status: "completed",
+      completed_at: "2026-12-22T10:00:00Z",
+    });
+    const memId = "55555555-5555-4555-8555-555555555555";
+    await srcStore.put<MemoryData>("memory", memId, {
+      topic: "travel",
+      content: "Prefers aisle seat",
+    });
+    await srcStore.putTranscriptChunk("codex", "c".repeat(32), t2);
+
+    await exportEncryptedArchive(srcDir, srcKey, pass, archivePath);
+    const merged = await importEncryptedArchive(archivePath, pass, dstDir, dstKey, {
+      mode: "merge",
+    });
+    // taskId (1 new rev) + memId (new record); t1 skipped, t2 imported.
+    assert.deepEqual(merged, { importedRecords: 2, importedTranscripts: 1 });
+
+    const dstStore = new VaultStore(dstDir, dstKey);
+    const hist = await dstStore.getHistory<TaskData>("task", taskId);
+    assert.equal(hist.length, 2);
+    assert.equal(hist[0].timestamp_ms, rev1.timestamp_ms);
+    assert.equal((await dstStore.get<TaskData>("task", taskId))?.data.status, "completed");
+    assert.equal((await dstStore.get<MemoryData>("memory", memId))?.data.content, "Prefers aisle seat");
+    assert.equal((await dstStore.listTranscripts()).length, 2);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("archive enforces AAD on KDF header, scrypt bounds, gzip/JSON/schema validation, and vault key checks", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "perry-archive-strict-"));
+  try {
+    const key = parseMasterKey(generateMasterKey());
+    const wrongKey = parseMasterKey(generateMasterKey());
+    const pass = "strict-passphrase-123";
+    const missingVault = path.join(tmp, "does-not-exist");
+    const targetDir = path.join(tmp, "target");
+    const archivePath = path.join(tmp, "synthetic.perry");
+
+    // Export from non-existent vaultDir must fail without creating it.
+    await assert.rejects(
+      () => exportEncryptedArchive(missingVault, key, pass, path.join(tmp, "out.perry")),
+      VaultIntegrityError
+    );
+    assert.equal(await pathExists(missingVault), false);
+
+    // Tampered KDF header JSON with identical N/r/p/salt (proves AAD binding).
+    const validBundle = Buffer.from(
+      JSON.stringify({
+        schema_ver: 1,
+        exported_at: "2026-12-22T00:00:00.000Z",
+        source_vault_id: "v-1",
+        records: [],
+        transcripts: [],
+      }),
+      "utf8"
+    );
+    const okArchive = buildSyntheticArchive(pass, validBundle);
+    const origHeaderLen = okArchive.readUInt32BE(7);
+    const origHeaderJson = okArchive.subarray(11, 11 + origHeaderLen).toString("utf8");
+    const reformattedHeader = Buffer.from(`${origHeaderJson} `, "utf8");
+    const newLen = Buffer.allocUnsafe(4);
+    newLen.writeUInt32BE(reformattedHeader.length, 0);
+    const aadTampered = Buffer.concat([
+      okArchive.subarray(0, 7),
+      newLen,
+      reformattedHeader,
+      okArchive.subarray(11 + origHeaderLen),
+    ]);
+    await writeFile(archivePath, aadTampered);
+    await assert.rejects(
+      () => importEncryptedArchive(archivePath, pass, targetDir, key),
+      VaultIntegrityError
+    );
+
+    // Invalid scrypt params (non-power-of-two N, exceeds maxmem, exceeds cost limit).
+    const badScryptHeaders = [
+      { v: 1, kdf: "scrypt", N: 1000, r: 8, p: 1, salt: randomBytes(32).toString("base64url") },
+      { v: 1, kdf: "scrypt", N: 262144, r: 16, p: 1, salt: randomBytes(32).toString("base64url") },
+      { v: 1, kdf: "scrypt", N: 262144, r: 8, p: 4, salt: randomBytes(32).toString("base64url") },
+    ];
+    for (const hdr of badScryptHeaders) {
+      const hdrBuf = Buffer.from(JSON.stringify(hdr), "utf8");
+      const lenBuf = Buffer.allocUnsafe(4);
+      lenBuf.writeUInt32BE(hdrBuf.length, 0);
+      await writeFile(
+        archivePath,
+        Buffer.concat([Buffer.from("PERRY1", "ascii"), Buffer.from([1]), lenBuf, hdrBuf, Buffer.alloc(40)])
+      );
+      await assert.rejects(
+        () => importEncryptedArchive(archivePath, pass, targetDir, key),
+        VaultIntegrityError
+      );
+    }
+
+    // Corrupt gzip payload.
+    await writeFile(
+      archivePath,
+      buildSyntheticArchive(pass, Buffer.from("not-valid-gzip"), { skipGzip: true })
+    );
+    await assert.rejects(
+      () => importEncryptedArchive(archivePath, pass, targetDir, key),
+      VaultIntegrityError
+    );
+
+    // Corrupt JSON bundle inside valid gzip.
+    await writeFile(archivePath, buildSyntheticArchive(pass, Buffer.from("{broken-json")));
+    await assert.rejects(
+      () => importEncryptedArchive(archivePath, pass, targetDir, key),
+      VaultIntegrityError
+    );
+
+    // Invalid kind, unsafe id, and non-string id inside valid gzipped JSON bundle.
+    const invalidBundles = [
+      { kind: "not_a_kind", id: "abc", revisions: [] },
+      { kind: "task", id: "../evil", revisions: [] },
+      { kind: "task", id: 123, revisions: [] },
+    ];
+    for (const rec of invalidBundles) {
+      const payload = Buffer.from(
+        JSON.stringify({
+          schema_ver: 1,
+          exported_at: "2026-12-22T00:00:00.000Z",
+          source_vault_id: "v-1",
+          records: [rec],
+          transcripts: [],
+        })
+      );
+      await writeFile(archivePath, buildSyntheticArchive(pass, payload));
+      await assert.rejects(
+        () => importEncryptedArchive(archivePath, pass, targetDir, key),
+        VaultIntegrityError
+      );
+    }
+
+    // Valid import into initialized target vault with a DIFFERENT key must throw VaultKeyMismatchError.
+    const initializedTarget = path.join(tmp, "init-target");
+    const initStore = new VaultStore(initializedTarget, key);
+    await initStore.ensureInitialized();
+    await writeFile(archivePath, okArchive);
+    await assert.rejects(
+      () =>
+        importEncryptedArchive(archivePath, pass, initializedTarget, wrongKey, {
+          mode: "merge",
+        }),
+      VaultKeyMismatchError
     );
   } finally {
     await rm(tmp, { recursive: true, force: true });

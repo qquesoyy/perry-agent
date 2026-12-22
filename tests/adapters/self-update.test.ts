@@ -5,6 +5,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   stat,
@@ -209,7 +210,6 @@ async function createWorkspaceFixture(
 }
 
 async function snapshotDir(rootDir: string): Promise<Map<string, string>> {
-  const { readdir } = await import("node:fs/promises");
   const snap = new Map<string, string>();
   async function walk(cur: string): Promise<void> {
     const entries = await readdir(cur, { withFileTypes: true });
@@ -297,8 +297,18 @@ describe("self-update constants and validators", () => {
       "-o",
       "--upload-pack=evil",
       "http://example.com/repo.git",
+      "https://",
+      "https://github.com",
+      "https://-evil/repo.git",
       "https://example.com/repo with space.git",
       "https://example.com/repo\n.git",
+      "git@",
+      "git@-evil:org/repo.git",
+      "git@-oProxyCommand=id:a/b",
+      "git@github.com:",
+      "git@github.com:-evil/repo.git",
+      "file://",
+      "file:///",
       filePath,
       path.join(dir, "does-not-exist"),
     ]) {
@@ -307,26 +317,95 @@ describe("self-update constants and validators", () => {
         `Expected source to be rejected: ${JSON.stringify(bad)}`
       );
     }
+
+    const realSrc = await makeTempDir("perry-src-real-");
+    const linkSrc = path.join(dir, "symlink-src");
+    await symlink(realSrc, linkSrc);
+    await assert.rejects(
+      () => validateSelfUpdateSource(linkSrc),
+      "Expected symlinked local_dir root to be rejected"
+    );
   });
 
-  it("validates bundle text statically", () => {
+  it("validates bundle text statically with a linear scanner", () => {
     assert.doesNotThrow(() =>
       validateBundleText(VALID_BUNDLE_V2, Buffer.byteLength(VALID_BUNDLE_V2, "utf8"))
     );
     assert.throws(() => validateBundleText("", 0));
     assert.throws(() => validateBundleText(VALID_BUNDLE_V2, MAX_BUNDLE_BYTES + 1));
     assert.throws(() => validateBundleText("console.log('no shebang')\n", 30));
+
+    const validSamples = [
+      '#!/usr/bin/env node\nimport fs from "node:fs";\nconsole.log(fs);\n',
+      '#!/usr/bin/env node\nexport { x } from "node:path";\n',
+      '#!/usr/bin/env node\nconst m = await import("node:crypto");\nconsole.log(m);\n',
+      '#!/usr/bin/env node\nconst s = "import x from \'evil\'";\nconsole.log(s);\n',
+      '#!/usr/bin/env node\n// require("evil")\nconsole.log(1);\n',
+      '#!/usr/bin/env node\n/* import "evil" */\nconsole.log(1);\n',
+      '#!/usr/bin/env node\nconst re = /import "evil"/;\nconsole.log(re);\n',
+      '#!/usr/bin/env node\nconst important = 1;\nconsole.log(important);\n',
+      '#!/usr/bin/env node\nconst obj = { import: () => 1, export: 2 };\nobj.import("x");\n',
+      '#!/usr/bin/env node\nconst u = import.meta.url;\nexport { u };\n',
+    ];
+    for (const sample of validSamples) {
+      assert.doesNotThrow(
+        () => validateBundleText(sample, Buffer.byteLength(sample, "utf8")),
+        `Expected valid sample to pass: ${JSON.stringify(sample)}`
+      );
+    }
+
+    const rejectedSamples = [
+      '#!/usr/bin/env node\nimport evil from "left-pad";\n',
+      '#!/usr/bin/env node\nexport { x } from "./local.js";\n',
+      '#!/usr/bin/env node\nconst m = await import("undici");\n',
+      '#!/usr/bin/env node\nconst fs = require("fs");\n',
+      '#!/usr/bin/env node\nconst a = 1; import x from "evil";\n',
+      '#!/usr/bin/env node\nconst a = 1; export { y } from "evil";\n',
+      '#!/usr/bin/env node\nimport{a}from"evil";\n',
+      '#!/usr/bin/env node\nimport"evil";\n',
+      '#!/usr/bin/env node\nexport*from"evil";\n',
+      '#!/usr/bin/env node\nexport * as ns from "evil";\n',
+      '#!/usr/bin/env node\nawait import(`evil`);\n',
+      '#!/usr/bin/env node\nrequire(`evil`);\n',
+      '#!/usr/bin/env node\nimport /* c */ "evil";\n',
+      '#!/usr/bin/env node\nimport(/* c */ "evil");\n',
+      '#!/usr/bin/env node\nawait import("ev" + "il");\n',
+      '#!/usr/bin/env node\nconst v = "evil"; await import(v);\n',
+      '#!/usr/bin/env node\nawait import(`${"node:fs"}`);\n',
+      '#!/usr/bin/env node\nconst t = `${await import("evil")}`;\n',
+      '#!/usr/bin/env node\nimport "\\x65vil";\n',
+      '#!/usr/bin/env node\nimport{createRequire}from"node:module";\n',
+      "#!/usr/bin/env node\nif (1) {} /'/;\nimport \"evil\";\n",
+    ];
+    for (const sample of rejectedSamples) {
+      assert.throws(
+        () => validateBundleText(sample, Buffer.byteLength(sample, "utf8")),
+        `Expected sample to be rejected: ${JSON.stringify(sample)}`
+      );
+    }
+
+    const redosSample = `#!/usr/bin/env node\nimport${" ".repeat(2000)}${"x".repeat(2000)}`;
+    const t0 = performance.now();
     assert.throws(() =>
-      validateBundleText('#!/usr/bin/env node\nimport evil from "left-pad";\n', 60)
+      validateBundleText(redosSample, Buffer.byteLength(redosSample, "utf8"))
     );
-    assert.throws(() =>
-      validateBundleText('#!/usr/bin/env node\nexport { x } from "./local.js";\n', 60)
+    const elapsedRedos = performance.now() - t0;
+    assert.ok(
+      elapsedRedos < 100,
+      `Expected ReDoS sample to finish in < 100ms, got ${elapsedRedos.toFixed(2)}ms`
     );
-    assert.throws(() =>
-      validateBundleText('#!/usr/bin/env node\nconst m = await import("undici");\n', 60)
-    );
-    assert.throws(() =>
-      validateBundleText('#!/usr/bin/env node\nconst fs = require("fs");\n', 60)
+  });
+
+  it("accepts the real template/.perry/bin/perry.mjs bundle quickly", async () => {
+    const bundlePath = path.resolve("template", ".perry", "bin", "perry.mjs");
+    const buf = await readFile(bundlePath);
+    const text = buf.toString("utf8");
+    const t0 = performance.now();
+    assert.doesNotThrow(() => validateBundleText(text, buf.byteLength));
+    const elapsed = performance.now() - t0;
+    assert.ok(
+      elapsed < 200,
+      `Expected real bundle scan to finish quickly, got ${elapsed.toFixed(2)}ms`
     );
   });
 });
@@ -464,6 +543,104 @@ describe("runSelfUpdate", () => {
       false
     );
     assert.equal(await exists(path.join(ws.dir, ".github", "workflows", "perry-update.yml")), false);
+  });
+
+  it("reports differing existing workflows in skippedWorkflows with changed=false when only workflows differ", async () => {
+    const upstream = await createUpstreamFixture({
+      automergeYml: "name: Perry Vault Automerge v2\n",
+      updateYml: "name: Update Perry v2\n",
+    });
+    const ws = await createWorkspaceFixture({
+      automergeYml: "name: Perry Vault Automerge v2\n",
+      updateYml: "name: Update Perry v1\n",
+    });
+
+    const first = await runSelfUpdate({
+      workspaceDir: ws.dir,
+      source: upstream,
+      skipWorkflows: true,
+    });
+    assert.equal(first.changed, true);
+
+    const second = await runSelfUpdate({
+      workspaceDir: ws.dir,
+      source: upstream,
+      skipWorkflows: true,
+    });
+    assert.equal(second.changed, false);
+    assert.deepEqual(second.updated, []);
+    assert.deepEqual(second.removed, []);
+    assert.deepEqual(second.skippedWorkflows, ["perry-update.yml"]);
+    assert.equal(
+      await readFile(path.join(ws.dir, ".github", "workflows", "perry-update.yml"), "utf8"),
+      "name: Update Perry v1\n"
+    );
+  });
+
+  it("normalizes existing bundle mode 0o777 back to 0o755", async () => {
+    if (process.platform === "win32") return;
+    const upstream = await createUpstreamFixture();
+    const ws = await createWorkspaceFixture({ bundleMode: 0o755 });
+    await runSelfUpdate({ workspaceDir: ws.dir, source: upstream });
+
+    const bundlePath = path.join(ws.dir, ".perry", "bin", "perry.mjs");
+    await chmod(bundlePath, 0o777);
+    const res = await runSelfUpdate({ workspaceDir: ws.dir, source: upstream });
+    assert.equal(res.changed, true);
+    assert.deepEqual(res.updated, [".perry/bin/perry.mjs"]);
+    const bundleStat = await stat(bundlePath);
+    assert.equal(bundleStat.mode & 0o777, 0o755);
+  });
+
+  it("cleans up empty parent directories inside kept perry-* skills after removing stale files", async () => {
+    const upstream = await createUpstreamFixture();
+    const ws = await createWorkspaceFixture();
+    const nestedStale = path.join(
+      ws.dir,
+      ".agents",
+      "skills",
+      "perry-briefing",
+      "legacy",
+      "deep",
+      "old.md"
+    );
+    await writeText(nestedStale, "stale\n");
+
+    await runSelfUpdate({ workspaceDir: ws.dir, source: upstream });
+    assert.equal(await exists(nestedStale), false);
+    assert.equal(
+      await exists(path.join(ws.dir, ".agents", "skills", "perry-briefing", "legacy", "deep")),
+      false
+    );
+    assert.equal(
+      await exists(path.join(ws.dir, ".agents", "skills", "perry-briefing", "legacy")),
+      false
+    );
+    assert.equal(
+      await exists(path.join(ws.dir, ".agents", "skills", "perry-briefing")),
+      true
+    );
+  });
+
+  it("redacts credentials and perry_v1_* tokens when git clone fails", async () => {
+    const ws = await createWorkspaceFixture();
+    await assert.rejects(
+      () =>
+        runSelfUpdate({
+          workspaceDir: ws.dir,
+          source: "https://user:secret@127.0.0.1:1/perry_v1_abcdef123456.git",
+          ref: "main",
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message.includes("user:secret"), false);
+        assert.equal(err.message.includes("secret"), false);
+        assert.equal(err.message.includes("perry_v1_abcdef123456"), false);
+        assert.ok(err.message.includes("[REDACTED]@"));
+        assert.ok(err.message.includes("perry_v1_[REDACTED]"));
+        return true;
+      }
+    );
   });
 
   it("clones and updates cleanly from a local bare git repository via file:// URL", async () => {
@@ -646,6 +823,83 @@ describe("runSelfUpdate", () => {
           await writeText(path.join(outside, "SKILL.md"), "do not touch\n");
           const target = path.join(ws.dir, ".codex", "skills", "perry-evil");
           await symlink(outside, target);
+          return { upstream, wsDir: ws.dir };
+        },
+      },
+      {
+        name: "upstream perry-* entry is a regular file instead of directory",
+        setup: async () => {
+          const upstream = await createUpstreamFixture();
+          const skillPath = path.join(upstream, ".agents", "skills", "perry-briefing");
+          await rm(skillPath, { recursive: true, force: true });
+          await writeText(skillPath, "not a dir\n");
+          return { upstream, wsDir: (await createWorkspaceFixture()).dir };
+        },
+      },
+      {
+        name: "workspace managed perry-* skill root is a regular file instead of directory",
+        setup: async () => {
+          const upstream = await createUpstreamFixture();
+          const ws = await createWorkspaceFixture();
+          const skillPath = path.join(ws.dir, ".claude", "skills", "perry-briefing");
+          await rm(skillPath, { recursive: true, force: true });
+          await writeText(skillPath, "not a dir\n");
+          return { upstream, wsDir: ws.dir };
+        },
+      },
+      {
+        name: "file/dir conflict inside kept perry-* skill (upstream file vs workspace non-empty dir)",
+        setup: async () => {
+          const upstream = await createUpstreamFixture({
+            skills: {
+              "perry-briefing": {
+                "SKILL.md": "# perry-briefing v2\n",
+                sub: "now a file\n",
+              },
+              "perry-watchers": { "SKILL.md": "# perry-watchers v2\n" },
+            },
+          });
+          const ws = await createWorkspaceFixture();
+          await writeText(
+            path.join(ws.dir, ".agents", "skills", "perry-briefing", "sub", "old.md"),
+            "inside dir\n"
+          );
+          return { upstream, wsDir: ws.dir };
+        },
+      },
+      {
+        name: "file/dir conflict inside kept perry-* skill (upstream file vs workspace empty dir)",
+        setup: async () => {
+          const upstream = await createUpstreamFixture({
+            skills: {
+              "perry-briefing": {
+                "SKILL.md": "# perry-briefing v2\n",
+                emptySub: "now a file\n",
+              },
+              "perry-watchers": { "SKILL.md": "# perry-watchers v2\n" },
+            },
+          });
+          const ws = await createWorkspaceFixture();
+          await mkdir(path.join(ws.dir, ".agents", "skills", "perry-briefing", "emptySub"), {
+            recursive: true,
+          });
+          return { upstream, wsDir: ws.dir };
+        },
+      },
+      {
+        name: "dir/file conflict inside kept perry-* skill (upstream parent dir vs workspace file)",
+        setup: async () => {
+          const upstream = await createUpstreamFixture({
+            skills: {
+              "perry-briefing": {
+                "SKILL.md": "# perry-briefing v2\n",
+                "sub/helper.md": "nested file\n",
+              },
+              "perry-watchers": { "SKILL.md": "# perry-watchers v2\n" },
+            },
+          });
+          const ws = await createWorkspaceFixture();
+          await writeText(path.join(ws.dir, ".codex", "skills", "perry-briefing", "sub"), "a file\n");
           return { upstream, wsDir: ws.dir };
         },
       },

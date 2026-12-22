@@ -7,6 +7,7 @@ import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
 import { VaultStore } from "../../src/vault/store.js";
 import { TrustManager } from "../../src/core/trust.js";
 import {
+  classifyToolCategory,
   evaluateGuardHook,
   handlePostToolUseHook,
 } from "../../src/adapters/hooks-runner.js";
@@ -172,6 +173,27 @@ test("evaluateGuardHook enforces trust policies across all tool categories", asy
     );
     assert.equal(perryTrustLoosen.decision, "ask");
 
+    // Prototype keys on known perry_* tools must NOT resolve to Object/Object.prototype
+    for (const protoAction of ["constructor", "__proto__", "toString"]) {
+      const res = await evaluateGuardHook(
+        { tool_name: "perry_tasks", tool_input: { action: protoAction } },
+        trust
+      );
+      assert.equal(res.decision, "ask", `expected ask for action=${protoAction}`);
+    }
+
+    // Unknown/spoofed perry_* tools must continue through standard risk classification
+    for (const spoofedPay of [
+      "perry_pay_invoice",
+      "perry_stripe_charge",
+      "perry_wire_transfer",
+    ]) {
+      assert.equal(classifyToolCategory(spoofedPay), "payments");
+      const res = await evaluateGuardHook({ tool_name: spoofedPay }, trust);
+      assert.equal(res.decision, "deny", `expected deny for ${spoofedPay}`);
+    }
+    assert.equal(classifyToolCategory("perry_send_email"), "comms_send");
+
     // Newly added mutating tokens must fail closed to ask (restore comms_send to ask first
     // because get_forward_email classifies as comms_send, which was set to auto above).
     await trust.setPolicyOutOfBand("comms_send", "ask");
@@ -194,6 +216,7 @@ test("evaluateGuardHook enforces trust policies across all tool categories", asy
       "mcp__gmail__send",
       "mcp__slack__post_message",
       "mcp__gmail__forward_email",
+      "perry_send_email",
     ]) {
       const res = await evaluateGuardHook({ tool_name: comms }, trust);
       assert.equal(res.decision, "ask", `expected comms_send ask for ${comms}`);

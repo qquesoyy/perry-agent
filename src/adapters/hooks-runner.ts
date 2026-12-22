@@ -259,21 +259,26 @@ function hasAllTokens(tokens: Set<string>, a: string[], b: string[]): boolean {
 function classifyPerryTool(
   normalized: string,
   toolInput?: Record<string, unknown>
-): TrustCategory | null {
+): { matched: boolean; category: TrustCategory | null } {
   const match = /^(?:mcp__perry[-_]agent__)?(perry_[a-z_]+)$/i.exec(normalized);
-  if (!match) return null;
+  if (!match) return { matched: false, category: null };
   const tool = match[1].toLowerCase();
   if (tool === "perry_session_briefing") {
-    return "read_only";
+    return { matched: true, category: "read_only" };
   }
   if (tool === "perry_notify") {
-    return "drafts_and_vault";
+    return { matched: true, category: "drafts_and_vault" };
+  }
+  if (!Object.prototype.hasOwnProperty.call(PERRY_TOOL_ACTIONS, tool)) {
+    return { matched: false, category: null };
   }
   const actionMap = PERRY_TOOL_ACTIONS[tool];
-  if (!actionMap) return null;
   const action =
     typeof toolInput?.action === "string" ? toolInput.action.trim().toLowerCase() : "";
-  return actionMap[action] ?? null;
+  const category = Object.prototype.hasOwnProperty.call(actionMap, action)
+    ? actionMap[action]
+    : null;
+  return { matched: true, category };
 }
 
 export function classifyToolCategory(
@@ -287,9 +292,9 @@ export function classifyToolCategory(
     return "read_only";
   }
 
-  const perryMatch = /^(?:mcp__perry[-_]agent__)?perry_[a-z_]+$/i.test(normalized);
-  if (perryMatch) {
-    return classifyPerryTool(normalized, toolInput);
+  const perryResult = classifyPerryTool(normalized, toolInput);
+  if (perryResult.matched) {
+    return perryResult.category;
   }
 
   const allTokensList = splitIdentifierTokens(normalized);

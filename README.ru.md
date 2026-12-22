@@ -101,6 +101,7 @@ perry unlock --ttl-hours 8
 | `perry watchers <subcommand>` | Управление вотчерами (`list`, `get`, `upsert`, `set-mode`, `pause`, `resume`, `delete`, `due`, `can-auto-act`, `record-check`, `ack-deferred`, `flush-deferred`, `render-setup`) |
 | `perry mcp [--read-only\|--watcher-mode]` | Запуск stdio MCP-сервера (`--watcher-mode` для изолированных фоновых проверок) |
 | `perry upgrade [--dry-run]` | Обновление вендоренного `.perry/bin/perry.mjs`, правил и скиллов (`vault/` не трогается) |
+| `perry self-update [--source <url\|dir>] [--ref <ref>] [--dry-run] [--skip-workflows] [--json]` | Обновление `.perry/`, маркерных правил, скиллов `perry-*` и опциональных workflow (алиас: `update`; только CLI, без `PERRY_VAULT_KEY`) |
 | `perry uninstall [--delete-vault]` | Удаление только адаптеров, MCP-записей, скиллов и маркерных блоков (`vault/` сохраняется по умолчанию) |
 | `perry vault compact [--min-revisions <n>]` | Компактификация длинных историй ревизий (>= 20 ревизий на запись по умолчанию) |
 | `perry export <out.perry>` / `perry import <in.perry> [--merge]` | Экспорт/импорт зашифрованного архива `PERRY1` через out-of-band запрос пароля |
@@ -109,11 +110,21 @@ perry unlock --ttl-hours 8
 
 Все 16 доменных операций (`perry_session_briefing`, `perry_profile`, `perry_onboarding`, `perry_memory`, `perry_tasks`, `perry_life_tracker`, `perry_research`, `perry_files_index`, `perry_comms_snapshot`, `perry_trust`, `perry_approvals`, `perry_handoff`, `perry_transcripts`, `perry_notify`, `perry_schedule`, `perry_watchers`) доступны одинаково через stdio MCP (`perry mcp`) и CLI (`perry <cmd> --json`), в паре с 9 модульными скиллами (включая `perry-watchers`).
 
+## Обновление `my-perry`
+
+Обновление затрагивает только `.perry/`, маркерные блоки `AGENTS.md`/`CLAUDE.md`, скиллы `perry-*` и опциональные управляемые workflow — `vault/`, ваши заметки, свои скиллы и `.mcp.json` не трогаются, **`PERRY_VAULT_KEY` не нужен**.
+
+- **Телефон / Web (1 тап):** откройте **Actions → Update Perry → Run workflow**, затем проверьте и вручную влейте Pull Request из ветки `perry/update` (`perry-automerge.yml` никогда не авто-мержит обновления). Со стандартным `GITHUB_TOKEN` файлы workflow пропускаются (`--skip-workflows`); добавьте опциональный секрет `PERRY_UPDATE_TOKEN`, чтобы обновлять `.github/workflows/*`. При HTTP `403` в summary появится 1-тап ссылка `compare/...` для ручного создания PR.
+- **Терминал / облачный чат:** запустите `node .perry/bin/perry.mjs self-update` (алиас: `update`; флаги: `--source`, `--ref`, `--dry-run`, `--skip-workflows`, `--json`) — или напишите *«Перри, обнови себя»*.
+- **Разовая миграция существующего `my-perry`:** одной командой обновит движок, маркерные правила, скиллы `perry-*`, добавит `watcher|watcher_state` в `perry-automerge.yml` и установит `perry-update.yml`:
+  - `npx --yes github:qquesoyy/perry-agent self-update --workspace /path/to/my-perry`
+  - или `node /path/to/perry-agent/template/.perry/bin/perry.mjs self-update --workspace /path/to/my-perry`
+
 ## Защита авто-мержа на GitHub (`perry-automerge.yml`)
 
 В шаблон входит [`template/.github/workflows/perry-automerge.yml`](template/.github/workflows/perry-automerge.yml): он работает на `pull_request` (никогда не на `pull_request_target`) и автоматически вливает PR **только** если все изменения — добавление новых `blob` (`100644`) в `vault/events/**/*.enc` (включая `watcher` и `watcher_state`), `vault/transcripts/**/*.enc` или первичное создание `vault/manifest.json`/`vault/keycheck.enc`.
 
-**Для существующих `my-perry`:** откройте один ручной PR и добавьте `watcher|watcher_state` в `EVENT_RE` внутри `.github/workflows/perry-automerge.yml`, чтобы PR синхронизации вотчеров сливались автоматически.
+**Для существующих `my-perry`:** выполните разовую команду `perry self-update` выше — она автоматически добавит `watcher|watcher_state` в `EVENT_RE` внутри `.github/workflows/perry-automerge.yml` и установит `.github/workflows/perry-update.yml`.
 
 Чтобы создать жёсткий барьер от правки самого workflow или правил агента из той же ветки, **включите GitHub Branch Protection / Ruleset + `CODEOWNERS`** с обязательным ручным ревью для:
 

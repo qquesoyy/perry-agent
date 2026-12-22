@@ -19,13 +19,22 @@ Private personal workspace template for [`perry-agent`](https://github.com/qques
 - `.agents/skills/`, `.claude/skills/`, `.codex/skills/` — 9 modular Perry skills (including `perry-watchers`).
 - `.mcp.json` — stdio MCP config for platforms that auto-load it.
 - `.github/workflows/perry-automerge.yml` — auto-merges cloud sync PRs only when every change is a newly added `vault/**/*.enc` file (including `watcher` and `watcher_state` events) or initial bootstrap `vault/manifest.json` / `vault/keycheck.enc`.
+- `.github/workflows/perry-update.yml` — manual `workflow_dispatch` update workflow (**Update Perry**) that opens/updates a human-reviewed `perry/update` PR (never auto-merged; passes `--skip-workflows` without `PERRY_UPDATE_TOKEN`, with a 1-tap `compare/...` link fallback on HTTP `403`).
+
+## Updating `my-perry`
+
+- **Phone / Web (1-tap):** **Actions → Update Perry → Run workflow**, then review and merge the `perry/update` PR (`perry-automerge.yml` never auto-merges updates; default `GITHUB_TOKEN` uses `--skip-workflows`, optional `PERRY_UPDATE_TOKEN` updates `.github/workflows/*`, HTTP `403` prints a 1-tap `compare/...` link in the summary).
+- **Terminal / Cloud Chat:** `node .perry/bin/perry.mjs self-update` (alias: `update`; flags: `--source`, `--ref`, `--dry-run`, `--skip-workflows`, `--json`; zero `PERRY_VAULT_KEY` needed) — or ask *"Perry, update yourself"*.
+- **Existing `my-perry` one-time migration:** updates engine, fenced rules, `perry-*` skills, adds `watcher|watcher_state` to `perry-automerge.yml`, and installs `perry-update.yml` in one command:
+  - `npx --yes github:qquesoyy/perry-agent self-update --workspace /path/to/my-perry`
+  - or `node /path/to/perry-agent/template/.perry/bin/perry.mjs self-update --workspace /path/to/my-perry`
 
 ## Universal Watchers
 
 - **Modes & safety:** `notify_only` by default; scoped `auto_act` requires explicit 4-line consent (`confirmed_auto_act: true` in interactive MCP chat) or local CLI `perry watchers set-mode <id> auto_act --interactive --data '{"auto_action":{...}}'`. `payments` is permanently banned; always specify a narrow non-empty `allowed_tools` list (no wildcards/`perry_*`/payment tools — if omitted or empty, a grant matches any non-`payments`, non-`perry_` tool in that `category`).
 - **Silence-on-Git & quiet hours:** repeated `ok_silent` writes zero `.enc` files; normal alerts defer to `deferred_alerts` / `deferred_watcher_alerts` until morning, while `auto_act` executes immediately at night (report deferred if `notify_on_action: true`) and `urgency: "urgent"` bypasses quiet hours in `due().deferred_ready` and `flushDeferredWatcherAlerts`.
 - **Isolated sweeps & native triggers:** run background sweeps with `perry mcp --watcher-mode`. Works with Antigravity (`perry-agent-watchers/sidecar.json`, disabled by default), Claude (Cloud Routines hybrid + Mobile Push), and Codex (event-triggered Gmail/GitHub + single scheduled sweep + Gmail email-notification speed tip) — no Google Apps Script or 24/7 daemon.
-- **Existing `my-perry` repos:** open a one-time manual PR to add `watcher|watcher_state` to `EVENT_RE` in `.github/workflows/perry-automerge.yml`.
+- **Existing `my-perry` repos:** run the one-time `self-update` migration command above to add `watcher|watcher_state` to `EVENT_RE` in `.github/workflows/perry-automerge.yml` and install `.github/workflows/perry-update.yml`.
 
 ## Recommended Hardening
 
@@ -62,13 +71,22 @@ Full documentation: [github.com/qquesoyy/perry-agent](https://github.com/qquesoy
 - `.agents/skills/`, `.claude/skills/`, `.codex/skills/` — 9 модульных скиллов Perry (включая `perry-watchers`).
 - `.mcp.json` — конфиг stdio MCP для площадок, которые подхватывают его автоматически.
 - `.github/workflows/perry-automerge.yml` — автомерж облачных PR только при добавлении новых файлов `vault/**/*.enc` (включая `watcher` и `watcher_state`) или первичного bootstrap `vault/manifest.json` / `vault/keycheck.enc`.
+- `.github/workflows/perry-update.yml` — ручной workflow обновления (`workflow_dispatch`, **Update Perry**): открывает/обновляет PR `perry/update` для ручного ревью (никогда не авто-мержится; без `PERRY_UPDATE_TOKEN` использует `--skip-workflows`, при HTTP `403` пишет 1-тап ссылку `compare/...` в summary).
+
+### Обновление `my-perry`
+
+- **Телефон / Web (1 тап):** **Actions → Update Perry → Run workflow**, затем проверьте и влейте PR `perry/update` (`perry-automerge.yml` никогда не авто-мержит обновления; со стандартным `GITHUB_TOKEN` используется `--skip-workflows`, опциональный `PERRY_UPDATE_TOKEN` обновляет `.github/workflows/*`, при HTTP `403` в summary появится 1-тап ссылка `compare/...`).
+- **Терминал / облачный чат:** `node .perry/bin/perry.mjs self-update` (алиас: `update`; флаги: `--source`, `--ref`, `--dry-run`, `--skip-workflows`, `--json`; `PERRY_VAULT_KEY` не нужен) — или напишите *«Перри, обнови себя»*.
+- **Разовая миграция существующего `my-perry`:** одной командой обновит движок, маркерные правила, скиллы `perry-*`, добавит `watcher|watcher_state` в `perry-automerge.yml` и установит `perry-update.yml`:
+  - `npx --yes github:qquesoyy/perry-agent self-update --workspace /path/to/my-perry`
+  - или `node /path/to/perry-agent/template/.perry/bin/perry.mjs self-update --workspace /path/to/my-perry`
 
 ### Универсальные вотчеры
 
 - **Режимы и защита:** по умолчанию `notify_only`; ограниченный `auto_act` требует явного согласия по 4-строчной карточке (`confirmed_auto_act: true` в интерактивном MCP-чате) или локально в CLI `perry watchers set-mode <id> auto_act --interactive --data '{"auto_action":{...}}'`. Категория `payments` навсегда запрещена; всегда указывайте узкий непустой список `allowed_tools` (без `*`/`?`, `perry_*` и платёжных инструментов — если не задан или пуст, грант разрешает любой инструмент в этой `category`, кроме `payments` и `perry_*`).
 - **Silence-on-Git и тихие часы:** повторные `ok_silent` не пишут `.enc`-файлы; обычные оповещения откладываются в `deferred_alerts` / `deferred_watcher_alerts` до утра, `auto_act` выполняется сразу даже ночью (отчёт откладывается при `notify_on_action: true`), а `urgency: "urgent"` обходит тихие часы в `due().deferred_ready` и `flushDeferredWatcherAlerts`.
 - **Изолированные проверки и триггеры:** запускайте фоновые sweep через `perry mcp --watcher-mode`. Нативно работает в Antigravity (`perry-agent-watchers/sidecar.json`, выключен по умолчанию), Claude (гибрид Cloud Routines + Mobile Push) и Codex (event-триггеры Gmail/GitHub + один плановый sweep + совет с email-уведомлениями на Gmail) — без Google Apps Script и 24/7-демона.
-- **Существующие `my-perry`:** откройте одноразовый ручной PR, чтобы добавить `watcher|watcher_state` в `EVENT_RE` в `.github/workflows/perry-automerge.yml`.
+- **Существующие `my-perry`:** выполните разовую команду `self-update` выше, чтобы добавить `watcher|watcher_state` в `EVENT_RE` в `.github/workflows/perry-automerge.yml` и установить `.github/workflows/perry-update.yml`.
 
 ### Рекомендуемая защита
 

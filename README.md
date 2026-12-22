@@ -101,6 +101,7 @@ Run `perry <cmd> --json` or `node .perry/bin/perry.mjs <cmd> --json` inside any 
 | `perry watchers <subcommand>` | Manage watchers (`list`, `get`, `upsert`, `set-mode`, `pause`, `resume`, `delete`, `due`, `can-auto-act`, `record-check`, `ack-deferred`, `flush-deferred`, `render-setup`) |
 | `perry mcp [--read-only\|--watcher-mode]` | Start stdio MCP server (use `--watcher-mode` for isolated background sweeps) |
 | `perry upgrade [--dry-run]` | Refresh vendored `.perry/bin/perry.mjs`, rules, and skills (preserves `vault/`) |
+| `perry self-update [--source <url\|dir>] [--ref <ref>] [--dry-run] [--skip-workflows] [--json]` | Update workspace `.perry/`, fenced rules, `perry-*` skills, and optional workflows (alias: `update`; CLI-only, no `PERRY_VAULT_KEY`) |
 | `perry uninstall [--delete-vault]` | Remove only Perry adapters, MCP entries, skills, and fenced rule blocks (keeps `vault/` by default) |
 | `perry vault compact [--min-revisions <n>]` | Compact long revision histories (>= 20 revisions per record by default) |
 | `perry export <out.perry>` / `perry import <in.perry> [--merge]` | Export or import an encrypted `PERRY1` archive via out-of-band passphrase prompt |
@@ -109,11 +110,21 @@ Run `perry <cmd> --json` or `node .perry/bin/perry.mjs <cmd> --json` inside any 
 
 All 16 domain operations (`perry_session_briefing`, `perry_profile`, `perry_onboarding`, `perry_memory`, `perry_tasks`, `perry_life_tracker`, `perry_research`, `perry_files_index`, `perry_comms_snapshot`, `perry_trust`, `perry_approvals`, `perry_handoff`, `perry_transcripts`, `perry_notify`, `perry_schedule`, `perry_watchers`) are exposed identically over stdio MCP (`perry mcp`) and CLI (`perry <cmd> --json`), paired with 9 modular skills (including `perry-watchers`).
 
+## Updating `my-perry`
+
+Updates refresh only `.perry/`, fenced `AGENTS.md`/`CLAUDE.md` rules, `perry-*` skills, and optional managed workflows — `vault/`, custom notes, custom skills, and `.mcp.json` stay untouched, and **no `PERRY_VAULT_KEY` is needed**.
+
+- **Phone / Web (1-tap):** open **Actions → Update Perry → Run workflow**, then review and merge the `perry/update` Pull Request (`perry-automerge.yml` never auto-merges updates). With the default `GITHUB_TOKEN`, workflows are skipped (`--skip-workflows`); add an optional `PERRY_UPDATE_TOKEN` repository secret to update `.github/workflows/*`. On HTTP `403`, the workflow summary gives a 1-tap `compare/...` link to open the PR manually.
+- **Terminal / Cloud Chat:** run `node .perry/bin/perry.mjs self-update` (alias: `update`; flags: `--source`, `--ref`, `--dry-run`, `--skip-workflows`, `--json`) — or ask *"Perry, update yourself"*.
+- **Existing `my-perry` one-time migration:** update engine, fenced rules, `perry-*` skills, add `watcher|watcher_state` to `perry-automerge.yml`, and install `perry-update.yml` in one command:
+  - `npx --yes github:qquesoyy/perry-agent self-update --workspace /path/to/my-perry`
+  - or `node /path/to/perry-agent/template/.perry/bin/perry.mjs self-update --workspace /path/to/my-perry`
+
 ## Hardening GitHub Auto-Merge (`perry-automerge.yml`)
 
 The template ships [`template/.github/workflows/perry-automerge.yml`](template/.github/workflows/perry-automerge.yml), which uses `pull_request` (never `pull_request_target`) and merges cloud sync PRs only when every changed entry is a newly added `blob` (`100644`) under `vault/events/**/*.enc` (including `watcher` and `watcher_state`), `vault/transcripts/**/*.enc`, or initial bootstrap (`vault/manifest.json`, `vault/keycheck.enc`).
 
-**Existing `my-perry` repos:** open one manual PR to update `.github/workflows/perry-automerge.yml` and add `watcher|watcher_state` to `EVENT_RE` so watcher sync PRs auto-merge cleanly.
+**Existing `my-perry` repos:** run the one-time `perry self-update` migration command above to add `watcher|watcher_state` to `EVENT_RE` in `.github/workflows/perry-automerge.yml` and install `.github/workflows/perry-update.yml` automatically.
 
 To create a hard barrier preventing a same-repo PR from modifying the workflow or agent instructions, **enable GitHub Branch Protection or a Repository Ruleset + `CODEOWNERS`** requiring human review for:
 

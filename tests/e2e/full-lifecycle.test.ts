@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import {
+  chmod,
   copyFile,
+  cp,
   lstat,
   mkdir,
   mkdtemp,
@@ -15,7 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { TrustManager } from "../../src/core/trust.js";
 import { hashWatcherItemKey } from "../../src/core/watchers.js";
@@ -1752,6 +1754,286 @@ describe("full E2E lifecycle", () => {
     }
   });
 
+  it("runs full self-update E2E lifecycle via isolated vendored bundle with zero node_modules and zero PERRY_VAULT_KEY", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "perry-self-update-e2e-"));
+    try {
+      const fakeHome = path.join(tmpRoot, "home");
+      const templateStage = path.join(tmpRoot, "template-stage");
+      const bareTemplateRepo = path.join(tmpRoot, "template-origin.git");
+      const myPerry = path.join(tmpRoot, "my-perry");
+      const templateDir = path.join(REPO_ROOT, "template");
+
+      await mkdir(fakeHome, { recursive: true, mode: 0o700 });
+      await mkdir(path.join(fakeHome, ".runtime"), { recursive: true, mode: 0o700 });
+      await mkdir(path.join(fakeHome, ".localappdata"), { recursive: true, mode: 0o700 });
+
+      const envNoKey = makeIsolatedEnv(fakeHome);
+      assert.equal("PERRY_VAULT_KEY" in envNoKey, false);
+      assert.equal(envNoKey.PERRY_VAULT_KEY, undefined);
+
+      // Build a real bare git repo directly from the repo's template/ directory.
+      await cp(templateDir, templateStage, { recursive: true });
+      await runGit(tmpRoot, ["init", "--bare", "--initial-branch=main", bareTemplateRepo], envNoKey);
+      await runGit(templateStage, ["init", "--initial-branch=main"], envNoKey);
+      await configureGitIdentity(templateStage, envNoKey);
+      await runGit(templateStage, ["add", "-A"], envNoKey);
+      await runGit(templateStage, ["commit", "-m", "chore: seed template"], envNoKey);
+      await runGit(templateStage, ["push", bareTemplateRepo, "main"], envNoKey);
+      const bareTemplateUrl = pathToFileURL(bareTemplateRepo).href;
+
+      const templateBundleBytes = await readFile(BUNDLE_PATH);
+      const templateVersionText = await readFile(
+        path.join(templateDir, ".perry", "version.json"),
+        "utf8"
+      );
+      const templateVersion = JSON.parse(templateVersionText) as { version: string };
+      const templateAgentsText = await readFile(path.join(templateDir, "AGENTS.md"), "utf8");
+      const templateClaudeText = await readFile(path.join(templateDir, "CLAUDE.md"), "utf8");
+      const templateAutomergeText = await readFile(
+        path.join(templateDir, ".github", "workflows", "perry-automerge.yml"),
+        "utf8"
+      );
+      const templateUpdateWfText = await readFile(
+        path.join(templateDir, ".github", "workflows", "perry-update.yml"),
+        "utf8"
+      );
+      const templateWatchersSkillText = await readFile(
+        path.join(templateDir, ".agents", "skills", "perry-watchers", "SKILL.md"),
+        "utf8"
+      );
+
+      // Simulate an older my-perry workspace with zero node_modules.
+      const isolatedBundle = path.join(myPerry, ".perry", "bin", "perry.mjs");
+      await mkdir(path.dirname(isolatedBundle), { recursive: true });
+      await writeFile(
+        isolatedBundle,
+        Buffer.concat([templateBundleBytes, Buffer.from("\n// old-perry-bundle-marker\n", "utf8")])
+      );
+      if (process.platform !== "win32") {
+        await chmod(isolatedBundle, 0o644);
+      }
+      await writeFile(
+        path.join(myPerry, ".perry", "version.json"),
+        JSON.stringify({ name: "perry-agent", version: "0.0.9", schema_ver: 1 }, null, 2) + "\n",
+        "utf8"
+      );
+
+      // Seed opaque encrypted vault files that self-update must never touch.
+      const vaultManifestPath = path.join(myPerry, "vault", "manifest.json");
+      const vaultKeycheckPath = path.join(myPerry, "vault", "keycheck.enc");
+      const vaultEventPath = path.join(
+        myPerry,
+        "vault",
+        "events",
+        "memory",
+        "12345678-1234-4123-8123-1234567890ab",
+        "1734825600000-0a1b2c3d.enc"
+      );
+      const vaultManifestBytes = Buffer.from('{"version":1,"opaque":"seed"}\n', "utf8");
+      const vaultKeycheckBytes = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00, 0x11, 0x22, 0x33]);
+      const vaultEventBytes = Buffer.from([0x99, 0x01, 0x7f, 0xfe, 0x42, 0xaa, 0xbb, 0xcc]);
+      await mkdir(path.dirname(vaultEventPath), { recursive: true });
+      await writeFile(vaultManifestPath, vaultManifestBytes);
+      await writeFile(vaultKeycheckPath, vaultKeycheckBytes);
+      await writeFile(vaultEventPath, vaultEventBytes);
+
+      // Seed AGENTS.md and CLAUDE.md with custom notes above & below fenced markers.
+      const agentsTopNote = "# Personal Workspace Notes (Top)\nKeep dentist reminder on Fridays.\n\n";
+      const agentsBottomNote = "\n\n## Personal Workspace Notes (Bottom)\nCustom footer stays intact.\n";
+      const claudeTopNote = "# Claude Personal Preamble\nPrefer crisp summaries.\n\n";
+      const claudeBottomNote = "\n\n## Claude Personal Postscript\nDo not erase this section.\n";
+      const oldFencedBlock =
+        "<!-- PERRY-AGENT:START -->\n# Legacy Perry Rules\nOLD_RULE_MARKER_TO_REPLACE\n<!-- PERRY-AGENT:END -->";
+      await writeFile(
+        path.join(myPerry, "AGENTS.md"),
+        `${agentsTopNote}${oldFencedBlock}${agentsBottomNote}`,
+        "utf8"
+      );
+      await writeFile(
+        path.join(myPerry, "CLAUDE.md"),
+        `${claudeTopNote}${oldFencedBlock}${claudeBottomNote}`,
+        "utf8"
+      );
+
+      // Seed a custom non-perry skill plus a stale removed perry-obsolete skill across all 3 roots.
+      const customSkillPath = path.join(myPerry, ".agents", "skills", "my-custom-skill", "SKILL.md");
+      const customSkillBytes = Buffer.from("# My Custom Skill\nUser-authored content.\n", "utf8");
+      await mkdir(path.dirname(customSkillPath), { recursive: true });
+      await writeFile(customSkillPath, customSkillBytes);
+
+      for (const rootRel of [".agents/skills", ".claude/skills", ".codex/skills"]) {
+        const obsoleteFile = path.join(myPerry, rootRel, "perry-obsolete", "SKILL.md");
+        await mkdir(path.dirname(obsoleteFile), { recursive: true });
+        await writeFile(obsoleteFile, "# Obsolete Skill\nShould be removed.\n", "utf8");
+      }
+
+      // Seed preserved workspace root files.
+      const mcpJsonPath = path.join(myPerry, ".mcp.json");
+      const gitignorePath = path.join(myPerry, ".gitignore");
+      const readmePath = path.join(myPerry, "README.md");
+      const mcpJsonBytes = Buffer.from('{"mcpServers":{"custom":{"command":"echo"}}}\n', "utf8");
+      const gitignoreBytes = Buffer.from(".env\nnode_modules/\n", "utf8");
+      const readmeBytes = Buffer.from("# My Private Perry Workspace\nCustom README.\n", "utf8");
+      await writeFile(mcpJsonPath, mcpJsonBytes);
+      await writeFile(gitignorePath, gitignoreBytes);
+      await writeFile(readmePath, readmeBytes);
+
+      // Seed an older perry-automerge.yml missing watcher|watcher_state, no perry-update.yml, plus custom-ci.yml.
+      const automergePath = path.join(myPerry, ".github", "workflows", "perry-automerge.yml");
+      const updateWfPath = path.join(myPerry, ".github", "workflows", "perry-update.yml");
+      const customCiPath = path.join(myPerry, ".github", "workflows", "custom-ci.yml");
+      const oldAutomergeText = templateAutomergeText.replace("|watcher|watcher_state", "");
+      assert.notEqual(oldAutomergeText, templateAutomergeText);
+      assert.equal(oldAutomergeText.includes("watcher|watcher_state"), false);
+      const customCiBytes = Buffer.from("name: Custom CI\non: [push]\njobs: {}\n", "utf8");
+      await mkdir(path.dirname(automergePath), { recursive: true });
+      await writeFile(automergePath, oldAutomergeText, "utf8");
+      await writeFile(customCiPath, customCiBytes);
+
+      assert.equal(await pathExists(path.join(myPerry, "node_modules")), false);
+      assert.equal(await pathExists(updateWfPath), false);
+
+      // 1. Run self-update with --skip-workflows and zero PERRY_VAULT_KEY.
+      const run1Res = await runNodeCli(
+        isolatedBundle,
+        ["self-update", "--source", bareTemplateUrl, "--skip-workflows", "--json"],
+        { cwd: myPerry, env: envNoKey }
+      );
+      const run1 = JSON.parse(run1Res.stdout) as {
+        source: string;
+        ref: string;
+        dryRun: boolean;
+        skipWorkflows: boolean;
+        fromVersion: string | null;
+        toVersion: string;
+        changed: boolean;
+        updated: string[];
+        removed: string[];
+        skippedWorkflows: string[];
+      };
+      assert.equal(run1.source, bareTemplateUrl);
+      assert.equal(run1.ref, "main");
+      assert.equal(run1.dryRun, false);
+      assert.equal(run1.skipWorkflows, true);
+      assert.equal(run1.fromVersion, "0.0.9");
+      assert.equal(run1.toVersion, templateVersion.version);
+      assert.equal(run1.changed, true);
+      assert.deepEqual(run1.skippedWorkflows, ["perry-automerge.yml", "perry-update.yml"]);
+      assert.deepEqual(run1.removed, [
+        ".agents/skills/perry-obsolete",
+        ".claude/skills/perry-obsolete",
+        ".codex/skills/perry-obsolete",
+      ]);
+      for (const expectedPath of [
+        ".perry/bin/perry.mjs",
+        ".perry/version.json",
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".agents/skills/perry-watchers/SKILL.md",
+        ".claude/skills/perry-watchers/SKILL.md",
+        ".codex/skills/perry-watchers/SKILL.md",
+      ]) {
+        assert.ok(run1.updated.includes(expectedPath), `Expected updated to include ${expectedPath}`);
+      }
+
+      // Workflows left untouched on --skip-workflows.
+      assert.equal(await readFile(automergePath, "utf8"), oldAutomergeText);
+      assert.equal(await pathExists(updateWfPath), false);
+
+      // Bundle updated byte-for-byte with 0o755 on POSIX.
+      assert.equal((await readFile(isolatedBundle)).equals(templateBundleBytes), true);
+      if (process.platform !== "win32") {
+        assert.equal((await stat(isolatedBundle)).mode & 0o777, 0o755);
+      }
+
+      // Fenced rule files updated while preserving custom notes byte-identical.
+      const expectedMergedAgents = `${agentsTopNote}${templateAgentsText.trim()}${agentsBottomNote}`;
+      const expectedMergedClaude = `${claudeTopNote}${templateClaudeText.trim()}${claudeBottomNote}`;
+      const actualAgents = await readFile(path.join(myPerry, "AGENTS.md"), "utf8");
+      const actualClaude = await readFile(path.join(myPerry, "CLAUDE.md"), "utf8");
+      assert.equal(actualAgents, expectedMergedAgents);
+      assert.equal(actualClaude, expectedMergedClaude);
+      assert.equal(actualAgents.includes("OLD_RULE_MARKER_TO_REPLACE"), false);
+      assert.equal(actualClaude.includes("OLD_RULE_MARKER_TO_REPLACE"), false);
+
+      // perry-watchers installed and perry-obsolete removed across all 3 skill roots.
+      for (const rootRel of [".agents/skills", ".claude/skills", ".codex/skills"]) {
+        assert.equal(
+          await pathExists(path.join(myPerry, rootRel, "perry-obsolete")),
+          false
+        );
+        assert.equal(
+          await readFile(path.join(myPerry, rootRel, "perry-watchers", "SKILL.md"), "utf8"),
+          templateWatchersSkillText
+        );
+      }
+
+      // 2. Run self-update without --skip-workflows: updates workflows, preserves everything else.
+      const run2Res = await runNodeCli(
+        isolatedBundle,
+        ["self-update", "--source", bareTemplateUrl, "--json"],
+        { cwd: myPerry, env: envNoKey }
+      );
+      const run2 = JSON.parse(run2Res.stdout) as {
+        skipWorkflows: boolean;
+        changed: boolean;
+        updated: string[];
+        removed: string[];
+        skippedWorkflows: string[];
+      };
+      assert.equal(run2.skipWorkflows, false);
+      assert.equal(run2.changed, true);
+      assert.deepEqual(run2.updated, [
+        ".github/workflows/perry-automerge.yml",
+        ".github/workflows/perry-update.yml",
+      ]);
+      assert.deepEqual(run2.removed, []);
+      assert.deepEqual(run2.skippedWorkflows, []);
+
+      const updatedAutomerge = await readFile(automergePath, "utf8");
+      assert.equal(updatedAutomerge, templateAutomergeText);
+      assert.ok(updatedAutomerge.includes("watcher|watcher_state"));
+      assert.equal(await readFile(updateWfPath, "utf8"), templateUpdateWfText);
+
+      // Preserved files remain byte-identical.
+      assert.equal((await readFile(customCiPath)).equals(customCiBytes), true);
+      assert.equal((await readFile(vaultManifestPath)).equals(vaultManifestBytes), true);
+      assert.equal((await readFile(vaultKeycheckPath)).equals(vaultKeycheckBytes), true);
+      assert.equal((await readFile(vaultEventPath)).equals(vaultEventBytes), true);
+      assert.equal((await readFile(customSkillPath)).equals(customSkillBytes), true);
+      assert.equal((await readFile(mcpJsonPath)).equals(mcpJsonBytes), true);
+      assert.equal((await readFile(gitignorePath)).equals(gitignoreBytes), true);
+      assert.equal((await readFile(readmePath)).equals(readmeBytes), true);
+      assert.equal(await readFile(path.join(myPerry, "AGENTS.md"), "utf8"), expectedMergedAgents);
+      assert.equal(await readFile(path.join(myPerry, "CLAUDE.md"), "utf8"), expectedMergedClaude);
+      assert.equal(await pathExists(path.join(myPerry, "node_modules")), false);
+
+      // 3. Third run is a clean idempotent no-op.
+      const run3Res = await runNodeCli(
+        isolatedBundle,
+        ["self-update", "--source", bareTemplateUrl, "--json"],
+        { cwd: myPerry, env: envNoKey }
+      );
+      const run3 = JSON.parse(run3Res.stdout) as {
+        fromVersion: string | null;
+        toVersion: string;
+        changed: boolean;
+        updated: string[];
+        removed: string[];
+        skippedWorkflows: string[];
+      };
+      assert.equal(run3.fromVersion, templateVersion.version);
+      assert.equal(run3.toVersion, templateVersion.version);
+      assert.equal(run3.changed, false);
+      assert.deepEqual(run3.updated, []);
+      assert.deepEqual(run3.removed, []);
+      assert.deepEqual(run3.skippedWorkflows, []);
+      assert.equal("PERRY_VAULT_KEY" in envNoKey, false);
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it("ships complete bilingual EN/RU docs with valid cross-links and relative links", async () => {
     for (const rel of DOC_FILES) {
       const fullPath = path.join(REPO_ROOT, rel);
@@ -1807,6 +2089,8 @@ describe("full E2E lifecycle", () => {
         "brew install perry-agent",
         "CODEOWNERS",
         "perry-automerge.yml",
+        "perry-update.yml",
+        "perry self-update",
         "perry upgrade",
         "perry uninstall",
         "perry sync",

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
@@ -12,6 +12,7 @@ import { stat } from "node:fs/promises";
 import {
   SAFE_READ_ONLY_PERRY_TOOLS,
   buildHeadlessAllowlist,
+  createCliHeadlessInvoker,
   extractRecentSentTimestampsMs,
   extractRecentWatcherNotificationTimestampsMs,
   flushDeferredWatcherAlerts,
@@ -1429,4 +1430,140 @@ test("runRitual('reminders') covers skipped_empty reason enrichment, !notifyResu
     assert.equal(runs[0].data.status, "completed");
     assert.equal((await manager.get(w.id)).state.deferred_alerts.length, 1);
   });
+});
+
+test("createCliHeadlessInvoker handles claude MCP config lifecycle, codex sandbox args, and runRitual fallback", async () => {
+  const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "perry-invoker-ws-"));
+  try {
+    // 1. Claude: maps SAFE_READ_ONLY_PERRY_TOOLS, keeps external tools, creates 0600 temp config, cleans up
+    let capturedFile = "";
+    let capturedArgs: string[] = [];
+    let capturedMcpPath = "";
+    let capturedMcpContent = "";
+    let capturedMcpMode = 0;
+
+    const claudeInvoker = createCliHeadlessInvoker({
+      workspaceDir,
+      execImpl: async (file, args, opts) => {
+        capturedFile = file;
+        capturedArgs = args;
+        assert.equal(opts.timeout, 60_000);
+        assert.equal(opts.maxBuffer, 2 * 1024 * 1024);
+        assert.equal(opts.windowsHide, true);
+        const cfgIdx = args.indexOf("--mcp-config");
+        assert.ok(cfgIdx !== -1);
+        capturedMcpPath = args[cfgIdx + 1];
+        const st = await stat(capturedMcpPath);
+        if (process.platform !== "win32") {
+          capturedMcpMode = st.mode & 0o777;
+        }
+        capturedMcpContent = await readFile(capturedMcpPath, "utf8");
+        return { stdout: "  Claude summary ready  \n", stderr: "" };
+      },
+    });
+
+    const claudeAllowlist = [...SAFE_READ_ONLY_PERRY_TOOLS, "calendar_list_events"];
+    const claudeOut = await claudeInvoker({
+      ritual: "morning",
+      prompt: "Morning ritual prompt",
+      allowlist: claudeAllowlist,
+      activeEngine: "claude",
+      localDate: "2026-12-25",
+    });
+    assert.equal(claudeOut, "Claude summary ready");
+    assert.equal(capturedFile, "claude");
+    assert.equal(capturedArgs[0], "-p");
+    assert.equal(capturedArgs[1], "Morning ritual prompt");
+    assert.equal(capturedArgs[2], "--mcp-config");
+    assert.equal(capturedArgs[3], capturedMcpPath);
+    assert.equal(capturedArgs[4], "--allowedTools");
+    const allowedTokens = capturedArgs[5].split(",");
+    for (const tool of SAFE_READ_ONLY_PERRY_TOOLS) {
+      assert.ok(allowedTokens.includes(`mcp__perry-agent__${tool}`), tool);
+      assert.equal(allowedTokens.includes(tool), false, tool);
+    }
+    assert.ok(allowedTokens.includes("calendar_list_events"));
+    assert.equal(capturedArgs[6], "--output-format");
+    assert.equal(capturedArgs[7], "text");
+
+    if (process.platform !== "win32") {
+      assert.equal(capturedMcpMode, 0o600);
+    }
+    const mcpJson = JSON.parse(capturedMcpContent) as {
+      mcpServers: Record<string, { command: string; args: string[] }>;
+    };
+    assert.deepEqual(mcpJson.mcpServers["perry-agent"], {
+      command: "perry",
+      args: ["mcp", "--read-only", "--workspace", path.resolve(workspaceDir)],
+    });
+    // Temp dir must be deleted after completion
+    await assert.rejects(() => stat(path.dirname(capturedMcpPath)));
+
+    // 2. Claude cleans up temp dir even on exec error
+    let errorTmpPath = "";
+    const failingClaude = createCliHeadlessInvoker({
+      workspaceDir,
+      execImpl: async (_file, args) => {
+        errorTmpPath = args[args.indexOf("--mcp-config") + 1];
+        throw new Error("claude exited 1");
+      },
+    });
+    await assert.rejects(
+      () =>
+        failingClaude({
+          ritual: "evening",
+          prompt: "Evening prompt",
+          allowlist: [...SAFE_READ_ONLY_PERRY_TOOLS],
+          activeEngine: "claude",
+          localDate: "2026-12-25",
+        }),
+      /claude exited 1/
+    );
+    await assert.rejects(() => stat(path.dirname(errorTmpPath)));
+
+    // 3. Codex: passes ["exec", "--sandbox", "read-only", prompt]
+    let codexFile = "";
+    let codexArgs: string[] = [];
+    let codexPromptSeen = "";
+    const codexInvoker = createCliHeadlessInvoker({
+      workspaceDir,
+      execImpl: async (file, args) => {
+        codexFile = file;
+        codexArgs = args;
+        return { stdout: "Codex summary ready\n", stderr: "" };
+      },
+    });
+    const codexOut = await codexInvoker({
+      ritual: "weekly",
+      prompt: "Weekly prompt",
+      allowlist: [...SAFE_READ_ONLY_PERRY_TOOLS],
+      activeEngine: "codex",
+      localDate: "2026-12-25",
+    });
+    assert.equal(codexOut, "Codex summary ready");
+    assert.equal(codexFile, "codex");
+    assert.deepEqual(codexArgs, ["exec", "--sandbox", "read-only", "Weekly prompt"]);
+
+    // 4. Empty stdout throws so runRitual falls back deterministically
+    await withTempVault(async ({ store, trust }) => {
+      await seedSchedule(store);
+      const emptyInvoker = createCliHeadlessInvoker({
+        workspaceDir,
+        execImpl: async (_file, args) => {
+          codexPromptSeen = args[3];
+          return { stdout: "   \n", stderr: "" };
+        },
+      });
+      const fallbackRes = await runRitual(store, trust, "morning", {
+        now: new Date("2026-12-25T09:00:00Z"),
+        activeEngine: "codex",
+        invokeHeadless: emptyInvoker,
+        notify: async () => ({ sent: true }),
+      });
+      assert.equal(fallbackRes.status, "fallback_sent");
+      assert.match(codexPromptSeen, /codex.*mcp-config|preconfigured/i);
+    });
+  } finally {
+    await rm(workspaceDir, { recursive: true, force: true });
+  }
 });

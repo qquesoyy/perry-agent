@@ -42,6 +42,7 @@ import {
 } from "../portability/transcripts.js";
 import { sendOsNotification } from "../proactive/notifier.js";
 import {
+  createCliHeadlessInvoker,
   extractRecentSentTimestampsMs,
   extractRecentWatcherNotificationTimestampsMs,
   flushDeferredWatcherAlerts,
@@ -80,7 +81,7 @@ import {
   type WatcherUrgency,
 } from "../types.js";
 import { generateMasterKey, parseMasterKey, verifyKeyCheck } from "../vault/crypto.js";
-import { syncWorkspaceRepo } from "../vault/git-sync.js";
+import { commitVaultChanges, isGitWorkTree, syncWorkspaceRepo } from "../vault/git-sync.js";
 import {
   createPlatformKeychain,
   resolveMasterKey,
@@ -723,13 +724,39 @@ async function confirmOnTty(
   }
 }
 
+function shouldAutoCommit(env: NodeJS.ProcessEnv): boolean {
+  return env.PERRY_AUTO_COMMIT !== "0" && env.PERRY_AUTO_COMMIT !== "false";
+}
+
+async function tryAutoCommit(
+  workspaceDir: string,
+  env: NodeJS.ProcessEnv,
+  stderr: Writable,
+  enabled: boolean = shouldAutoCommit(env)
+): Promise<boolean> {
+  if (!enabled) return false;
+  if (!(await isGitWorkTree(workspaceDir))) return false;
+  try {
+    const result = await commitVaultChanges(workspaceDir);
+    return result.committed;
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    const firstLine = redactSecrets(raw).replace(/\s+/g, " ").trim();
+    stderr.write(
+      `Warning: perry auto-commit failed (vault write succeeded): ${firstLine}\n`
+    );
+    return false;
+  }
+}
+
 export async function createWorkspaceEngine(opts?: {
   workspaceDir?: string;
   env?: NodeJS.ProcessEnv;
   socketPath?: string;
   keychain?: KeychainBackend;
   transcriptRoots?: HostTranscriptRoots;
-  autoCommit?: boolean;
+  autoCommit?: boolean | "auto";
+  onWarning?: (msg: string) => void;
 }): Promise<{
   engine: PerryEngine;
   store: VaultStore;
@@ -750,10 +777,12 @@ export async function createWorkspaceEngine(opts?: {
   const store = new VaultStore(path.join(workspaceDir, "vault"), key);
   key.fill(0);
   const trust = new TrustManager(store);
+  const autoCommit = opts?.autoCommit ?? (shouldAutoCommit(env) ? "auto" : false);
 
   const engine = new PerryEngine(store, trust, {
-    autoCommit: opts?.autoCommit,
-    repoDir: opts?.autoCommit ? workspaceDir : undefined,
+    autoCommit,
+    repoDir: autoCommit !== false ? workspaceDir : undefined,
+    onWarning: opts?.onWarning,
     // Defense-in-depth: agent-accessible engine sync MUST NEVER purge source transcripts.
     syncTranscripts: (syncOpts) =>
       syncHostTranscripts(store, {
@@ -1261,8 +1290,14 @@ export async function runCli(
             socketPath: runtime?.socketPath,
             keychain: runtime?.keychain,
             transcriptRoots: runtime?.transcriptRoots,
+            onWarning: (msg) => {
+              stderr.write(`${msg}\n`);
+            },
           });
           const res = await handlePostToolUseHook(payload, ctx.trust);
+          if (res.recorded) {
+            await tryAutoCommit(workspaceDir, env, stderr, shouldAutoCommit(env));
+          }
           emitPostToolUseResult(stdout, platform, res);
         } catch (err) {
           if (platform !== "antigravity") throw err;
@@ -1409,6 +1444,9 @@ export async function runCli(
       socketPath: runtime?.socketPath,
       keychain: runtime?.keychain,
       transcriptRoots: runtime?.transcriptRoots,
+      onWarning: (msg) => {
+        stderr.write(`${msg}\n`);
+      },
     });
     const { engine, store, trust } = ctx;
 
@@ -1448,7 +1486,16 @@ export async function runCli(
       if (engineRaw !== "claude" && engineRaw !== "codex" && engineRaw !== "deterministic") {
         throw new Error(`Invalid engine "${engineRaw}". Expected claude, codex, or deterministic.`);
       }
-      const res = await runRitual(store, trust, ritual, { activeEngine: engineRaw });
+      const res = await runRitual(store, trust, ritual, {
+        activeEngine: engineRaw,
+        invokeHeadless:
+          engineRaw !== "deterministic"
+            ? createCliHeadlessInvoker({ workspaceDir })
+            : undefined,
+      });
+      if (res.status === "sent" || res.status === "fallback_sent") {
+        await tryAutoCommit(workspaceDir, env, stderr, shouldAutoCommit(env));
+      }
       emit("run-ritual", res);
       return 0;
     }
@@ -2344,7 +2391,11 @@ export async function runCli(
         return 0;
       }
       if (sub === "flush_deferred") {
-        emit("watchers", await flushDeferredWatcherAlerts(store, trust));
+        const res = await flushDeferredWatcherAlerts(store, trust);
+        if (res.written) {
+          await tryAutoCommit(workspaceDir, env, stderr, shouldAutoCommit(env));
+        }
+        emit("watchers", res);
         return 0;
       }
       if (sub === "gate") {

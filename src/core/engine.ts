@@ -22,7 +22,8 @@ import type {
   VaultEventEnvelope,
   WatcherSourceKind,
 } from "../types.js";
-import { commitVaultChanges } from "../vault/git-sync.js";
+import { redactUrlAndSecrets } from "../adapters/self-update.js";
+import { commitVaultChanges, isGitWorkTree } from "../vault/git-sync.js";
 import type { VaultStore } from "../vault/store.js";
 import {
   DEFAULT_SCHEDULE_CONFIG,
@@ -164,9 +165,10 @@ export interface NotifyResult {
 }
 
 export interface PerryEngineDeps {
-  autoCommit?: boolean;
+  autoCommit?: boolean | "auto";
   repoDir?: string;
   workspaceDir?: string;
+  onWarning?: (msg: string) => void;
   syncTranscripts?: (opts?: TranscriptSyncOptions) => Promise<TranscriptSyncResult>;
   sendNotification?: (input: NotifyInput) => Promise<NotifyResult>;
 }
@@ -277,8 +279,10 @@ export class PerryEngine {
   private readonly store: VaultStore;
   private readonly trustManager: TrustManager;
   private readonly watcherManager: WatcherManager;
-  private readonly autoCommit: boolean;
+  private readonly autoCommit: boolean | "auto";
   private readonly repoDir?: string;
+  private readonly onWarning?: (msg: string) => void;
+  private isGitRepoPromise?: Promise<boolean>;
   private readonly syncTranscriptsDep?: (
     opts?: TranscriptSyncOptions
   ) => Promise<TranscriptSyncResult>;
@@ -291,14 +295,18 @@ export class PerryEngine {
     this.watcherManager = new WatcherManager(store, trust, {
       workspaceDir: deps?.workspaceDir ?? deps?.repoDir,
     });
-    this.autoCommit = deps?.autoCommit === true;
+    this.autoCommit =
+      deps?.autoCommit === true || deps?.autoCommit === "auto"
+        ? deps.autoCommit
+        : false;
     this.repoDir = deps?.repoDir;
+    this.onWarning = deps?.onWarning;
     if (
-      this.autoCommit &&
+      this.autoCommit !== false &&
       (typeof this.repoDir !== "string" || this.repoDir.trim().length === 0)
     ) {
       throw new Error(
-        "PerryEngine requires a non-empty repoDir when autoCommit is true"
+        `PerryEngine requires a non-empty repoDir when autoCommit is ${String(this.autoCommit)}`
       );
     }
     this.syncTranscriptsDep = deps?.syncTranscripts;
@@ -306,11 +314,31 @@ export class PerryEngine {
   }
 
   private async afterWrite(): Promise<boolean> {
-    if (!this.autoCommit || !this.repoDir) return false;
+    if (this.autoCommit === false || !this.repoDir) return false;
     const repoDir = this.repoDir;
     const next = this.commitChain.then(async () => {
-      const result = await commitVaultChanges(repoDir);
-      return result.committed;
+      if (this.autoCommit === "auto") {
+        if (!this.isGitRepoPromise) {
+          this.isGitRepoPromise = isGitWorkTree(repoDir);
+        }
+        if (!(await this.isGitRepoPromise)) {
+          return false;
+        }
+      }
+      try {
+        const result = await commitVaultChanges(repoDir);
+        return result.committed;
+      } catch (err) {
+        const raw = err instanceof Error ? err.message : String(err);
+        const firstLine = redactUrlAndSecrets(raw).replace(/\s+/g, " ").trim();
+        const warnMsg = `Warning: perry auto-commit failed (vault write succeeded): ${firstLine}`;
+        if (this.onWarning) {
+          this.onWarning(warnMsg);
+        } else {
+          process.stderr.write(`${warnMsg}\n`);
+        }
+        return false;
+      }
     });
     this.commitChain = next.then(
       () => undefined,

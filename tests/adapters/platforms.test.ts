@@ -3627,3 +3627,277 @@ test("perry watchers gate stays silent when closed, wakes mock agentapi when due
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("CLI auto-commits writes with opaque messages, respects PERRY_AUTO_COMMIT=0, skips non-git dirs, and keeps stdout clean", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-cli-autocommit-"));
+  const fakeHome = path.join(root, "home");
+  const mockBin = path.join(root, "mock-bin");
+  const gitWs = path.join(root, "git-ws");
+  const plainWs = path.join(root, "plain-ws");
+  const savedEnv: Record<string, string | undefined> = {};
+  const envKeys = [
+    "PATH",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+  ];
+  for (const k of envKeys) savedEnv[k] = process.env[k];
+
+  try {
+    await mkdir(fakeHome, { recursive: true });
+    await mkdir(mockBin, { recursive: true });
+    await mkdir(gitWs, { recursive: true });
+    await mkdir(plainWs, { recursive: true });
+
+    // Mock OS notifier binaries and failing claude binary so tests stay isolated
+    for (const binName of ["osascript", "notify-send"]) {
+      const binPath = path.join(mockBin, binName);
+      await writeFile(binPath, "#!/bin/sh\nexit 0\n", "utf8");
+      await chmod(binPath, 0o755);
+    }
+    const mockClaude = path.join(mockBin, "claude");
+    await writeFile(mockClaude, "#!/bin/sh\necho 'claude unavailable' >&2\nexit 1\n", "utf8");
+    await chmod(mockClaude, 0o755);
+
+    process.env.PATH = `${mockBin}${path.delimiter}${savedEnv.PATH ?? ""}`;
+    process.env.HOME = fakeHome;
+    process.env.XDG_CONFIG_HOME = path.join(fakeHome, ".config");
+    process.env.GIT_CONFIG_NOSYSTEM = "1";
+    process.env.GIT_CONFIG_GLOBAL = path.join(fakeHome, ".gitconfig");
+    delete process.env.GIT_AUTHOR_NAME;
+    delete process.env.GIT_AUTHOR_EMAIL;
+    delete process.env.GIT_COMMITTER_NAME;
+    delete process.env.GIT_COMMITTER_EMAIL;
+
+    // Initialize git repo WITHOUT setting user.name/user.email
+    await execFileAsync("git", ["init", "-b", "main"], { cwd: gitWs });
+    await execFileAsync("git", ["config", "commit.gpgsign", "false"], { cwd: gitWs });
+
+    const keyStr = generateMasterKey();
+    const keyBuf = parseMasterKey(keyStr);
+    const gitStore = new VaultStore(path.join(gitWs, "vault"), keyBuf);
+    await gitStore.ensureInitialized();
+    const plainStore = new VaultStore(path.join(plainWs, "vault"), parseMasterKey(keyStr));
+    await plainStore.ensureInitialized();
+
+    const gitCount = async (cwd: string): Promise<number> => {
+      try {
+        const { stdout } = await execFileAsync("git", ["rev-list", "--count", "HEAD"], { cwd });
+        return Number(stdout.trim());
+      } catch {
+        return 0;
+      }
+    };
+
+    const run = async (
+      args: string[],
+      opts?: { ws?: string; env?: NodeJS.ProcessEnv; stdin?: string }
+    ) => {
+      const ws = opts?.ws ?? gitWs;
+      const stdoutBuf: string[] = [];
+      const stderrBuf: string[] = [];
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.on("data", (c) => stdoutBuf.push(String(c)));
+      stderr.on("data", (c) => stderrBuf.push(String(c)));
+      const stdin = new PassThrough();
+      stdin.end(opts?.stdin ?? "");
+      const exitCode = await runCli(args, {
+        env: { PERRY_VAULT_KEY: keyStr, ...(opts?.env ?? {}) },
+        cwd: ws,
+        homeDir: fakeHome,
+        stdin,
+        stdout,
+        stderr,
+        isTTY: false,
+      });
+      return { exitCode, stdout: stdoutBuf.join(""), stderr: stderrBuf.join("") };
+    };
+
+    // 1. tasks upsert auto-commits with opaque message even when git author is unset
+    const upsertRes = await run([
+      "tasks",
+      "upsert",
+      "--title",
+      "Secret dentist appointment",
+      "--workspace",
+      gitWs,
+      "--json",
+    ]);
+    assert.equal(upsertRes.exitCode, 0, upsertRes.stderr);
+    assert.equal(await gitCount(gitWs), 1);
+    const { stdout: msg1 } = await execFileAsync("git", ["log", "-1", "--format=%s"], {
+      cwd: gitWs,
+    });
+    assert.match(msg1.trim(), /^perry: sync \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+    assert.equal(msg1.toLowerCase().includes("dentist"), false);
+
+    // 2. PERRY_AUTO_COMMIT=0 suppresses commit on write
+    const noCommitRes = await run(
+      ["tasks", "upsert", "--title", "Skip commit", "--workspace", gitWs, "--json"],
+      { env: { PERRY_AUTO_COMMIT: "0" } }
+    );
+    assert.equal(noCommitRes.exitCode, 0, noCommitRes.stderr);
+    assert.equal(await gitCount(gitWs), 1);
+
+    // 3. Plain non-git workspace writes succeed without error or warning
+    const plainRes = await run([
+      "tasks",
+      "upsert",
+      "--title",
+      "Plain dir task",
+      "--workspace",
+      plainWs,
+      "--json",
+    ]);
+    assert.equal(plainRes.exitCode, 0, plainRes.stderr);
+    assert.equal(plainRes.stderr, "");
+
+    // Disable quiet hours for ritual and flush tests
+    const schedRes = await run([
+      "schedule",
+      "update",
+      "--quiet-hours-start",
+      "00:00",
+      "--quiet-hours-end",
+      "00:00",
+      "--max-notifications-per-hour",
+      "20",
+      "--workspace",
+      gitWs,
+      "--json",
+    ]);
+    assert.equal(schedRes.exitCode, 0, schedRes.stderr);
+    const countAfterSched = await gitCount(gitWs);
+
+    // 4. run-ritual --engine claude falls back via createCliHeadlessInvoker -> fallback_sent -> auto-commits
+    const ritualRes = await run([
+      "run-ritual",
+      "morning",
+      "--engine",
+      "claude",
+      "--workspace",
+      gitWs,
+      "--json",
+    ]);
+    assert.equal(ritualRes.exitCode, 0, ritualRes.stderr);
+    assert.equal(JSON.parse(ritualRes.stdout).status, "fallback_sent");
+    const countAfterRitual = await gitCount(gitWs);
+    assert.equal(countAfterRitual, countAfterSched + 1);
+
+    // Duplicate run-ritual is a no-op -> no extra commit
+    const ritualDup = await run([
+      "run-ritual",
+      "morning",
+      "--engine",
+      "deterministic",
+      "--workspace",
+      gitWs,
+      "--json",
+    ]);
+    assert.equal(ritualDup.exitCode, 0, ritualDup.stderr);
+    assert.equal(JSON.parse(ritualDup.stdout).status, "skipped_duplicate");
+    assert.equal(await gitCount(gitWs), countAfterRitual);
+
+    // 5. watchers flush-deferred auto-commits when written: true and stays clean on empty no-op
+    const emptyFlush = await run([
+      "watchers",
+      "flush-deferred",
+      "--workspace",
+      gitWs,
+      "--json",
+    ]);
+    assert.equal(emptyFlush.exitCode, 0, emptyFlush.stderr);
+    assert.equal(JSON.parse(emptyFlush.stdout).written, false);
+    assert.equal(await gitCount(gitWs), countAfterRitual);
+
+    const trust = new TrustManager(gitStore);
+    const manager = new WatcherManager(gitStore, trust, { workspaceDir: gitWs });
+    const w = await manager.upsert({
+      title: "Flush Watch",
+      source_kind: "email",
+      condition: "Any mail",
+    });
+    await manager.recordCheck({
+      id: w.id,
+      status: "deferred_quiet",
+      deferred_alerts: [
+        { item_key: "flush-1", title: "Mail", summary: "Hello", urgency: "urgent" },
+      ],
+    });
+    const flushed = await run([
+      "watchers",
+      "flush-deferred",
+      "--workspace",
+      gitWs,
+      "--json",
+    ]);
+    assert.equal(flushed.exitCode, 0, flushed.stderr);
+    assert.equal(JSON.parse(flushed.stdout).written, true);
+    const countAfterFlush = await gitCount(gitWs);
+    assert.equal(countAfterFlush, countAfterRitual + 1);
+
+    // 6. hook post-tool-use auto-commits on recorded: true, keeps antigravity stdout strictly "{}\n"
+    const approval = await trust.requestApproval({
+      category: "file_delete",
+      action: "delete_file",
+      preview: "Delete temp.log",
+      platform: "antigravity",
+    });
+    const noopHook = await run(
+      ["hook", "post-tool-use", "--platform", "antigravity", "--workspace", gitWs],
+      { stdin: JSON.stringify({ toolCall: { name: "read_file", args: {} } }) }
+    );
+    assert.equal(noopHook.exitCode, 0, noopHook.stderr);
+    assert.equal(noopHook.stdout, "{}\n");
+    assert.equal(await gitCount(gitWs), countAfterFlush);
+
+    const recordedHook = await run(
+      ["hook", "post-tool-use", "--platform", "antigravity", "--workspace", gitWs],
+      {
+        stdin: JSON.stringify({
+          toolCall: { name: "delete_file", args: {} },
+          approval_id: approval.approval_id,
+        }),
+      }
+    );
+    assert.equal(recordedHook.exitCode, 0, recordedHook.stderr);
+    assert.equal(recordedHook.stdout, "{}\n");
+    const countAfterHook = await gitCount(gitWs);
+    assert.equal(countAfterHook, countAfterFlush + 1);
+
+    // 7. index.lock during antigravity post-tool-use warns on stderr, keeps stdout strictly "{}\n", exits 0
+    const approval2 = await trust.requestApproval({
+      category: "file_delete",
+      action: "delete_file",
+      preview: "Delete locked.log",
+      platform: "antigravity",
+    });
+    await writeFile(path.join(gitWs, ".git", "index.lock"), "locked\n", "utf8");
+    const lockedHook = await run(
+      ["hook", "post-tool-use", "--platform", "antigravity", "--workspace", gitWs],
+      {
+        stdin: JSON.stringify({
+          toolCall: { name: "delete_file", args: {} },
+          approval_id: approval2.approval_id,
+        }),
+      }
+    );
+    assert.equal(lockedHook.exitCode, 0);
+    assert.equal(lockedHook.stdout, "{}\n");
+    assert.match(lockedHook.stderr, /auto-commit|index\.lock/i);
+    assert.equal(lockedHook.stderr.includes(keyStr), false);
+    assert.equal(await gitCount(gitWs), countAfterHook);
+  } finally {
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});

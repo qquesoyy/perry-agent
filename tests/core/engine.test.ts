@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -1360,4 +1360,107 @@ test("buildSessionBriefing filters recent_life_logs by 7-day window independentl
       [sameDayNewer.id, sameDayOlder.id]
     );
   });
+});
+
+test("afterWrite is best-effort on index.lock and autoCommit='auto' skips non-git dirs and read-only calls", async () => {
+  const gitDir = await mkdtemp(path.join(os.tmpdir(), "perry-best-effort-git-"));
+  const plainDir = await mkdtemp(path.join(os.tmpdir(), "perry-auto-plain-"));
+  const secretToken = generateMasterKey();
+  try {
+    // 1. index.lock blocks commit -> write still persists, redacted warning logged, never throws
+    await execFileAsync("git", ["init", "-b", "main"], { cwd: gitDir });
+    await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: gitDir });
+    await execFileAsync("git", ["config", "user.name", "Test User"], { cwd: gitDir });
+
+    const lockPath = path.join(gitDir, ".git", "index.lock");
+    await writeFile(lockPath, "locked\n", "utf8");
+
+    const warnings: string[] = [];
+    const store = new VaultStore(path.join(gitDir, "vault"), parseMasterKey(secretToken));
+    const trust = new TrustManager(store);
+    const engine = new PerryEngine(store, trust, {
+      autoCommit: "auto",
+      repoDir: gitDir,
+      onWarning: (msg) => warnings.push(msg),
+    });
+
+    const savedTask = await engine.tasks.upsert({ title: "Must persist despite index.lock" });
+    assert.equal(savedTask.data.title, "Must persist despite index.lock");
+    assert.equal((await engine.tasks.list()).length, 1);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /auto-commit|index\.lock/i);
+    assert.equal(warnings[0].includes(secretToken), false);
+
+    // Removing index.lock allows subsequent watcher write to commit cleanly
+    await rm(lockPath);
+    const watcher = await engine.watchers.upsert({
+      title: "Recovered",
+      source_kind: "tasks",
+      condition: "Any overdue task",
+    });
+    const checked = await engine.watchers.record_check({
+      id: watcher.id,
+      status: "deferred_quiet",
+      deferred_alerts: [{ item_key: "k1", title: "A", summary: "B" }],
+    });
+    assert.equal(checked.written, true);
+    assert.equal(checked.committed, true);
+
+    const { stdout: logMsg } = await execFileAsync(
+      "git",
+      ["log", "-1", "--format=%s"],
+      { cwd: gitDir }
+    );
+    assert.match(logMsg.trim(), /^perry: sync \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+
+    // 2. autoCommit: "auto" rejects missing/blank repoDir
+    assert.throws(() => new PerryEngine(store, trust, { autoCommit: "auto" }));
+    assert.throws(
+      () => new PerryEngine(store, trust, { autoCommit: "auto", repoDir: "   " })
+    );
+
+    // 3. autoCommit: "auto" skips git completely in non-git dir and on read-only calls
+    const origPath = process.env.PATH;
+    const plainStore = new VaultStore(path.join(plainDir, "vault"), parseMasterKey(secretToken));
+    const plainTrust = new TrustManager(plainStore);
+    const plainWarnings: string[] = [];
+    const plainEngine = new PerryEngine(plainStore, plainTrust, {
+      autoCommit: "auto",
+      repoDir: plainDir,
+      onWarning: (msg) => plainWarnings.push(msg),
+    });
+
+    process.env.PATH = "";
+    try {
+      // Read-only briefing must NOT touch git even when PATH is empty
+      const briefing = await plainEngine.sessionBriefing();
+      assert.equal(briefing.assistant_name, "Perry");
+      assert.equal(plainWarnings.length, 0);
+    } finally {
+      process.env.PATH = origPath;
+    }
+
+    // Write in plain dir silently skips commit without warning
+    await plainEngine.tasks.upsert({ title: "No git repo here" });
+    assert.equal((await plainEngine.tasks.list()).length, 1);
+    assert.equal(plainWarnings.length, 0);
+
+    // 4. Read-only calls in a git repo also skip git even with PATH=""
+    const roEngine = new PerryEngine(store, trust, {
+      autoCommit: "auto",
+      repoDir: gitDir,
+      onWarning: (msg) => warnings.push(msg),
+    });
+    process.env.PATH = "";
+    try {
+      const briefing = await roEngine.sessionBriefing();
+      assert.ok(briefing);
+      assert.equal(warnings.length, 1);
+    } finally {
+      process.env.PATH = origPath;
+    }
+  } finally {
+    await rm(gitDir, { recursive: true, force: true });
+    await rm(plainDir, { recursive: true, force: true });
+  }
 });

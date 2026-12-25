@@ -9,6 +9,7 @@ import { generateMasterKey } from "../../src/vault/crypto.js";
 import {
   assertNoSecretLeaks,
   commitVaultChanges,
+  isGitWorkTree,
   syncWorkspaceRepo,
 } from "../../src/vault/git-sync.js";
 
@@ -413,5 +414,113 @@ test("syncWorkspaceRepo aborts rebase on pull conflict so repo is not left mid-r
     await assert.rejects(() => access(rebaseApply));
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("isGitWorkTree returns true for a git repo and false for a plain temp dir", async () => {
+  const repoDir = await initTempRepo("perry-git-worktree-yes-");
+  const plainDir = await mkdtemp(path.join(os.tmpdir(), "perry-git-worktree-no-"));
+  try {
+    assert.equal(await isGitWorkTree(repoDir), true);
+    assert.equal(await isGitWorkTree(plainDir), false);
+    assert.equal(await isGitWorkTree(path.join(plainDir, "missing")), false);
+  } finally {
+    await rm(repoDir, { recursive: true, force: true });
+    await rm(plainDir, { recursive: true, force: true });
+  }
+});
+
+test("commitVaultChanges falls back to Perry author only for missing user.name/user.email", async () => {
+  const fakeHome = await mkdtemp(path.join(os.tmpdir(), "perry-git-empty-home-"));
+  const repoUnset = await mkdtemp(path.join(os.tmpdir(), "perry-git-no-author-"));
+  const repoPartial = await mkdtemp(path.join(os.tmpdir(), "perry-git-partial-author-"));
+  const repoConfigured = await initTempRepo("perry-git-set-author-");
+
+  const savedEnv: Record<string, string | undefined> = {};
+  const envKeys = [
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+  ];
+  for (const key of envKeys) {
+    savedEnv[key] = process.env[key];
+  }
+
+  try {
+    process.env.HOME = fakeHome;
+    process.env.XDG_CONFIG_HOME = path.join(fakeHome, ".config");
+    process.env.GIT_CONFIG_NOSYSTEM = "1";
+    process.env.GIT_CONFIG_GLOBAL = path.join(fakeHome, ".gitconfig");
+    delete process.env.GIT_AUTHOR_NAME;
+    delete process.env.GIT_AUTHOR_EMAIL;
+    delete process.env.GIT_COMMITTER_NAME;
+    delete process.env.GIT_COMMITTER_EMAIL;
+
+    // 1. Both user.name and user.email unset -> uses Perry <perry@local>
+    await git(repoUnset, ["init", "-b", "main"]);
+    await git(repoUnset, ["config", "commit.gpgsign", "false"]);
+    await writeVaultEvent(
+      repoUnset,
+      "task",
+      "uuid-a",
+      "1700000000-aaaa0001.enc",
+      Buffer.from("unset")
+    );
+    const resUnset = await commitVaultChanges(repoUnset, new Date("2026-12-25T10:00:00Z"));
+    assert.equal(resUnset.committed, true);
+    assert.equal(await git(repoUnset, ["log", "-1", "--format=%an <%ae>"]), "Perry <perry@local>");
+
+    // 2. Only user.name configured -> preserves user.name, falls back email to perry@local
+    await git(repoPartial, ["init", "-b", "main"]);
+    await git(repoPartial, ["config", "user.name", "Custom User"]);
+    await git(repoPartial, ["config", "commit.gpgsign", "false"]);
+    await writeVaultEvent(
+      repoPartial,
+      "task",
+      "uuid-b",
+      "1700000000-bbbb0001.enc",
+      Buffer.from("partial")
+    );
+    const resPartial = await commitVaultChanges(repoPartial, new Date("2026-12-25T10:01:00Z"));
+    assert.equal(resPartial.committed, true);
+    assert.equal(
+      await git(repoPartial, ["log", "-1", "--format=%an <%ae>"]),
+      "Custom User <perry@local>"
+    );
+
+    // 3. Both configured -> preserves configured author verbatim
+    await writeVaultEvent(
+      repoConfigured,
+      "task",
+      "uuid-c",
+      "1700000000-cccc0001.enc",
+      Buffer.from("configured")
+    );
+    const resConfigured = await commitVaultChanges(
+      repoConfigured,
+      new Date("2026-12-25T10:02:00Z")
+    );
+    assert.equal(resConfigured.committed, true);
+    assert.equal(
+      await git(repoConfigured, ["log", "-1", "--format=%an <%ae>"]),
+      "Perry Test <test@example.invalid>"
+    );
+  } finally {
+    for (const key of envKeys) {
+      if (savedEnv[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = savedEnv[key];
+      }
+    }
+    await rm(fakeHome, { recursive: true, force: true });
+    await rm(repoUnset, { recursive: true, force: true });
+    await rm(repoPartial, { recursive: true, force: true });
+    await rm(repoConfigured, { recursive: true, force: true });
   }
 });

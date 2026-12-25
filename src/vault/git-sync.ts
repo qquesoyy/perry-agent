@@ -7,7 +7,11 @@ const COMMIT_MESSAGE_REGEX = /^perry: sync \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$
 const MAX_BLOB_BUFFER = 50 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 30_000;
 
-function execGitBuffer(repoDir: string, args: string[]): Promise<Buffer> {
+function execGitBuffer(
+  repoDir: string,
+  args: string[],
+  timeoutMs: number = GIT_TIMEOUT_MS
+): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     execFile(
       "git",
@@ -17,13 +21,14 @@ function execGitBuffer(repoDir: string, args: string[]): Promise<Buffer> {
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
         encoding: "buffer",
         maxBuffer: MAX_BLOB_BUFFER,
-        timeout: GIT_TIMEOUT_MS,
+        timeout: timeoutMs,
         windowsHide: true,
       },
       (err, stdout, stderr) => {
         if (err) {
+          const cmdLabel = args[0] === "-c" ? "commit" : args[0];
           const detail = stderr ? stderr.toString("utf8").trim() : err.message;
-          reject(new Error(`git ${args[0]} failed: ${detail}`));
+          reject(new Error(`git ${cmdLabel} failed: ${detail}`));
           return;
         }
         resolve(stdout);
@@ -32,9 +37,35 @@ function execGitBuffer(repoDir: string, args: string[]): Promise<Buffer> {
   });
 }
 
-async function execGitText(repoDir: string, args: string[]): Promise<string> {
-  const buf = await execGitBuffer(repoDir, args);
+async function execGitText(
+  repoDir: string,
+  args: string[],
+  timeoutMs?: number
+): Promise<string> {
+  const buf = await execGitBuffer(repoDir, args, timeoutMs);
   return buf.toString("utf8");
+}
+
+export async function isGitWorkTree(dir: string): Promise<boolean> {
+  try {
+    const out = await execGitText(
+      dir,
+      ["rev-parse", "--is-inside-work-tree"],
+      3000
+    );
+    return out.trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
+async function hasGitConfigValue(repoDir: string, key: string): Promise<boolean> {
+  try {
+    const out = await execGitText(repoDir, ["config", "--get", key], 3000);
+    return out.trim().length > 0;
+  } catch {
+    return false;
+  }
 }
 
 function isForbiddenFilename(filePath: string): boolean {
@@ -117,7 +148,15 @@ export async function commitVaultChanges(
     throw new Error("Generated commit message failed opaque format check");
   }
 
-  await execGitBuffer(repoDir, ["commit", "-m", message, "--", "vault/"]);
+  const [hasUserName, hasUserEmail] = await Promise.all([
+    hasGitConfigValue(repoDir, "user.name"),
+    hasGitConfigValue(repoDir, "user.email"),
+  ]);
+  const commitArgs: string[] = [];
+  if (!hasUserName) commitArgs.push("-c", "user.name=Perry");
+  if (!hasUserEmail) commitArgs.push("-c", "user.email=perry@local");
+  commitArgs.push("commit", "-m", message, "--", "vault/");
+  await execGitBuffer(repoDir, commitArgs);
   const sha = (await execGitText(repoDir, ["rev-parse", "HEAD"])).trim();
   return { committed: true, message, sha };
 }

@@ -1,5 +1,6 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, open, unlink } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, open, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -48,6 +49,9 @@ const VALID_RITUAL_TYPES = new Set<RitualType>([
 ]);
 
 const ONE_HOUR_MS = 60 * 60 * 1000;
+const HEADLESS_TIMEOUT_MS = 60_000;
+const HEADLESS_MAX_BUFFER = 2 * 1024 * 1024;
+const SAFE_READ_ONLY_PERRY_SET = new Set<string>(SAFE_READ_ONLY_PERRY_TOOLS);
 const STALE_LOCK_MS = 60 * 1000;
 const LOCK_WAIT_MS = 15;
 const LOCK_MAX_WAIT_MS = 10 * 1000;
@@ -67,6 +71,130 @@ export type HeadlessInvoker = (input: {
   activeEngine: "claude" | "codex";
   localDate: string;
 }) => Promise<string>;
+
+export type CliExecFn = (
+  file: string,
+  args: string[],
+  opts: { timeout: number; maxBuffer: number; windowsHide: boolean }
+) => Promise<{ stdout: string; stderr: string }>;
+
+function defaultCliExec(
+  file: string,
+  args: string[],
+  opts: { timeout: number; maxBuffer: number; windowsHide: boolean }
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { ...opts, encoding: "utf8" }, (err, stdout, stderr) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      resolve({ stdout: stdout ?? "", stderr: stderr ?? "" });
+    });
+  });
+}
+
+async function resolvePerryMcpCommand(
+  workspaceDir: string,
+  explicitBin?: string
+): Promise<{ command: string; args: string[] }> {
+  let bin: string;
+  if (explicitBin !== undefined && explicitBin.trim().length > 0) {
+    bin = explicitBin.trim();
+  } else {
+    const bundled = path.join(workspaceDir, ".perry", "bin", "perry.mjs");
+    try {
+      await access(bundled);
+      bin = bundled;
+    } catch {
+      bin = "perry";
+    }
+  }
+  const isJsBin = /\.(mjs|cjs|js)$/i.test(bin);
+  return {
+    command: isJsBin ? process.execPath : bin,
+    args: [
+      ...(isJsBin ? [bin] : []),
+      "mcp",
+      "--read-only",
+      "--workspace",
+      workspaceDir,
+    ],
+  };
+}
+
+export function createCliHeadlessInvoker(opts?: {
+  workspaceDir?: string;
+  timeoutMs?: number;
+  perryBin?: string;
+  execImpl?: CliExecFn;
+}): HeadlessInvoker {
+  const execImpl = opts?.execImpl ?? defaultCliExec;
+  const timeout = opts?.timeoutMs ?? HEADLESS_TIMEOUT_MS;
+  const resolvedWs = path.resolve(
+    opts?.workspaceDir ?? process.env.PERRY_AGENT_HOME ?? process.cwd()
+  );
+
+  return async ({ prompt, allowlist, activeEngine }) => {
+    const execOpts = {
+      timeout,
+      maxBuffer: HEADLESS_MAX_BUFFER,
+      windowsHide: true,
+    };
+
+    if (activeEngine === "codex") {
+      const { stdout } = await execImpl(
+        "codex",
+        ["exec", "--sandbox", "read-only", prompt],
+        execOpts
+      );
+      const trimmed = typeof stdout === "string" ? stdout.trim() : "";
+      if (trimmed.length === 0) {
+        throw new Error("Headless codex returned empty output");
+      }
+      return trimmed;
+    }
+
+    const mappedTools = allowlist.map((tool) =>
+      SAFE_READ_ONLY_PERRY_SET.has(tool) ? `mcp__perry-agent__${tool}` : tool
+    );
+    const mcpServer = await resolvePerryMcpCommand(resolvedWs, opts?.perryBin);
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "perry-mcp-"));
+    const mcpConfigPath = path.join(tmpDir, "mcp.json");
+    try {
+      await writeFile(
+        mcpConfigPath,
+        JSON.stringify(
+          { mcpServers: { "perry-agent": mcpServer } },
+          null,
+          2
+        ),
+        { encoding: "utf8", mode: 0o600 }
+      );
+      const { stdout } = await execImpl(
+        "claude",
+        [
+          "-p",
+          prompt,
+          "--mcp-config",
+          mcpConfigPath,
+          "--allowedTools",
+          mappedTools.join(","),
+          "--output-format",
+          "text",
+        ],
+        execOpts
+      );
+      const trimmed = typeof stdout === "string" ? stdout.trim() : "";
+      if (trimmed.length === 0) {
+        throw new Error("Headless claude returned empty output");
+      }
+      return trimmed;
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  };
+}
 
 export type NotifyFn = (
   title: string,
@@ -218,9 +346,18 @@ async function withVaultRitualLock<T>(
   return withInProcessLock(vaultId, () => withFileLock(vaultId, fn));
 }
 
-function buildHeadlessPrompt(ritual: CanonicalRitualType, localDate: string): string {
+function buildHeadlessPrompt(
+  ritual: CanonicalRitualType,
+  localDate: string,
+  activeEngine?: "claude" | "codex"
+): string {
+  const mcpBoundary =
+    activeEngine === "codex"
+      ? "Codex runs with `exec --sandbox read-only` and no per-invocation `--mcp-config`, so use only read-only Perry/external MCP tools preconfigured in Codex (or state honestly when data is unavailable)."
+      : "Claude runs with a temporary read-only MCP config (`perry mcp --read-only --workspace <dir>`) and read-only tools only.";
   return [
-    `Run the ${ritual} ritual for ${localDate} using read-only MCP access (perry mcp --read-only) and read-only tools only.`,
+    `Run the ${ritual} ritual for ${localDate} using read-only access only.`,
+    mcpBoundary,
     "Summarize concisely for mobile (short bullets, no wide tables).",
     "Never send messages, modify external systems, delete files, write to perry_schedule/perry_approvals/perry_memory, or loosen trust policies; runRitual records ritual_run automatically.",
   ].join(" ");
@@ -633,7 +770,7 @@ export async function runRitual(
     try {
       const response = await opts.invokeHeadless({
         ritual: canonicalRitual,
-        prompt: buildHeadlessPrompt(canonicalRitual, localDate),
+        prompt: buildHeadlessPrompt(canonicalRitual, localDate, activeEngine),
         allowlist,
         activeEngine,
         localDate,

@@ -119,6 +119,8 @@ jobs:
                 ".perry/version.json",
                 "AGENTS.md",
                 "CLAUDE.md",
+                ".agents/plugins/perry-workspace/plugin.json",
+                ".agents/plugins/perry-workspace/mcp_config.json",
               ]);
               if (allowWorkflows) {
                 fixed.add(".github/workflows/perry-automerge.yml");

@@ -20,6 +20,12 @@ const CORE_RULE_PATH = path.join(ASSETS_DIR, "rules", "PERRY_CORE.md");
 const SKILLS_SOURCE_DIR = path.join(ASSETS_DIR, "skills");
 const BUNDLE_OUT_PATH = path.join(TEMPLATE_DIR, ".perry", "bin", "perry.mjs");
 const VERSION_OUT_PATH = path.join(TEMPLATE_DIR, ".perry", "version.json");
+const WORKSPACE_PLUGIN_DIR = path.join(
+  TEMPLATE_DIR,
+  ".agents",
+  "plugins",
+  "perry-workspace"
+);
 
 const FENCE_START = "<!-- PERRY-AGENT:START -->";
 const FENCE_END = "<!-- PERRY-AGENT:END -->";
@@ -161,10 +167,80 @@ async function writeVersionMetadata() {
   return metadata;
 }
 
+async function writeAntigravityWorkspacePlugin(pkgVersion) {
+  const pluginJson = {
+    name: "perry-workspace",
+    displayName: "Perry (Workspace)",
+    version: pkgVersion,
+    description:
+      "Encrypted workspace MCP server for Perry (Chief of Staff + partner) in cloud and mobile sessions.",
+  };
+
+  const launcherCode = [
+    'const fs = require("node:fs");',
+    'const path = require("node:path");',
+    'const { spawn } = require("node:child_process");',
+    'const rel = path.join(".perry", "bin", "perry.mjs");',
+    "const has = (d) => fs.existsSync(path.join(d, rel));",
+    'let root = "";',
+    "if (process.env.PLUGIN_ROOT) {",
+    '  const candidate = path.resolve(process.env.PLUGIN_ROOT, "../../..");',
+    "  if (has(candidate)) root = candidate;",
+    "}",
+    "if (!root) {",
+    "  let cur = path.resolve(process.cwd());",
+    "  while (true) {",
+    "    if (has(cur)) { root = cur; break; }",
+    "    const parent = path.dirname(cur);",
+    "    if (parent === cur) break;",
+    "    cur = parent;",
+    "  }",
+    "}",
+    "if (!root) {",
+    '  process.stderr.write("perry-workspace: could not locate .perry/bin/perry.mjs\\n");',
+    "  process.exit(1);",
+    "}",
+    'const child = spawn(process.execPath, [path.join(root, rel), "mcp", "--workspace", root], { stdio: "inherit" });',
+    'for (const sig of ["SIGINT", "SIGTERM"]) {',
+    "  process.on(sig, () => { if (!child.killed) child.kill(sig); });",
+    "}",
+    'child.on("error", (err) => {',
+    '  process.stderr.write("perry-workspace: " + err.message + "\\n");',
+    "  process.exit(1);",
+    "});",
+    'child.on("exit", (code, sig) => {',
+    '  process.exit(code ?? (sig === "SIGINT" ? 130 : sig === "SIGTERM" ? 143 : 1));',
+    "});",
+  ].join("\n");
+
+  const mcpConfig = {
+    mcpServers: {
+      "perry-agent": {
+        command: "node",
+        args: ["-e", launcherCode],
+      },
+    },
+  };
+
+  await mkdir(WORKSPACE_PLUGIN_DIR, { recursive: true });
+  await writeFile(
+    path.join(WORKSPACE_PLUGIN_DIR, "plugin.json"),
+    `${JSON.stringify(pluginJson, null, 2)}\n`,
+    { encoding: "utf8", mode: 0o644 }
+  );
+  await writeFile(
+    path.join(WORKSPACE_PLUGIN_DIR, "mcp_config.json"),
+    `${JSON.stringify(mcpConfig, null, 2)}\n`,
+    { encoding: "utf8", mode: 0o644 }
+  );
+  return Buffer.byteLength(launcherCode, "utf8");
+}
+
 const bundleBytes = await buildBundle();
 const { ruleBytes, syncedSkills } = await syncRulesAndSkills();
 const metadata = await writeVersionMetadata();
+const launcherBytes = await writeAntigravityWorkspacePlugin(metadata.version);
 
 console.log(
-  `Built template workspace: perry.mjs=${bundleBytes}B, rule=${ruleBytes}B, skills=${syncedSkills.length}, version=${metadata.version}`
+  `Built template workspace: perry.mjs=${bundleBytes}B, rule=${ruleBytes}B, skills=${syncedSkills.length}, pluginLauncher=${launcherBytes}B, version=${metadata.version}`
 );

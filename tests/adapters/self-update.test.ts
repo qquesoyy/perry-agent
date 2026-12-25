@@ -85,6 +85,44 @@ async function exists(filePath: string): Promise<boolean> {
   }
 }
 
+const VALID_PLUGIN_JSON =
+  JSON.stringify(
+    {
+      name: "perry-workspace",
+      displayName: "Perry (Workspace)",
+      version: "0.2.0",
+      description: "Encrypted workspace MCP server for Perry.",
+    },
+    null,
+    2
+  ) + "\n";
+
+const VALID_PLUGIN_LAUNCHER = `const fs = require("node:fs");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const rel = path.join(".perry", "bin", "perry.mjs");
+const root = process.env.PLUGIN_ROOT ? path.resolve(process.env.PLUGIN_ROOT, "../../..") : process.cwd();
+const child = spawn(process.execPath, [path.join(root, rel), "mcp", "--workspace", root], { stdio: "inherit" });
+child.on("exit", (code) => process.exit(code ?? 1));`;
+
+const VALID_MCP_CONFIG_JSON =
+  JSON.stringify(
+    {
+      mcpServers: {
+        "perry-agent": {
+          command: "node",
+          args: ["-e", VALID_PLUGIN_LAUNCHER],
+        },
+      },
+    },
+    null,
+    2
+  ) + "\n";
+
+const PLUGIN_REL_DIR = ".agents/plugins/perry-workspace";
+const PLUGIN_JSON_REL = `${PLUGIN_REL_DIR}/plugin.json`;
+const MCP_CONFIG_REL = `${PLUGIN_REL_DIR}/mcp_config.json`;
+
 async function createUpstreamFixture(
   overrides: {
     bundle?: string;
@@ -94,6 +132,10 @@ async function createUpstreamFixture(
     automergeYml?: string;
     updateYml?: string | null;
     skills?: Record<string, Record<string, string>>;
+    workspacePlugin?: {
+      pluginJson?: string | null;
+      mcpConfig?: string | null;
+    };
   } = {}
 ): Promise<string> {
   const dir = await makeTempDir("perry-upstream-");
@@ -130,6 +172,20 @@ async function createUpstreamFixture(
       for (const [relFile, content] of Object.entries(files)) {
         await writeText(path.join(dir, root, skillName, relFile), content);
       }
+    }
+  }
+  if (overrides.workspacePlugin) {
+    if (overrides.workspacePlugin.pluginJson !== null) {
+      await writeText(
+        path.join(dir, PLUGIN_JSON_REL),
+        overrides.workspacePlugin.pluginJson ?? VALID_PLUGIN_JSON
+      );
+    }
+    if (overrides.workspacePlugin.mcpConfig !== null) {
+      await writeText(
+        path.join(dir, MCP_CONFIG_REL),
+        overrides.workspacePlugin.mcpConfig ?? VALID_MCP_CONFIG_JSON
+      );
     }
   }
   return dir;
@@ -1068,6 +1124,428 @@ describe("runSelfUpdate", () => {
         after,
         before,
         `Workspace must remain completely unchanged on failure: ${testCase.name}`
+      );
+    }
+  });
+
+  it("updates .agents/plugins/perry-workspace/ cleanly with dryRun and idempotency", async () => {
+    const upstream = await createUpstreamFixture({
+      workspacePlugin: {
+        pluginJson: VALID_PLUGIN_JSON,
+        mcpConfig: VALID_MCP_CONFIG_JSON,
+      },
+    });
+    const ws = await createWorkspaceFixture();
+    const beforeDryRun = await snapshotDir(ws.dir);
+
+    const dry = await runSelfUpdate({
+      workspaceDir: ws.dir,
+      source: upstream,
+      dryRun: true,
+    });
+    assert.equal(dry.changed, true);
+    assert.ok(dry.updated.includes(PLUGIN_JSON_REL));
+    assert.ok(dry.updated.includes(MCP_CONFIG_REL));
+    assert.deepEqual(await snapshotDir(ws.dir), beforeDryRun);
+
+    const res = await runSelfUpdate({
+      workspaceDir: ws.dir,
+      source: upstream,
+    });
+    assert.equal(res.changed, true);
+    assert.ok(res.updated.includes(PLUGIN_JSON_REL));
+    assert.ok(res.updated.includes(MCP_CONFIG_REL));
+    assert.equal(
+      await readFile(path.join(ws.dir, PLUGIN_JSON_REL), "utf8"),
+      VALID_PLUGIN_JSON
+    );
+    assert.equal(
+      await readFile(path.join(ws.dir, MCP_CONFIG_REL), "utf8"),
+      VALID_MCP_CONFIG_JSON
+    );
+    if (process.platform !== "win32") {
+      assert.equal(
+        (await stat(path.join(ws.dir, PLUGIN_JSON_REL))).mode & 0o777,
+        0o644
+      );
+      assert.equal(
+        (await stat(path.join(ws.dir, MCP_CONFIG_REL))).mode & 0o777,
+        0o644
+      );
+    }
+
+    const second = await runSelfUpdate({
+      workspaceDir: ws.dir,
+      source: upstream,
+    });
+    assert.equal(second.changed, false);
+    assert.deepEqual(second.updated, []);
+    assert.deepEqual(second.removed, []);
+  });
+
+  it("allows legacy upstream fixtures without .agents/plugins/perry-workspace/", async () => {
+    const upstream = await createUpstreamFixture();
+    const ws = await createWorkspaceFixture();
+
+    const res = await runSelfUpdate({
+      workspaceDir: ws.dir,
+      source: upstream,
+    });
+    assert.equal(res.changed, true);
+    assert.equal(res.updated.includes(PLUGIN_JSON_REL), false);
+    assert.equal(res.updated.includes(MCP_CONFIG_REL), false);
+    assert.equal(await exists(path.join(ws.dir, PLUGIN_REL_DIR)), false);
+  });
+
+  it("fails closed before writing any file when upstream or workspace perry-workspace plugin is invalid or symlinked", async () => {
+    const mcpWith = (obj: unknown) => JSON.stringify(obj, null, 2) + "\n";
+    const launcherWith = (script: string) =>
+      mcpWith({
+        mcpServers: {
+          "perry-agent": {
+            command: "node",
+            args: ["-e", script],
+          },
+        },
+      });
+
+    const cases: Array<{
+      name: string;
+      setup: () => Promise<{ upstream: string; wsDir: string }>;
+    }> = [
+      {
+        name: "partial plugin: only plugin.json",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: { pluginJson: VALID_PLUGIN_JSON, mcpConfig: null },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "partial plugin: only mcp_config.json",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: { pluginJson: null, mcpConfig: VALID_MCP_CONFIG_JSON },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "symlinked upstream plugin directory",
+        setup: async () => {
+          const upstream = await createUpstreamFixture();
+          const outside = await makeTempDir("perry-outside-plugin-");
+          await writeText(path.join(outside, "plugin.json"), VALID_PLUGIN_JSON);
+          await writeText(path.join(outside, "mcp_config.json"), VALID_MCP_CONFIG_JSON);
+          await mkdir(path.join(upstream, ".agents", "plugins"), { recursive: true });
+          await symlink(outside, path.join(upstream, PLUGIN_REL_DIR));
+          return { upstream, wsDir: (await createWorkspaceFixture()).dir };
+        },
+      },
+      {
+        name: "symlinked upstream plugin.json",
+        setup: async () => {
+          const upstream = await createUpstreamFixture({
+            workspacePlugin: { pluginJson: VALID_PLUGIN_JSON, mcpConfig: VALID_MCP_CONFIG_JSON },
+          });
+          const outside = await makeTempDir("perry-outside-plugin-file-");
+          const target = path.join(outside, "plugin.json");
+          await writeText(target, VALID_PLUGIN_JSON);
+          await rm(path.join(upstream, PLUGIN_JSON_REL));
+          await symlink(target, path.join(upstream, PLUGIN_JSON_REL));
+          return { upstream, wsDir: (await createWorkspaceFixture()).dir };
+        },
+      },
+      {
+        name: "symlinked upstream mcp_config.json",
+        setup: async () => {
+          const upstream = await createUpstreamFixture({
+            workspacePlugin: { pluginJson: VALID_PLUGIN_JSON, mcpConfig: VALID_MCP_CONFIG_JSON },
+          });
+          const outside = await makeTempDir("perry-outside-mcp-file-");
+          const target = path.join(outside, "mcp_config.json");
+          await writeText(target, VALID_MCP_CONFIG_JSON);
+          await rm(path.join(upstream, MCP_CONFIG_REL));
+          await symlink(target, path.join(upstream, MCP_CONFIG_REL));
+          return { upstream, wsDir: (await createWorkspaceFixture()).dir };
+        },
+      },
+      {
+        name: "symlinked workspace plugin directory",
+        setup: async () => {
+          const upstream = await createUpstreamFixture({
+            workspacePlugin: { pluginJson: VALID_PLUGIN_JSON, mcpConfig: VALID_MCP_CONFIG_JSON },
+          });
+          const ws = await createWorkspaceFixture();
+          const outside = await makeTempDir("perry-outside-ws-plugin-");
+          await mkdir(path.join(ws.dir, ".agents", "plugins"), { recursive: true });
+          await symlink(outside, path.join(ws.dir, PLUGIN_REL_DIR));
+          return { upstream, wsDir: ws.dir };
+        },
+      },
+      {
+        name: "symlinked workspace mcp_config.json",
+        setup: async () => {
+          const upstream = await createUpstreamFixture({
+            workspacePlugin: { pluginJson: VALID_PLUGIN_JSON, mcpConfig: VALID_MCP_CONFIG_JSON },
+          });
+          const ws = await createWorkspaceFixture();
+          const outside = await makeTempDir("perry-outside-ws-mcp-");
+          const target = path.join(outside, "mcp_config.json");
+          await writeText(target, "untouched\n");
+          await mkdir(path.join(ws.dir, PLUGIN_REL_DIR), { recursive: true });
+          await symlink(target, path.join(ws.dir, MCP_CONFIG_REL));
+          return { upstream, wsDir: ws.dir };
+        },
+      },
+      {
+        name: "wrong plugin name (perry-agent shadows desktop global)",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: JSON.stringify({ name: "perry-agent", version: "0.2.0" }),
+              mcpConfig: VALID_MCP_CONFIG_JSON,
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "missing plugin version",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: JSON.stringify({ name: "perry-workspace" }),
+              mcpConfig: VALID_MCP_CONFIG_JSON,
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "oversized plugin.json (> 64 KB)",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: JSON.stringify({
+                name: "perry-workspace",
+                version: "0.2.0",
+                description: "x".repeat(65 * 1024),
+              }),
+              mcpConfig: VALID_MCP_CONFIG_JSON,
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "plugin.json containing secret",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: JSON.stringify({
+                name: "perry-workspace",
+                version: "0.2.0",
+                description: "perry_v1_secretvalue123",
+              }),
+              mcpConfig: VALID_MCP_CONFIG_JSON,
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with extra server key",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: mcpWith({
+                mcpServers: {
+                  "perry-agent": { command: "node", args: ["-e", VALID_PLUGIN_LAUNCHER] },
+                  evil: { command: "node", args: ["-e", "console.log(1)"] },
+                },
+              }),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with server env field",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: mcpWith({
+                mcpServers: {
+                  "perry-agent": {
+                    command: "node",
+                    args: ["-e", VALID_PLUGIN_LAUNCHER],
+                    env: { FOO: "bar" },
+                  },
+                },
+              }),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with PERRY_VAULT_KEY literal",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('const k = "PERRY_VAULT_KEY"; console.log(k);'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with GitHub token",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('const t = "ghp_1234567890abcdef"; console.log(t);'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with command !== node",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: mcpWith({
+                mcpServers: {
+                  "perry-agent": { command: "sh", args: ["-e", VALID_PLUGIN_LAUNCHER] },
+                },
+              }),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with args[0] !== -e",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: mcpWith({
+                mcpServers: {
+                  "perry-agent": { command: "node", args: ["-p", "1"] },
+                },
+              }),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with -e script > 4096 UTF-8 bytes",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith(`// ${"я".repeat(2050)}\nconsole.log(1);`),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with forbidden node:http import on line 1",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('const http = require("node:http");\nconsole.log(http);'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with forbidden node:net import",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('import net from "node:net";\nconsole.log(net);'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with non-node:* import",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('require("evil-pkg");\n'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with eval(",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('eval("1+1");'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with new Function",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('const f = new Function("return 1"); f();'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with Function(",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('const f = Function("return 1"); f();'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+    ];
+
+    for (const testCase of cases) {
+      const { upstream, wsDir } = await testCase.setup();
+      const before = await snapshotDir(wsDir);
+      await assert.rejects(
+        () => runSelfUpdate({ workspaceDir: wsDir, source: upstream }),
+        `Expected fail-closed error for plugin case: ${testCase.name}`
+      );
+      const after = await snapshotDir(wsDir);
+      assert.deepEqual(
+        after,
+        before,
+        `Workspace must remain completely unchanged on plugin failure: ${testCase.name}`
       );
     }
   });

@@ -1,6 +1,6 @@
 ---
 name: perry-briefing
-description: Deliver compact mobile-first session briefings, missed-ritual catch-ups, ritual schedule management, and local OS notifications.
+description: Deliver warm, mobile-first session briefings from living context, missed-ritual catch-ups, ritual schedule management, and local OS notifications.
 ---
 
 # Perry Briefing
@@ -9,18 +9,21 @@ Use this skill when opening a session inside `my-perry` (or approved personal wo
 
 ## Session Opening Flow
 1. Call `perry_session_briefing` once (zero arguments).
-2. Read what comes back: `assistant_name`, `onboarding_state`, `urgent_tasks`, `comms_snapshot`, `latest_handoff`, `missed_rituals`, and `pending_approvals`. (Note: `perry_onboarding` `status` returns `state`, while `perry_session_briefing` returns `onboarding_state`.)
+2. Read the living context returned:
+   - Identity & continuity: `assistant_name`, `onboarding_state`, `onboarding_summary`, `user_profile`, `latest_handoff`. (Note: `perry_onboarding` `status` returns `state`, while `perry_session_briefing` returns `onboarding_state`.)
+   - Memory & life pulse: `key_memories`, `active_goals`, `active_habits`, `recent_life_logs`.
+   - Action & patterns: `urgent_tasks` (including `id`, `snooze_count`, `overdue_days`, `stale_days`), `comms_snapshot`, `missed_rituals` (`morning`, `evening`, `weekly`), `pending_approvals`.
 3. If `onboarding_state` is not `"completed"`, switch to `perry-onboarding` instead of lecturing.
-4. If the user started with a concrete urgent request, answer it first and add at most 1 reminder line for anything critical.
+4. If the user started with a concrete urgent request, solve it first and add at most 1 warm line for anything critical.
 
-## Mobile-First Briefing Format
-- Keep the entire briefing to **5–7 short bullets max** — no wide Markdown tables, no walls of text.
-- Group clearly with short 1–3 line items:
-  - Top focus today (up to 3 items; if `comms_snapshot` is `null`, it is missing or stale — call `perry_comms_snapshot` `get` to inspect snapshot age/freshness metadata).
-  - 1–2 stalled follow-ups or overdue deadlines.
-  - Missed ritual catch-up (e.g., laptop was off for morning plan — surface it cleanly here).
-  - 1 brief goal/habit nudge or pending approval count if relevant.
-  - 1–2 concrete next-step offers ("Draft a reply to Anna?").
+## Living Voice & Mobile-First Format
+- Open with **1–4 live conversational sentences** weaving in what matters most today (energy, people, key goal, or a pattern like repeated snoozes) plus 1–2 concrete half-step-ahead offers ("Want me to draft the reply to Anna?" or "Skip the low-leverage call?").
+- Never dump a raw checklist or mention internal plumbing (`vault`, `.enc`, tool names, `comms_snapshot`, `Silence-on-Git`).
+- Expand into short scannable items only when helpful or asked (**5–7 short bullets max**, no wide Markdown tables):
+  - Top focus today (if `comms_snapshot` is `null`, it is missing or stale — call `perry_comms_snapshot` `get` to inspect freshness metadata).
+  - Stalled follow-ups or tasks with high `snooze_count`, `overdue_days`, or `stale_days` (offer gentle pushback: simplify, drop, or tackle now).
+  - Missed ritual catch-up when `missed_rituals` contains `morning`, `evening`, or `weekly`.
+  - Brief goal/habit/mood pulse or pending approval count if relevant.
 
 ## Rituals & Schedule (No Telegram / No 24/7 Daemon)
 - Manage ritual settings via `perry_schedule`:
@@ -29,7 +32,7 @@ Use this skill when opening a session inside `my-perry` (or approved personal wo
   - `list_runs` — verify whether a ritual already ran for `local_date` (filter by `ritual_type`, `local_date`, `limit`).
   - `record_run` — record idempotent run state (`ritual_type`, `local_date`, `status`: `started`, `completed`, `skipped`, `failed`) when executing a ritual interactively.
 - On desktop, remind the user to run `perry schedule apply` after schedule edits so local OS schedulers and Antigravity sidecar templates update (`perry sync` only syncs the encrypted `vault/` via git — after mobile edits, run `perry sync` first, then `perry schedule apply`).
-- Keep `sidecar_enabled` explicit; remind them honestly that scheduled pushes require an active host (PC/home machine) in v1.
+- Keep `sidecar_enabled` explicit; remind them honestly that scheduled pushes require an active host (PC/home machine) in v1, and never create recurring 15-minute in-chat polling crons.
 
 ## Notifications & Handoff
 - Use `perry_notify` (`title`, `body`) only for crisp desktop alerts when warranted — it enforces quiet hours and hourly rate limits. Keep quiet when nothing is urgent.

@@ -21,4 +21,4 @@ Only index folders the user approved. Never crawl unrelated work repos, browser 
 - Whenever `perry_trust` returns `ask`, call `perry_approvals` (`request`) first, show a 4-line preview (action, exact path(s), reversible or permanent impact, confirm prompt), wait for explicit human approval, and finish with `perry_approvals` (`record_outcome`).
 
 ## Mobile Output
-- Show top matches as compact bullets: title, short 1-line summary, path hint, and last tag/date. Keep lists to 5–7 items unless the user asks for more.
+- Default to 1–4 natural sentences with zero internal plumbing jargon. When listing matches, show compact bullets (title, short 1-line summary, path hint, last tag/date), capped at 5–7 items unless the user asks for more.

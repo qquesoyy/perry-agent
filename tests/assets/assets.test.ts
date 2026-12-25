@@ -100,18 +100,21 @@ function createKeygenRunner(scriptContent: string, cryptoImpl: Crypto): () => st
 }
 
 describe("PERRY_CORE.md", () => {
-  it("stays strictly under 4000 UTF-8 bytes and avoids wide Markdown tables", async () => {
+  it("stays strictly under 4000 UTF-8 bytes (including fences) and avoids wide Markdown tables", async () => {
     const content = await readFile(CORE_RULE_PATH, "utf8");
-    const byteLength = Buffer.byteLength(content, "utf8");
+    const rawTrimmed = content.replace(/\r\n/g, "\n").trimEnd();
+    const fencedContent = `<!-- PERRY-AGENT:START -->\n${rawTrimmed}\n<!-- PERRY-AGENT:END -->\n`;
+    const byteLength = Buffer.byteLength(fencedContent, "utf8");
     assert.ok(byteLength > 500, `Expected substantive core rule, got ${byteLength} bytes`);
-    assert.ok(byteLength < 4000, `PERRY_CORE.md must be < 4000 UTF-8 bytes, got ${byteLength}`);
+    assert.ok(byteLength < 4000, `Fenced PERRY_CORE.md must be < 4000 UTF-8 bytes, got ${byteLength}`);
 
     const lines = content.split(/\r?\n/);
     const wideTableLine = lines.find((line) => /^\s*\|.+\|.+\|/.test(line));
     assert.equal(wideTableLine, undefined, `PERRY_CORE.md must not contain Markdown tables: ${wideTableLine}`);
+    assert.doesNotMatch(content, /\/Users\//);
   });
 
-  it("encodes smart activation, mobile formatting, MCP/CLI fallback, key hygiene, trust, and v1 scope", async () => {
+  it("encodes living persona, hidden plumbing, quiet memory, zero-spam, smart activation, key hygiene, trust, and v1 scope", async () => {
     const content = await readFile(CORE_RULE_PATH, "utf8");
 
     // Smart activation
@@ -122,10 +125,26 @@ describe("PERRY_CORE.md", () => {
     assert.match(content, /unrelated|work/i);
     assert.match(content, /\/perry/);
 
-    // Mobile-first formatting
-    assert.match(content, /1[–-]3 line/i);
+    // Living persona & mobile-first formatting
+    assert.match(content, /chief of staff/i);
+    assert.match(content, /partner/i);
+    assert.match(content, /1[–-]4\b[^\n]*sentences/i);
     assert.match(content, /no wide (?:markdown )?tables/i);
-    assert.match(content, /5[–-]7 bullets/i);
+    assert.match(content, /5[–-]7\b[^\n]*bullets/i);
+
+    // Hidden plumbing & quiet background memory
+    assert.match(content, /never mention[^\n]*vault/i);
+    assert.match(content, /\.enc/);
+    assert.match(content, /tool names/i);
+    assert.match(content, /silent(?:ly)?|quiet(?:ly)?/i);
+    assert.match(content, /perry_memory/);
+    assert.match(content, /perry_life_tracker/);
+    assert.match(content, /perry_tasks/);
+
+    // Zero-spam ban on recurring in-chat crons and bare "ok" replies
+    assert.match(content, /never[^\n]*schedule[^\n]*cron/i);
+    assert.match(content, /15/i);
+    assert.match(content, /"ok"/i);
 
     // Dual MCP/CLI fallback + git sync
     assert.match(content, /node \.perry\/bin\/perry\.mjs/);
@@ -145,10 +164,16 @@ describe("PERRY_CORE.md", () => {
     assert.match(content, /payments/i);
     assert.match(content, /loosen/i);
 
-    // Language/tone and v1 constraints
+    // Continuity, language/tone, and v1 constraints
+    assert.match(content, /perry_handoff/);
     assert.match(content, /language/i);
     assert.match(content, /no telegram/i);
     assert.match(content, /24\/7/);
+    assert.match(content, /perry_watchers/);
+    assert.match(content, /Silence-on-Git/);
+    assert.match(content, /auto_act/);
+    assert.match(content, /perry self-update/);
+    assert.match(content, /Update Perry/);
 
     // Only real perry_* tool names referenced (excluding placeholders like perry_*)
     for (const tool of extractReferencedPerryTools(content)) {
@@ -185,6 +210,8 @@ describe("modular skills (assets/skills)", () => {
         );
         seenTools.add(ref);
       }
+
+      assert.doesNotMatch(content, /\/Users\//, `${skillName}: must not contain local /Users/ paths`);
 
       // Never instruct calling forbidden MCP actions
       assert.doesNotMatch(
@@ -257,9 +284,19 @@ describe("modular skills (assets/skills)", () => {
     assert.match(content, /module 2/i);
   });
 
-  it("implements perry-briefing schedule and briefing response contracts accurately", async () => {
+  it("implements perry-briefing schedule and enriched briefing response contracts accurately", async () => {
     const content = await readFile(path.join(SKILLS_DIR, "perry-briefing", "SKILL.md"), "utf8");
     assert.match(content, /\bonboarding_state\b/);
+    assert.match(content, /\bonboarding_summary\b/);
+    assert.match(content, /\buser_profile\b/);
+    assert.match(content, /\bkey_memories\b/);
+    assert.match(content, /\bactive_goals\b/);
+    assert.match(content, /\bactive_habits\b/);
+    assert.match(content, /\brecent_life_logs\b/);
+    assert.match(content, /\bsnooze_count\b/);
+    assert.match(content, /\boverdue_days\b/);
+    assert.match(content, /\bstale_days\b/);
+    assert.match(content, /\bmissed_rituals\b[^\n]*morning[^\n]*evening[^\n]*weekly/i);
     assert.match(content, /\blatest_handoff\b/);
     assert.match(content, /`comms_snapshot` is `null`[\s\S]*`perry_comms_snapshot` `get`/);
     const updateLine = content.split(/\r?\n/).find((line) => line.includes("`update`"));
@@ -299,6 +336,9 @@ describe("modular skills (assets/skills)", () => {
     assert.match(content, /\bdeferred_watcher_alerts\b/);
     assert.match(content, /\bdeferred_ready\b/);
     assert.match(content, /perry run-ritual reminders/);
+    assert.match(content, /perry watchers gate/);
+    assert.match(content, /allowed_tools:\s*\[\]`?\s*(?:is\s*)?(?:\*\*)?rejected/i);
+    assert.match(content, /Antigravity Cloud[\s\S]*(?:do not|never|forbid)[^\n]*15[- ]min/i);
     assert.match(content, /perry watchers set-mode <id> auto_act --interactive --data/);
     assert.doesNotMatch(content, /runRitual\("reminders"\)/);
     assert.doesNotMatch(content, /Zero plaintext at rest/i);

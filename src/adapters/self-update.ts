@@ -34,9 +34,30 @@ export const MANAGED_WORKFLOW_FILES = [
   "perry-automerge.yml",
   "perry-update.yml",
 ] as const;
+export const WORKSPACE_PLUGIN_FILES = [
+  ".agents/plugins/perry-workspace/plugin.json",
+  ".agents/plugins/perry-workspace/mcp_config.json",
+] as const;
 export const MAX_BUNDLE_BYTES = 10 * 1024 * 1024;
 
 const MAX_RULE_BYTES = 4000;
+const MAX_PLUGIN_FILE_BYTES = 64 * 1024;
+const MAX_PLUGIN_SCRIPT_BYTES = 4096;
+const ALLOWED_PLUGIN_NODE_BUILTINS = new Set([
+  "node:fs",
+  "node:path",
+  "node:child_process",
+]);
+const PLUGIN_SECRET_PATTERNS = [
+  /PERRY_VAULT_KEY/,
+  /perry_v1_[A-Za-z0-9_-]+/,
+  /(?<![A-Za-z0-9])(?:ghp_|github_pat_|ghs_|gho_|ghu_)[A-Za-z0-9_]+/,
+] as const;
+const PLUGIN_DYNAMIC_CODE_PATTERNS = [
+  /\beval\s*\(/,
+  /\bnew\s+Function\b/,
+  /\bFunction\s*\(/,
+] as const;
 const BUNDLE_REL_PATH = ".perry/bin/perry.mjs";
 const VERSION_REL_PATH = ".perry/version.json";
 const RULE_FILES = ["AGENTS.md", "CLAUDE.md"] as const;
@@ -469,7 +490,21 @@ function readDecodedStringLiteral(
   return { value, end: n };
 }
 
-function validateNodeSpecifier(spec: string, violations: Set<string>): void {
+function validateNodeSpecifier(
+  spec: string,
+  violations: Set<string>,
+  allowedNodeBuiltins?: ReadonlySet<string>
+): void {
+  if (allowedNodeBuiltins) {
+    if (!allowedNodeBuiltins.has(spec)) {
+      violations.add(
+        spec.startsWith("node:")
+          ? `Disallowed built-in module "${spec}" in workspace plugin launcher`
+          : spec
+      );
+    }
+    return;
+  }
   if (spec === "node:module") {
     violations.add(
       'Disallowed built-in module "node:module" in workspace bundle'
@@ -481,13 +516,21 @@ function validateNodeSpecifier(spec: string, violations: Set<string>): void {
   }
 }
 
-function scanBundleImports(content: string): string[] {
+function scanBundleImports(
+  content: string,
+  opts?: { allowedNodeBuiltins?: ReadonlySet<string> }
+): string[] {
   const n = content.length;
   const violations = new Set<string>();
   const braceStack: Array<"block" | "expr" | "template"> = [];
   const parenStack: Array<"cond" | "fn_decl" | "expr"> = [];
 
-  let i = content.indexOf("\n") + 1;
+  const firstNewline = content.indexOf("\n");
+  let i = content.startsWith("#!")
+    ? firstNewline === -1
+      ? n
+      : firstNewline + 1
+    : 0;
   let bracketDepth = 0;
   let canStartRegex = true;
   let atStmtStart = true;
@@ -554,7 +597,7 @@ function scanBundleImports(content: string): string[] {
       violations.add(`${kind}(non-literal expression)`);
       return spec.end;
     }
-    validateNodeSpecifier(spec.value, violations);
+    validateNodeSpecifier(spec.value, violations, opts?.allowedNodeBuiltins);
     return afterSpec + 1;
   };
 
@@ -568,7 +611,7 @@ function scanBundleImports(content: string): string[] {
       violations.add(`${kind}(${spec.label})`);
       return specPos;
     }
-    validateNodeSpecifier(spec.value, violations);
+    validateNodeSpecifier(spec.value, violations, opts?.allowedNodeBuiltins);
     return spec.end;
   };
 
@@ -1365,6 +1408,115 @@ function parseWorkspaceVersion(buf: Buffer | null): string | null {
   return null;
 }
 
+function assertNoPluginSecrets(raw: string, relPosix: string): void {
+  for (const pattern of PLUGIN_SECRET_PATTERNS) {
+    if (pattern.test(raw)) {
+      throw new Error(
+        `Invalid upstream ${relPosix}: contains forbidden secret or env reference`
+      );
+    }
+  }
+}
+
+function validateWorkspacePluginFiles(pluginRaw: string, mcpRaw: string): void {
+  const [pluginRel, mcpRel] = WORKSPACE_PLUGIN_FILES;
+
+  assertNoPluginSecrets(pluginRaw, pluginRel);
+  assertNoPluginSecrets(mcpRaw, mcpRel);
+
+  let pluginParsed: unknown;
+  try {
+    pluginParsed = JSON.parse(pluginRaw);
+  } catch {
+    throw new Error(`Invalid JSON in upstream ${pluginRel}`);
+  }
+  if (
+    !isPlainObject(pluginParsed) ||
+    pluginParsed.name !== "perry-workspace" ||
+    typeof pluginParsed.version !== "string" ||
+    pluginParsed.version.trim().length === 0
+  ) {
+    throw new Error(
+      `Invalid upstream ${pluginRel}: expected name="perry-workspace" and non-empty string version`
+    );
+  }
+
+  let mcpParsed: unknown;
+  try {
+    mcpParsed = JSON.parse(mcpRaw);
+  } catch {
+    throw new Error(`Invalid JSON in upstream ${mcpRel}`);
+  }
+  if (
+    !isPlainObject(mcpParsed) ||
+    Object.keys(mcpParsed).length !== 1 ||
+    !isPlainObject(mcpParsed.mcpServers)
+  ) {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: expected object with sole key "mcpServers"`
+    );
+  }
+  const serverKeys = Object.keys(mcpParsed.mcpServers);
+  if (serverKeys.length !== 1 || serverKeys[0] !== "perry-agent") {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: mcpServers must contain only "perry-agent"`
+    );
+  }
+  const server = mcpParsed.mcpServers["perry-agent"];
+  if (!isPlainObject(server)) {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: mcpServers["perry-agent"] must be an object`
+    );
+  }
+  const entryKeys = Object.keys(server).sort();
+  if (
+    entryKeys.length !== 2 ||
+    entryKeys[0] !== "args" ||
+    entryKeys[1] !== "command"
+  ) {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: mcpServers["perry-agent"] must have exact keys ["command", "args"]`
+    );
+  }
+  if (server.command !== "node") {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: mcpServers["perry-agent"].command must be "node"`
+    );
+  }
+  if (
+    !Array.isArray(server.args) ||
+    server.args.length !== 2 ||
+    server.args[0] !== "-e" ||
+    typeof server.args[1] !== "string"
+  ) {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: args must be ["-e", "<launcher script>"]`
+    );
+  }
+  const script = server.args[1];
+  const scriptBytes = Buffer.byteLength(script, "utf8");
+  if (script.trim().length === 0 || scriptBytes > MAX_PLUGIN_SCRIPT_BYTES) {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: launcher script must be between 1 and ${MAX_PLUGIN_SCRIPT_BYTES} UTF-8 bytes`
+    );
+  }
+  for (const pattern of PLUGIN_DYNAMIC_CODE_PATTERNS) {
+    if (pattern.test(script)) {
+      throw new Error(
+        `Invalid upstream ${mcpRel}: launcher script must not use eval or Function constructor`
+      );
+    }
+  }
+  const importViolations = scanBundleImports(script, {
+    allowedNodeBuiltins: ALLOWED_PLUGIN_NODE_BUILTINS,
+  });
+  if (importViolations.length > 0) {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: disallowed import(s) in launcher script: ${importViolations.join(", ")}`
+    );
+  }
+}
+
 function extractUpstreamRuleBody(raw: string, relPosix: string): string {
   const lines = raw.match(/[^\r\n]*\r?\n|[^\r\n]+/g) ?? [];
   const starts: number[] = [];
@@ -1744,7 +1896,46 @@ export async function runSelfUpdate(
       }
     }
 
-    // 5. Managed GitHub workflows
+    // 5. Optional Antigravity workspace plugin (perry-workspace)
+    const [pluginRel, mcpRel] = WORKSPACE_PLUGIN_FILES;
+    const upstreamPluginBuf = await readRegularFileNoSymlink(
+      stageDir,
+      pluginRel,
+      "upstream",
+      MAX_PLUGIN_FILE_BYTES
+    );
+    const upstreamMcpBuf = await readRegularFileNoSymlink(
+      stageDir,
+      mcpRel,
+      "upstream",
+      MAX_PLUGIN_FILE_BYTES
+    );
+    if ((upstreamPluginBuf === null) !== (upstreamMcpBuf === null)) {
+      throw new Error(
+        `Partial upstream workspace plugin: both ${pluginRel} and ${mcpRel} are required when present`
+      );
+    }
+    if (upstreamPluginBuf && upstreamMcpBuf) {
+      const pluginText = upstreamPluginBuf.toString("utf8");
+      const mcpText = upstreamMcpBuf.toString("utf8");
+      validateWorkspacePluginFiles(pluginText, mcpText);
+
+      for (const [relPosix, upstreamBuf, text] of [
+        [pluginRel, upstreamPluginBuf, pluginText],
+        [mcpRel, upstreamMcpBuf, mcpText],
+      ] as const) {
+        const existingBuf = await readRegularFileNoSymlink(
+          workspaceDir,
+          relPosix,
+          "workspace"
+        );
+        if (!existingBuf || !existingBuf.equals(upstreamBuf)) {
+          writes.push({ relPosix, content: text, mode: 0o644 });
+        }
+      }
+    }
+
+    // 6. Managed GitHub workflows
     for (const filename of MANAGED_WORKFLOW_FILES) {
       const wfRel = `.github/workflows/${filename}`;
       const upstreamWfBuf = await requireUpstreamFile(stageDir, wfRel);

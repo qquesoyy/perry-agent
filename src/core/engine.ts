@@ -22,7 +22,7 @@ import type {
   VaultEventEnvelope,
   WatcherSourceKind,
 } from "../types.js";
-import { redactUrlAndSecrets } from "../adapters/self-update.js";
+import { redactUrlAndSecrets } from "../security/redact.js";
 import { commitVaultChanges, isGitWorkTree } from "../vault/git-sync.js";
 import type { VaultStore } from "../vault/store.js";
 import {

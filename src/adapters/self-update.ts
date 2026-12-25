@@ -13,6 +13,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { redactUrlAndSecrets } from "../security/redact.js";
 import {
   assertInsideDir,
   FENCE_END,
@@ -50,10 +51,6 @@ const GIT_URL_PREFIXES = ["https://", "ssh://", "git@", "file://"] as const;
 const URL_SCHEME_REGEX = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
 const GIT_SCP_URL_REGEX = /^git@([A-Za-z0-9][A-Za-z0-9.-]*):([^\s]+)$/;
 const CONTROL_OR_WS_REGEX = /[\s\0-\x1f\x7f]/;
-const SECRET_TOKEN_REGEX = /perry_v1_[A-Za-z0-9_-]+/g;
-const GITHUB_TOKEN_REGEX =
-  /(?<![A-Za-z0-9])(?:ghp_|github_pat_|ghs_|gho_|ghu_)[A-Za-z0-9_]+/g;
-const URL_USERINFO_REGEX = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^\s/"']+@/g;
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
   "return",
@@ -88,12 +85,7 @@ const ASI_KEYWORDS = new Set([
   "yield",
 ]);
 
-export function redactUrlAndSecrets(text: string): string {
-  return text
-    .replace(URL_USERINFO_REGEX, "$1[REDACTED]@")
-    .replace(SECRET_TOKEN_REGEX, "perry_v1_[REDACTED]")
-    .replace(GITHUB_TOKEN_REGEX, "[REDACTED]");
-}
+export { redactUrlAndSecrets };
 
 export interface SelfUpdateOptions {
   workspaceDir?: string;

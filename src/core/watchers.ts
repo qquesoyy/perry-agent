@@ -32,6 +32,7 @@ import type { VaultStore } from "../vault/store.js";
 import { isWithinQuietHours } from "../proactive/notifier.js";
 import {
   buildHeadlessAllowlist,
+  formatAntigravityAccessGrant,
   hasPaymentToolPattern,
   isPerryToolName,
 } from "../proactive/allowlist.js";
@@ -193,6 +194,7 @@ export interface WatcherRenderSetupResult {
   prompt: string;
   recommended_interval_minutes: number;
   sidecar?: Record<string, unknown>;
+  warnings?: string[];
 }
 
 export interface WatcherFlushInput {
@@ -558,8 +560,12 @@ function buildWatchersPrompt(
   watcherId?: string
 ): string {
   const scopeArg = watcherId ? ` (watcher_id: ${watcherId})` : "";
+  const accessClause =
+    platform === "antigravity"
+      ? "using the perry-agent MCP server and narrow Antigravity access_grants"
+      : "using isolated --watcher-mode MCP access (perry mcp --watcher-mode)";
   return [
-    `Run the Perry watchers sweep on ${platform}${scopeArg} using isolated --watcher-mode MCP access (perry mcp --watcher-mode).`,
+    `Run the Perry watchers sweep on ${platform}${scopeArg} ${accessClause}.`,
     `Call perry_watchers (action: "due", platform: "${platform}") first, respecting quiet hours (${schedule.quiet_hours_start}-${schedule.quiet_hours_end} ${timezone}) for notifications.`,
     "Follow Silence-on-Git: when nothing is new, do not notify and do not write changes; call record_check with status \"ok_silent\".",
     "For approved auto_act watchers, always call can_auto_act first (allowed even during quiet hours), execute only within target_scope, defer reports to deferred_alerts during quiet hours, and log every executed action via record_check.executed_actions[].",
@@ -571,7 +577,7 @@ export function generateAntigravityWatchersSidecar(
   schedule: ScheduleConfig,
   timezone: string,
   workspaceDir?: string,
-  opts?: { watcherId?: string }
+  opts?: { watcherId?: string; perryBin?: string }
 ): Record<string, unknown> {
   const tz = assertValidTimezone(timezone);
   parseHhMmToMinutes(schedule.quiet_hours_start, "quiet_hours_start");
@@ -587,14 +593,45 @@ export function generateAntigravityWatchersSidecar(
         )
       : MIN_PLATFORM_INTERVAL_MINUTES;
   const cronExpr = buildCronForInterval(recommendedInterval);
-  const prompt = buildWatchersPrompt("antigravity", tz, schedule, opts?.watcherId);
 
-  const grantSet = new Set<string>(
-    buildHeadlessAllowlist(schedule.approved_background_connectors).filter(
-      (tool) => !isPerryToolName(tool)
-    )
-  );
-  grantSet.add("perry_watchers");
+  const resolvedWs =
+    workspaceDir && workspaceDir.trim().length > 0
+      ? path.resolve(workspaceDir)
+      : undefined;
+  const bin =
+    opts?.perryBin !== undefined && opts.perryBin.trim().length > 0
+      ? opts.perryBin.trim()
+      : resolvedWs
+        ? path.join(resolvedWs, ".perry", "bin", "perry.mjs")
+        : "perry";
+  if (/[\0\r\n]/.test(bin) || bin.startsWith("-")) {
+    throw new Error("Invalid perryBin: must not contain control characters or start with '-'");
+  }
+  const isJsBin = /\.(mjs|cjs|js)$/i.test(bin);
+  const gateArgs = [
+    `CRON_TZ=${tz} ${cronExpr}`,
+    ...(isJsBin ? [process.execPath, bin] : [bin]),
+    "watchers",
+    "gate",
+    "--platform",
+    "antigravity",
+    ...(resolvedWs ? ["--workspace", resolvedWs] : []),
+    ...(opts?.watcherId ? ["--id", opts.watcherId] : []),
+    "--run-agentapi",
+  ];
+
+  const grantSet = new Set<string>();
+  for (const tool of buildHeadlessAllowlist(schedule.approved_background_connectors)) {
+    if (isPerryToolName(tool)) continue;
+    const formatted = formatAntigravityAccessGrant(tool);
+    if (formatted !== null) {
+      grantSet.add(formatted);
+    }
+  }
+  const perryWatchersGrant = formatAntigravityAccessGrant("perry_watchers");
+  if (perryWatchersGrant !== null) {
+    grantSet.add(perryWatchersGrant);
+  }
   for (const item of activeWatchers) {
     if (
       item.watcher.action_mode === "auto_act" &&
@@ -610,7 +647,10 @@ export function generateAntigravityWatchersSidecar(
           !hasPaymentToolPattern(tool) &&
           SAFE_TOOL_NAME_RE.test(tool)
         ) {
-          grantSet.add(tool);
+          const formatted = formatAntigravityAccessGrant(tool);
+          if (formatted !== null) {
+            grantSet.add(formatted);
+          }
         }
       }
     }
@@ -620,9 +660,7 @@ export function generateAntigravityWatchersSidecar(
     workspace_uris?: string[];
     access_grants: string[];
   } = {
-    ...(workspaceDir && workspaceDir.trim().length > 0
-      ? { workspace_uris: [pathToFileURL(path.resolve(workspaceDir)).href] }
-      : {}),
+    ...(resolvedWs ? { workspace_uris: [pathToFileURL(resolvedWs).href] } : {}),
     access_grants: [...grantSet],
   };
 
@@ -630,15 +668,9 @@ export function generateAntigravityWatchersSidecar(
     builtin: "schedule",
     display_name: "Perry Watchers",
     description:
-      "Universal encrypted watcher sweep using isolated --watcher-mode access.",
+      "Deterministic zero-LLM watcher pre-gate that wakes Antigravity only when a watcher is due or deferred alerts are ready.",
     restart_policy: "always",
-    args: [
-      `CRON_TZ=${tz} ${cronExpr}`,
-      "agentapi",
-      "new-conversation",
-      "--",
-      prompt,
-    ],
+    args: gateArgs,
     agent_permissions: agentPermissions,
   };
 }
@@ -1907,11 +1939,40 @@ export class WatcherManager {
         opts?.workspaceDir ?? this.workspaceDir,
         { watcherId }
       );
+      const droppedTools: string[] = [];
+      const droppedSet = new Set<string>();
+      for (const item of targetWatchers) {
+        if (!item.watcher.enabled) continue;
+        if (item.watcher.action_mode !== "auto_act" || !item.watcher.auto_action) {
+          continue;
+        }
+        for (const tool of item.watcher.auto_action.allowed_tools ?? []) {
+          if (
+            !isPerryToolName(tool) &&
+            !hasPaymentToolPattern(tool) &&
+            !tool.includes("*") &&
+            !tool.includes("?") &&
+            SAFE_TOOL_NAME_RE.test(tool) &&
+            formatAntigravityAccessGrant(tool) === null &&
+            !droppedSet.has(tool)
+          ) {
+            droppedSet.add(tool);
+            droppedTools.push(tool);
+          }
+        }
+      }
+      const warnings =
+        droppedTools.length > 0
+          ? [
+              `Omitted unconvertible bare allowed_tools from Antigravity access_grants: ${droppedTools.join(", ")}. Use <server>/<tool>, <server>.<tool>, or mcp__<server>__<tool> for unattended Antigravity runs.`,
+            ]
+          : undefined;
       const instructions = [
-        `Antigravity setup (unified cron sweep every ${recommendedInterval} min in ${timezone}):`,
-        "1. Connect an isolated MCP profile running `perry mcp --watcher-mode`.",
-        "2. Paste the generated prompt into Cloud Automations, or review and enable the generated sidecar.json on desktop (disabled by default).",
-        "3. Confirm the narrow non-wildcard access_grants in the Antigravity UI before enabling.",
+        `Antigravity setup (zero-spam, ${timezone}):`,
+        "- Cloud / Phone: Do NOT create a 15-minute LLM watcher cron in cloud chat. Use 1-2 daily check-ins (morning focus / evening check-in) plus in-chat catch-up, or native event triggers / silent external webhooks for instant alerts.",
+        `- Desktop: Review and enable the generated pre-gate sidecar.json (disabled by default, every ${recommendedInterval} min). It runs \`perry watchers gate\` deterministically with zero LLM cost and wakes a conversation only when a watcher is due or deferred alerts are ready.`,
+        "- Confirm the narrow mcp(...) access_grants in the Antigravity UI before enabling.",
+        ...(warnings ? [`- Warning: ${warnings[0]}`] : []),
       ].join("\n");
       return {
         strategy,
@@ -1919,6 +1980,7 @@ export class WatcherManager {
         prompt,
         recommended_interval_minutes: recommendedInterval,
         sidecar,
+        ...(warnings ? { warnings } : {}),
       };
     }
 
@@ -1927,7 +1989,7 @@ export class WatcherManager {
         `Claude setup (${strategy}):`,
         "- Event-triggered GitHub watchers: create a Claude Cloud Routine triggered by GitHub events (or HTTP API) with Mobile Push enabled.",
         `- All other watchers (calendar, email, web, tasks, custom): create one shared Claude Cloud Routine (/schedule) every ${recommendedInterval} min in ${timezone} using official connectors and Mobile Push.`,
-        "- Connect an isolated `perry mcp --watcher-mode` profile and keep the Silence-on-Git rule (send nothing when there are no new items).",
+        "- If using an isolated `perry mcp --watcher-mode` profile, register it explicitly as a separate stdio MCP server and keep the Silence-on-Git rule (send nothing when there are no new items).",
       ].join("\n");
       return {
         strategy,
@@ -1940,7 +2002,7 @@ export class WatcherManager {
     const instructions = [
       `Codex setup (${strategy} — event triggers and cron schedules are separate automations in Codex):`,
       "- Event-Triggered Automation (Scheduled section): use native Gmail or GitHub triggers for email/github watchers (instant delivery into Scheduled inbox).",
-      `- Scheduled Automation (single sweep): run every ${recommendedInterval} min in ${timezone} for calendar, web, tasks, and custom watchers using an isolated \`perry mcp --watcher-mode\` profile.`,
+      `- Scheduled Automation (single sweep): run every ${recommendedInterval} min in ${timezone} for calendar, web, tasks, and custom watchers; register an isolated \`perry mcp --watcher-mode\` stdio profile explicitly if used.`,
       "- Speed tip: to get near-instant alerts for a calendar, tracker, or other service without custom scripts, turn on that service's built-in email notifications to Gmail so Codex's native Gmail trigger catches them automatically.",
     ].join("\n");
     return {

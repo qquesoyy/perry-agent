@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import {
   access,
+  chmod,
   mkdir,
   mkdtemp,
   readFile,
@@ -280,6 +281,17 @@ test("all three platform adapters are non-destructive, idempotent, and cleanly r
       )
     );
     assert.equal(morningSidecar.builtin, "schedule");
+    assert.ok(
+      morningSidecar.agent_permissions?.workspace_uris?.some((u: string) =>
+        u.startsWith("file://")
+      )
+    );
+    assert.equal(
+      await exists(
+        path.join(homeDir, ".gemini", "config", "sidecars", "perry-agent-reminders", "sidecar.json")
+      ),
+      false
+    );
 
     // user_config.json MUST NEVER be touched to auto-enable sidecars!
     const userConfigAfter = await readFile(
@@ -3382,6 +3394,184 @@ test("hook post-tool-use emits strict {} for antigravity and full JSON for claud
       approval_id: claudeApproval.approval_id,
       status: "executed",
     });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("perry watchers gate stays silent when closed, wakes mock agentapi when due, and exits 1 without key", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-watchers-gate-"));
+  try {
+    const workspaceDir = path.join(root, "ws");
+    const keyStr = generateMasterKey();
+    const keyBuf = parseMasterKey(keyStr);
+    const store = new VaultStore(path.join(workspaceDir, "vault"), keyBuf);
+    const trust = new TrustManager(store);
+    const manager = new WatcherManager(store, trust, { workspaceDir });
+    await store.ensureInitialized();
+
+    const logPath = path.join(root, "agentapi-calls.json");
+    const mockAgentApi = path.join(root, "mock-agentapi.mjs");
+    await writeFile(
+      mockAgentApi,
+      [
+        "#!/usr/bin/env node",
+        "import { appendFileSync } from 'node:fs';",
+        `const logPath = ${JSON.stringify(logPath)};`,
+        "appendFileSync(logPath, JSON.stringify({ argv: process.argv.slice(2) }) + '\\n', 'utf8');",
+        "process.exit(0);",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    await chmod(mockAgentApi, 0o755);
+
+    const runGate = async (
+      args: string[],
+      env: NodeJS.ProcessEnv = { PERRY_VAULT_KEY: keyStr }
+    ) => {
+      const stdoutBuf: string[] = [];
+      const stderrBuf: string[] = [];
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.on("data", (c) => stdoutBuf.push(String(c)));
+      stderr.on("data", (c) => stderrBuf.push(String(c)));
+      const exitCode = await runCli(
+        ["watchers", "gate", "--workspace", workspaceDir, ...args],
+        { env, cwd: workspaceDir, homeDir: root, stdout, stderr, isTTY: false }
+      );
+      return { exitCode, stdout: stdoutBuf.join(""), stderr: stderrBuf.join("") };
+    };
+
+    const readCalls = async (): Promise<Array<{ argv: string[] }>> => {
+      if (!(await exists(logPath))) return [];
+      const raw = (await readFile(logPath, "utf8")).trim();
+      if (!raw) return [];
+      return raw.split("\n").map((line) => JSON.parse(line) as { argv: string[] });
+    };
+
+    // 1. Missing PERRY_VAULT_KEY exits 1, writes diagnostic to stderr, never spawns agentapi
+    const noKey = await runGate(["--run-agentapi", "--agentapi-bin", mockAgentApi], {});
+    assert.equal(noKey.exitCode, 1);
+    assert.ok(noKey.stderr.trim().length > 0);
+    assert.doesNotMatch(noKey.stderr, /perry_v1_/);
+    assert.equal((await readCalls()).length, 0);
+
+    // 2. Closed gate (no due watchers, no deferred alerts) stays completely silent and never spawns agentapi
+    const closedPlain = await runGate(["--run-agentapi", "--agentapi-bin", mockAgentApi]);
+    assert.equal(closedPlain.exitCode, 0, closedPlain.stderr);
+    assert.equal(closedPlain.stdout, "");
+    assert.equal((await readCalls()).length, 0);
+
+    const closedJson = await runGate(["--json", "--run-agentapi", "--agentapi-bin", mockAgentApi]);
+    assert.equal(closedJson.exitCode, 0, closedJson.stderr);
+    assert.deepEqual(JSON.parse(closedJson.stdout), {
+      should_wake: false,
+      due_ids: [],
+      deferred_count: 0,
+    });
+    assert.equal((await readCalls()).length, 0);
+
+    // 3. Invalid --model and --agentapi-bin are rejected before spawning
+    for (const badArgs of [
+      ["--model", "-bad"],
+      ["--model", "flash lite"],
+      ["--agentapi-bin", "-bad"],
+      ["--agentapi-bin", "   "],
+    ]) {
+      const badRes = await runGate([...badArgs, "--run-agentapi"]);
+      assert.equal(badRes.exitCode, 1, `Expected exit 1 for ${badArgs.join(" ")}`);
+      assert.ok(badRes.stderr.trim().length > 0);
+    }
+
+    // 4. Open gate (due watcher + deferred alert) without --run-agentapi emits JSON prompt
+    await store.put("schedule", "default", {
+      timezone: "UTC",
+      morning_time: "08:30",
+      evening_time: "20:30",
+      weekly_day: 0,
+      weekly_time: "18:00",
+      quiet_hours_start: "00:00",
+      quiet_hours_end: "00:00",
+      max_notifications_per_hour: 5,
+      enabled_rituals: ["morning", "evening", "weekly", "reminders"],
+    });
+    const dueWatcher = await manager.upsert({
+      title: "VIP Mail",
+      source_kind: "email",
+      condition: "Email from VIP",
+    });
+    await manager.recordCheck({
+      id: dueWatcher.id,
+      status: "deferred_quiet",
+      deferred_alerts: [
+        {
+          item_key: "msg-1",
+          title: "Urgent VIP note",
+          summary: "Check schedule",
+          urgency: "urgent",
+        },
+      ],
+      checked_at: "2020-01-01T00:00:00Z",
+    });
+
+    const openDry = await runGate(["--platform", "antigravity", "--json"]);
+    assert.equal(openDry.exitCode, 0, openDry.stderr);
+    const parsedOpen = JSON.parse(openDry.stdout) as {
+      should_wake: boolean;
+      due_ids: string[];
+      deferred_count: number;
+      prompt: string;
+    };
+    assert.equal(parsedOpen.should_wake, true);
+    assert.deepEqual(parsedOpen.due_ids, [dueWatcher.id]);
+    assert.equal(parsedOpen.deferred_count, 1);
+    assert.ok(parsedOpen.prompt.includes(dueWatcher.id));
+    assert.ok(parsedOpen.prompt.includes("VIP Mail"));
+    assert.match(parsedOpen.prompt, /record_check/);
+    assert.equal((await readCalls()).length, 0);
+
+    // 5. Open gate with --run-agentapi invokes mock binary with expected argv
+    const openRun = await runGate([
+      "--platform",
+      "antigravity",
+      "--run-agentapi",
+      "--agentapi-bin",
+      mockAgentApi,
+      "--model",
+      "flash_lite",
+    ]);
+    assert.equal(openRun.exitCode, 0, openRun.stderr);
+    const calls = await readCalls();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].argv[0], "new-conversation");
+    assert.equal(calls[0].argv[1], "--model=flash_lite");
+    assert.equal(calls[0].argv[2], "--");
+    assert.ok(calls[0].argv[3].includes(dueWatcher.id));
+    assert.ok(calls[0].argv[3].includes("VIP Mail"));
+
+    // 6. Non-zero exit from agentapi is propagated with stderr
+    const mockAgentApiFail = path.join(root, "mock-agentapi-fail.mjs");
+    await writeFile(
+      mockAgentApiFail,
+      [
+        "#!/usr/bin/env node",
+        "process.stderr.write('agentapi boom\\n');",
+        "process.exit(7);",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    await chmod(mockAgentApiFail, 0o755);
+    const failRun = await runGate([
+      "--platform",
+      "antigravity",
+      "--run-agentapi",
+      "--agentapi-bin",
+      mockAgentApiFail,
+    ]);
+    assert.equal(failRun.exitCode, 7);
+    assert.match(failRun.stderr, /agentapi boom/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

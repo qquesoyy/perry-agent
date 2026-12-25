@@ -5,6 +5,7 @@ import { access, lstat, mkdir, open, readdir, rename, rmdir, unlink, type FileHa
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { pathToFileURL } from "node:url";
 import { TrustManager } from "../core/trust.js";
 import {
   WatcherManager,
@@ -12,6 +13,7 @@ import {
 } from "../core/watchers.js";
 import type { RitualType, ScheduleConfig } from "../types.js";
 import type { VaultStore } from "../vault/store.js";
+import { formatAntigravityAccessGrant } from "./allowlist.js";
 import {
   buildHeadlessAllowlist,
   canonicalRitualType,
@@ -336,10 +338,25 @@ export function generateWindowsSchtasksArgs(
   return [...base, "/SC", "HOURLY", "/MO", "1"];
 }
 
+const RITUAL_DISPLAY_NAMES: Record<CanonicalRitualType, string> = {
+  morning: "Perry: Morning Focus",
+  evening: "Perry: Evening Check-In",
+  weekly: "Perry: Weekly Review",
+  reminders: "Perry: Reminders",
+};
+
+const RITUAL_DESCRIPTIONS: Record<CanonicalRitualType, string> = {
+  morning: "Daily morning Chief-of-Staff focus briefing with calm mobile-first priorities.",
+  evening: "Daily evening partner check-in to close loops and prep tomorrow calmly.",
+  weekly: "Weekly review of goals, habits, drift, and next week's focus.",
+  reminders: "Hourly reminder check that stays silent when nothing is due.",
+};
+
 export function generateAntigravitySidecar(
   ritual: RitualType,
   schedule: ScheduleConfig,
-  timezone: string
+  timezone: string,
+  workspaceDir?: string
 ): Record<string, unknown> {
   const canonical = canonicalRitualType(ritual);
   const tz = assertValidTimezone(timezone);
@@ -356,26 +373,51 @@ export function generateAntigravitySidecar(
 
   const quietStart = parseTime(schedule.quiet_hours_start, "quiet_hours_start").text;
   const quietEnd = parseTime(schedule.quiet_hours_end, "quiet_hours_end").text;
-  const accessGrants = buildHeadlessAllowlist(schedule.approved_background_connectors);
+  const grantSet = new Set<string>();
+  for (const rawTool of buildHeadlessAllowlist(schedule.approved_background_connectors)) {
+    const formatted = formatAntigravityAccessGrant(rawTool);
+    if (formatted !== null) {
+      grantSet.add(formatted);
+    }
+  }
+  const accessGrants = [...grantSet];
   const quietRule = `Respect quiet hours (${quietStart}-${quietEnd} ${tz}) and do not send notifications during quiet hours.`;
   const silenceRule =
     canonical === "reminders"
       ? " Follow the silence rule: if there are zero due/overdue tasks and zero pending approvals, stay silent and do not notify."
       : "";
   const prompt = [
-    `Run the Perry "${canonical}" ritual using read-only MCP access (perry mcp --read-only).`,
-    `First check perry_schedule (list_runs) for today's local date in ${tz} to avoid duplicate runs.`,
+    `Run the Perry "${canonical}" ritual.`,
+    `First check perry_schedule (list_runs) for local_date in ${tz} to avoid duplicate runs.`,
     `${quietRule}${silenceRule}`,
-    "Use read-only tools only, produce a concise mobile-first summary, and never write to perry_schedule, perry_approvals, or perry_memory; ritual run recording is handled out-of-band by perry run-ritual.",
+    "Call perry_session_briefing and deliver a warm, mobile-first Chief-of-Staff and partner note (1-4 live sentences plus optional 3-5 short bullets, zero plumbing jargon).",
+    'Then call perry_schedule (record_run) with status: "completed" so missed_rituals does not falsely re-trigger in chat.',
   ].join(" ");
+
+  const agentPermissions: {
+    workspace_uris?: string[];
+    access_grants: string[];
+  } = {
+    ...(workspaceDir && workspaceDir.trim().length > 0
+      ? { workspace_uris: [pathToFileURL(path.resolve(workspaceDir)).href] }
+      : {}),
+    access_grants: accessGrants,
+  };
 
   return {
     builtin: "schedule",
+    display_name: RITUAL_DISPLAY_NAMES[canonical],
+    description: RITUAL_DESCRIPTIONS[canonical],
     restart_policy: "always",
-    args: [`CRON_TZ=${tz} ${cronExpr}`, "agentapi", "new-conversation", "--", prompt],
-    agent_permissions: {
-      access_grants: accessGrants,
-    },
+    args: [
+      `CRON_TZ=${tz} ${cronExpr}`,
+      "agentapi",
+      "new-conversation",
+      "--model=flash_lite",
+      "--",
+      prompt,
+    ],
+    agent_permissions: agentPermissions,
   };
 }
 
@@ -469,12 +511,20 @@ export async function applyLocalSchedules(
     }
 
     // Generate disabled-by-default Antigravity sidecar templates.
+    // Skip hourly reminders sidecar (OS schedulers handle silent hourly checks).
     // NEVER read, create, or modify Antigravity user_config.json.
-    const sidecar = generateAntigravitySidecar(ritual, schedule, timezone);
-    artifacts.push({
-      targetPath: path.join(root, ".gemini", "config", "sidecars", `perry-agent-${ritual}`, "sidecar.json"),
-      content: `${JSON.stringify(sidecar, null, 2)}\n`,
-    });
+    if (ritual !== "reminders") {
+      const sidecar = generateAntigravitySidecar(
+        ritual,
+        schedule,
+        timezone,
+        opts.workspaceDir
+      );
+      artifacts.push({
+        targetPath: path.join(root, ".gemini", "config", "sidecars", `perry-agent-${ritual}`, "sidecar.json"),
+        content: `${JSON.stringify(sidecar, null, 2)}\n`,
+      });
+    }
   }
 
   const watchersSidecarPath = path.join(
@@ -496,7 +546,8 @@ export async function applyLocalSchedules(
       enabledWatchers,
       schedule,
       timezone,
-      opts.workspaceDir
+      opts.workspaceDir,
+      { perryBin }
     );
     artifacts.push({
       targetPath: watchersSidecarPath,

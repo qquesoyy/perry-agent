@@ -974,12 +974,50 @@ test("renderSetup covers antigravity sidecar, claude hybrid, and codex split + n
       sidecar.agent_permissions?.workspace_uris?.some((u) => u.startsWith("file://"))
     );
     assert.ok(
-      sidecar.agent_permissions?.access_grants?.includes("mcp__gcal__create_event")
+      sidecar.agent_permissions?.access_grants?.includes("mcp(gcal/create_event)")
     );
-    assert.ok(sidecar.agent_permissions?.access_grants?.includes("gcal.list_events"));
+    assert.ok(
+      sidecar.agent_permissions?.access_grants?.includes("mcp(gcal/list_events)")
+    );
+    assert.ok(
+      sidecar.agent_permissions?.access_grants?.includes("mcp(perry-agent/perry_watchers)")
+    );
     assert.equal(
-      sidecar.agent_permissions?.access_grants?.includes("mcp__gcal__forbidden_paused"),
+      sidecar.agent_permissions?.access_grants?.includes("mcp(gcal/forbidden_paused)"),
       false
+    );
+    assert.match(anti.instructions, /cloud/i);
+    assert.match(anti.instructions, /desktop/i);
+    assert.match(anti.instructions, /15/);
+    assert.doesNotMatch(anti.prompt, /perry mcp --watcher-mode/);
+
+    // Bare external tool remains valid in upsert/setMode, is omitted from Antigravity access_grants, and triggers warnings
+    const bareWatcher = await manager.upsert({
+      title: "Bare tool watcher",
+      source_kind: "calendar",
+      condition: "bare tool booking",
+      action_mode: "auto_act",
+      confirmed_auto_act: true,
+      auto_action: {
+        category: "calendar_write",
+        instruction: "Mirror event",
+        target_scope: "Mirror calendar",
+        allowed_tools: ["calendar_list_events"],
+      },
+    });
+    const antiBare = await manager.renderSetup("antigravity", bareWatcher.id, {
+      workspaceDir,
+    });
+    const bareGrants =
+      (
+        antiBare.sidecar as {
+          agent_permissions?: { access_grants?: string[] };
+        }
+      ).agent_permissions?.access_grants ?? [];
+    assert.equal(bareGrants.includes("calendar_list_events"), false);
+    assert.ok(
+      antiBare.warnings?.some((w) => w.includes("calendar_list_events")),
+      `Expected warning mentioning calendar_list_events, got: ${JSON.stringify(antiBare.warnings)}`
     );
 
     const claude = await manager.renderSetup("claude");
@@ -1079,8 +1117,8 @@ test("fix round 1 regressions: ackDeferred hash check, allowlist filter, seed va
           agent_permissions?: { access_grants?: string[] };
         }
       ).agent_permissions?.access_grants ?? [];
-    assert.ok(grants.includes("gcal.list_events"));
-    assert.ok(grants.includes("mcp__gcal__create_event"));
+    assert.ok(grants.includes("mcp(gcal/list_events)"));
+    assert.ok(grants.includes("mcp(gcal/create_event)"));
     assert.equal(grants.includes("shell.exec"), false);
     assert.equal(grants.includes("gmail.send_email"), false);
     assert.equal(grants.includes("payments.charge"), false);
@@ -1223,9 +1261,9 @@ test("fix round 2 regressions: perry_ isolation, atomic executed_actions, future
           agent_permissions?: { access_grants?: string[] };
         }
       ).agent_permissions?.access_grants ?? [];
-    assert.ok(grants.includes("perry_watchers"));
-    assert.ok(grants.includes("gcal.list_events"));
-    assert.ok(grants.includes("mcp__gcal__create_event"));
+    assert.ok(grants.includes("mcp(perry-agent/perry_watchers)"));
+    assert.ok(grants.includes("mcp(gcal/list_events)"));
+    assert.ok(grants.includes("mcp(gcal/create_event)"));
     for (const otherPerryTool of [
       "perry_session_briefing",
       "perry_tasks",
@@ -1238,6 +1276,7 @@ test("fix round 2 regressions: perry_ isolation, atomic executed_actions, future
       "perry_schedule",
     ]) {
       assert.equal(grants.includes(otherPerryTool), false);
+      assert.equal(grants.includes(`mcp(perry-agent/${otherPerryTool})`), false);
     }
 
     // 2. recordCheck validates all executed_actions before writing ANY audit entry
@@ -1553,8 +1592,8 @@ test("security fix wave: unified payment/perry guards, empty allowed_tools rejec
         `sidecar must exclude forbidden tool ${tool}`
       );
     }
-    assert.ok(sidecarGrants.includes("perry_watchers"));
-    assert.ok(sidecarGrants.includes("google_calendar_create_event"));
+    assert.ok(sidecarGrants.includes("mcp(perry-agent/perry_watchers)"));
+    assert.equal(sidecarGrants.includes("google_calendar_create_event"), false);
 
     // 3. Defense-in-depth: forged category-wide grant and forged empty allowed_tools grant cannot match forbidden tools
     const legit = await issueWatcherGrant({

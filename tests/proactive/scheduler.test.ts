@@ -8,6 +8,7 @@ import { VaultStore } from "../../src/vault/store.js";
 import { DEFAULT_SCHEDULE_CONFIG } from "../../src/core/briefing.js";
 import { TrustManager } from "../../src/core/trust.js";
 import { WatcherManager } from "../../src/core/watchers.js";
+import { formatAntigravityAccessGrant } from "../../src/proactive/allowlist.js";
 import {
   applyLocalSchedules,
   generateAntigravitySidecar,
@@ -137,35 +138,138 @@ test("generateWindowsSchtasksArgs returns valid schtasks argv arrays and rejects
   );
 });
 
-test("generateAntigravitySidecar emits valid sidecar schema with CRON_TZ, --, restart_policy always, and read-only grants", () => {
-  const sidecar = generateAntigravitySidecar("morning", SAMPLE_SCHEDULE, "Europe/Moscow");
+test("formatAntigravityAccessGrant converts valid MCP tools and rejects wildcards, payments, unauthorized perry tools, and bare names", () => {
+  assert.equal(
+    formatAntigravityAccessGrant("perry_session_briefing"),
+    "mcp(perry-agent/perry_session_briefing)"
+  );
+  assert.equal(
+    formatAntigravityAccessGrant("perry_watchers"),
+    "mcp(perry-agent/perry_watchers)"
+  );
+  assert.equal(
+    formatAntigravityAccessGrant("perry_schedule"),
+    "mcp(perry-agent/perry_schedule)"
+  );
+  assert.equal(
+    formatAntigravityAccessGrant("perry_memory"),
+    "mcp(perry-agent/perry_memory)"
+  );
+  assert.equal(
+    formatAntigravityAccessGrant("mcp(perry-agent/perry_session_briefing)"),
+    "mcp(perry-agent/perry_session_briefing)"
+  );
+  assert.equal(
+    formatAntigravityAccessGrant("mcp__gcal__create_event"),
+    "mcp(gcal/create_event)"
+  );
+  assert.equal(
+    formatAntigravityAccessGrant("gcal/list_events"),
+    "mcp(gcal/list_events)"
+  );
+  assert.equal(
+    formatAntigravityAccessGrant("gcal.list_events"),
+    "mcp(gcal/list_events)"
+  );
+  assert.equal(
+    formatAntigravityAccessGrant("mcp(gcal/list_events)"),
+    "mcp(gcal/list_events)"
+  );
+
+  for (const rejected of [
+    "",
+    "   ",
+    "gcal list_events",
+    "mcp(*)",
+    "*",
+    "gcal/list_*",
+    "gcal/list_?",
+    "stripe_charge",
+    "mcp(stripe/pay)",
+    "mcp(gcal/create_invoice)",
+    "perry_trust",
+    "perry_onboarding",
+    "perry_files_index",
+    "mcp(perry-agent/perry_trust)",
+    "mcp(evil/perry_watchers)",
+    "mcp__evil__perry_watchers",
+    "calendar_list_events",
+    "google_calendar_create_event",
+    "a.b.c",
+    "mcp__a__b__c",
+  ]) {
+    assert.equal(
+      formatAntigravityAccessGrant(rejected),
+      null,
+      `Expected null for ${JSON.stringify(rejected)}`
+    );
+  }
+});
+
+test("generateAntigravitySidecar emits valid sidecar schema with CRON_TZ, --model=flash_lite, workspace_uris, record_run, and mcp(...) grants", () => {
+  const scheduleWithValidExternal: ScheduleConfig = {
+    ...SAMPLE_SCHEDULE,
+    approved_background_connectors: [
+      ...(SAMPLE_SCHEDULE.approved_background_connectors ?? []),
+      "gcal.list_events",
+    ],
+  };
+  const workspaceDir = path.join(os.tmpdir(), "perry-ws-demo");
+  const sidecar = generateAntigravitySidecar(
+    "morning",
+    scheduleWithValidExternal,
+    "Europe/Moscow",
+    workspaceDir
+  );
   assert.equal(sidecar.builtin, "schedule");
+  assert.equal(sidecar.display_name, "Perry: Morning Focus");
+  assert.ok(typeof sidecar.description === "string" && sidecar.description.length > 0);
   assert.equal(sidecar.restart_policy, "always");
   assert.ok(Array.isArray(sidecar.args));
   const args = sidecar.args as string[];
   assert.equal(args[0], "CRON_TZ=Europe/Moscow 30 8 * * *");
+  assert.ok(args.includes("--model=flash_lite"));
   assert.ok(args.includes("--"));
+  assert.ok(args.indexOf("--model=flash_lite") < args.indexOf("--"));
   const prompt = args[args.indexOf("--") + 1];
   assert.match(prompt, /quiet hours/i);
   assert.match(prompt, /22:00-08:00/);
-  assert.match(prompt, /perry mcp --read-only/);
-  assert.equal(prompt.includes("record_run"), false);
+  assert.match(prompt, /perry_session_briefing/);
+  assert.match(prompt, /record_run/);
+  assert.match(prompt, /completed/);
 
-  const perms = sidecar.agent_permissions as { access_grants: string[] };
+  const perms = sidecar.agent_permissions as {
+    workspace_uris?: string[];
+    access_grants: string[];
+  };
   assert.ok(perms && Array.isArray(perms.access_grants));
-  assert.ok(perms.access_grants.includes("perry_session_briefing"));
-  assert.ok(perms.access_grants.includes("calendar_list_events"));
+  assert.ok(perms.workspace_uris?.some((u) => u.startsWith("file://")));
+  assert.ok(perms.access_grants.includes("mcp(perry-agent/perry_session_briefing)"));
+  assert.ok(perms.access_grants.includes("mcp(perry-agent/perry_schedule)"));
+  assert.ok(perms.access_grants.includes("mcp(gcal/list_events)"));
+  assert.equal(perms.access_grants.includes("calendar_list_events"), false);
+  assert.equal(perms.access_grants.includes("perry_session_briefing"), false);
   for (const grant of perms.access_grants) {
     assert.equal(grant.includes("*"), false, `Wildcard grant forbidden: ${grant}`);
+    assert.match(grant, /^mcp\([^/\s]+\/[^/\s]+\)$/);
   }
   assert.equal(perms.access_grants.includes("gmail_send"), false);
   assert.equal(perms.access_grants.includes("files_delete"), false);
   assert.equal(perms.access_grants.includes("stripe_pay"), false);
 
+  const evening = generateAntigravitySidecar("evening", SAMPLE_SCHEDULE, "UTC");
+  assert.equal(evening.display_name, "Perry: Evening Check-In");
+  assert.equal(
+    "workspace_uris" in (evening.agent_permissions as Record<string, unknown>),
+    false
+  );
+
   const weekly = generateAntigravitySidecar("weekly", SAMPLE_SCHEDULE, "UTC");
+  assert.equal(weekly.display_name, "Perry: Weekly Review");
   assert.equal((weekly.args as string[])[0], "CRON_TZ=UTC 15 18 * * 0");
 
   const reminders = generateAntigravitySidecar("deadline", SAMPLE_SCHEDULE, "UTC");
+  assert.equal(reminders.display_name, "Perry: Reminders");
   const reminderArgs = reminders.args as string[];
   assert.equal(reminderArgs[0], "CRON_TZ=UTC 0 * * * *");
   const reminderPrompt = reminderArgs[reminderArgs.indexOf("--") + 1];
@@ -204,8 +308,16 @@ test("applyLocalSchedules writes artifacts inside configRoot, supports dryRun, d
       configRoot: path.join(configRoot, "mac"),
       perryBin: "/opt/perry/bin/perry",
     });
-    // 4 canonical rituals (deadline deduplicated with reminders) * (plist + sidecar) = 8
-    assert.equal(mac.applied.length, 8);
+    // 4 canonical OS plists (deadline deduplicated with reminders) + 3 Antigravity sidecars (no hourly reminders sidecar) = 7
+    assert.equal(mac.applied.length, 7);
+    assert.equal(
+      mac.applied.some((p) => p.includes("perry-agent-reminders")),
+      false
+    );
+    assert.equal(
+      mac.applied.some((p) => p.endsWith("io.perry-agent.reminders.plist")),
+      true
+    );
     for (const target of mac.applied) {
       assert.equal(await exists(target), true);
       assert.equal(target.includes("user_config.json"), false);
@@ -227,8 +339,12 @@ test("applyLocalSchedules writes artifacts inside configRoot, supports dryRun, d
       configRoot: path.join(configRoot, "linux"),
       perryBin: "/usr/local/bin/perry",
     });
-    // 4 rituals * (service + timer + sidecar) = 12
-    assert.equal(linux.applied.length, 12);
+    // 4 rituals * (service + timer) + 3 sidecars = 11
+    assert.equal(linux.applied.length, 11);
+    assert.equal(
+      linux.applied.some((p) => p.endsWith(path.join("perry-agent-reminders", "sidecar.json"))),
+      false
+    );
     for (const target of linux.applied) {
       assert.equal(await exists(target), true);
       assert.equal(target.includes("user_config.json"), false);
@@ -241,8 +357,12 @@ test("applyLocalSchedules writes artifacts inside configRoot, supports dryRun, d
       configRoot: path.join(configRoot, "win"),
       perryBin: "C:\\Tools\\perry.exe",
     });
-    // 4 rituals * (schtasks spec + sidecar) = 8
-    assert.equal(win.applied.length, 8);
+    // 4 schtasks specs + 3 sidecars = 7
+    assert.equal(win.applied.length, 7);
+    assert.equal(
+      win.applied.some((p) => p.endsWith(path.join("perry-agent-reminders", "sidecar.json"))),
+      false
+    );
     for (const target of win.applied) {
       assert.equal(await exists(target), true);
       assert.equal(target.includes("user_config.json"), false);
@@ -259,7 +379,7 @@ test("applyLocalSchedules writes artifacts inside configRoot, supports dryRun, d
       dryRun: true,
       configRoot: path.join(configRoot, "default"),
     });
-    assert.equal(defaultPlan.applied.length, 8);
+    assert.equal(defaultPlan.applied.length, 7);
 
     const defaultWritten = await applyLocalSchedules(emptyVaultStore, {
       platform: "darwin",
@@ -395,7 +515,7 @@ test("scheduler wraps JS scripts in process.execPath, rejects .ts in resolveDefa
   }
 });
 
-test("generateAntigravityWatchersSidecar validates timezone, omits workspace_uris when unset, clamps cron, and isolates grants", async () => {
+test("generateAntigravityWatchersSidecar validates timezone, emits pre-gate args, omits workspace_uris when unset, clamps cron, and formats mcp(...) grants", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "perry-watchers-sidecar-"));
   try {
     const key = parseMasterKey(generateMasterKey());
@@ -414,7 +534,7 @@ test("generateAntigravityWatchersSidecar validates timezone, omits workspace_uri
         category: "calendar_write",
         instruction: "Create mirror event",
         target_scope: "Stability calendar",
-        allowed_tools: ["google_calendar_create_event"],
+        allowed_tools: ["mcp__gcal__create_event", "google_calendar_create_event"],
       },
     });
     const pausedWatcher = await manager.upsert({
@@ -428,7 +548,7 @@ test("generateAntigravityWatchersSidecar validates timezone, omits workspace_uri
         category: "calendar_write",
         instruction: "Should not grant",
         target_scope: "None",
-        allowed_tools: ["google_calendar_delete_paused"],
+        allowed_tools: ["mcp__gcal__delete_paused"],
       },
     });
     await manager.pause(pausedWatcher.id);
@@ -436,9 +556,17 @@ test("generateAntigravityWatchersSidecar validates timezone, omits workspace_uri
     const list = await manager.list();
     assert.equal(list.length, 2);
 
+    const scheduleWithGcal: ScheduleConfig = {
+      ...SAMPLE_SCHEDULE,
+      approved_background_connectors: [
+        ...(SAMPLE_SCHEDULE.approved_background_connectors ?? []),
+        "gcal.list_events",
+      ],
+    };
+
     const sidecarNoWs = generateAntigravityWatchersSidecar(
       list,
-      SAMPLE_SCHEDULE,
+      scheduleWithGcal,
       "Europe/Moscow"
     );
     assert.equal(sidecarNoWs.builtin, "schedule");
@@ -447,24 +575,47 @@ test("generateAntigravityWatchersSidecar validates timezone, omits workspace_uri
     assert.ok(typeof sidecarNoWs.description === "string" && sidecarNoWs.description.length > 0);
     const args = sidecarNoWs.args as string[];
     assert.equal(args[0], "CRON_TZ=Europe/Moscow */15 * * * *");
-    const prompt = args[args.indexOf("--") + 1];
-    assert.match(prompt, /perry mcp --watcher-mode/);
+    assert.equal(args.includes("agentapi"), false);
+    assert.equal(args.includes("new-conversation"), false);
+    assert.ok(args.includes("watchers"));
+    assert.ok(args.includes("gate"));
+    assert.ok(args.includes("--platform"));
+    assert.ok(args.includes("antigravity"));
+    assert.ok(args.includes("--run-agentapi"));
     const perms = sidecarNoWs.agent_permissions as {
       workspace_uris?: string[];
       access_grants: string[];
     };
     assert.equal("workspace_uris" in perms, false);
-    assert.ok(perms.access_grants.includes("google_calendar_create_event"));
-    assert.ok(perms.access_grants.includes("calendar_list_events"));
-    assert.ok(perms.access_grants.includes("perry_watchers"));
+    assert.ok(perms.access_grants.includes("mcp(gcal/create_event)"));
+    assert.ok(perms.access_grants.includes("mcp(gcal/list_events)"));
+    assert.ok(perms.access_grants.includes("mcp(perry-agent/perry_watchers)"));
+    assert.equal(perms.access_grants.includes("google_calendar_create_event"), false);
+    assert.equal(perms.access_grants.includes("calendar_list_events"), false);
     assert.equal(perms.access_grants.includes("perry_session_briefing"), false);
-    assert.equal(perms.access_grants.includes("google_calendar_delete_paused"), false);
+    assert.equal(perms.access_grants.includes("mcp(perry-agent/perry_session_briefing)"), false);
+    assert.equal(perms.access_grants.includes("mcp(gcal/delete_paused)"), false);
     assert.equal(perms.access_grants.includes("gmail_send"), false);
     assert.equal(perms.access_grants.includes("stripe_pay"), false);
     for (const grant of perms.access_grants) {
       assert.equal(grant.includes("*"), false, `Wildcard grant forbidden: ${grant}`);
       assert.equal(grant.includes("?"), false, `Wildcard grant forbidden: ${grant}`);
+      assert.match(grant, /^mcp\([^/\s]+\/[^/\s]+\)$/);
     }
+
+    const sidecarJsBin = generateAntigravityWatchersSidecar(
+      list,
+      scheduleWithGcal,
+      "Europe/Moscow",
+      "/tmp/my-perry-ws",
+      { watcherId: autoWatcher.id, perryBin: "/opt/perry/bin/perry.mjs" }
+    );
+    const jsArgs = sidecarJsBin.args as string[];
+    assert.equal(jsArgs[1], process.execPath);
+    assert.equal(jsArgs[2], "/opt/perry/bin/perry.mjs");
+    assert.ok(jsArgs.includes("--workspace"));
+    assert.ok(jsArgs.includes("--id"));
+    assert.ok(jsArgs.includes(autoWatcher.id));
 
     assert.throws(() =>
       generateAntigravityWatchersSidecar([autoWatcher], SAMPLE_SCHEDULE, "Invalid/Zone")
@@ -488,7 +639,7 @@ test("applyLocalSchedules emits perry-agent-watchers/sidecar.json only when enab
     const configRoot = path.join(dir, "home");
     await store.put("schedule", "default", SAMPLE_SCHEDULE, { mergeFields: false });
 
-    // Paused watcher alone must NOT emit watchers sidecar (keeps darwin count at 8)
+    // Paused watcher alone must NOT emit watchers sidecar (keeps darwin count at 7: 4 plists + 3 ritual sidecars)
     const paused = await manager.upsert({
       title: "Paused",
       source_kind: "calendar",
@@ -502,13 +653,13 @@ test("applyLocalSchedules emits perry-agent-watchers/sidecar.json only when enab
       perryBin: "/usr/local/bin/perry",
       workspaceDir,
     });
-    assert.equal(onlyPaused.applied.length, 8);
+    assert.equal(onlyPaused.applied.length, 7);
     assert.equal(
       onlyPaused.applied.some((p) => p.includes("perry-agent-watchers")),
       false
     );
 
-    // Enable 1 auto_act watcher with exact tool
+    // Enable 1 auto_act watcher with exact namespaced tool
     await manager.upsert({
       title: "Calendar mirror",
       source_kind: "calendar",
@@ -519,7 +670,7 @@ test("applyLocalSchedules emits perry-agent-watchers/sidecar.json only when enab
         category: "calendar_write",
         instruction: "Create mirror event",
         target_scope: "Stability calendar",
-        allowed_tools: ["google_calendar_create_event"],
+        allowed_tools: ["mcp__gcal__create_event"],
       },
     });
     const withWatcher = await applyLocalSchedules(store, {
@@ -529,7 +680,7 @@ test("applyLocalSchedules emits perry-agent-watchers/sidecar.json only when enab
       perryBin: "/usr/local/bin/perry",
       workspaceDir,
     });
-    assert.equal(withWatcher.applied.length, 9);
+    assert.equal(withWatcher.applied.length, 8);
     const watchersPath = withWatcher.applied.find((p) =>
       p.endsWith(path.join("perry-agent-watchers", "sidecar.json"))
     );
@@ -541,16 +692,24 @@ test("applyLocalSchedules emits perry-agent-watchers/sidecar.json only when enab
     };
     assert.ok(parsed.display_name);
     assert.ok(parsed.args?.[0]?.startsWith("CRON_TZ=Europe/Moscow "));
-    const prompt = parsed.args?.[parsed.args.indexOf("--") + 1] ?? "";
-    assert.match(prompt, /perry mcp --watcher-mode/);
+    assert.ok(parsed.args?.includes("watchers"));
+    assert.ok(parsed.args?.includes("gate"));
+    assert.ok(parsed.args?.includes("--platform"));
+    assert.ok(parsed.args?.includes("antigravity"));
+    assert.ok(parsed.args?.includes("--run-agentapi"));
+    assert.equal(parsed.args?.includes("agentapi"), false);
     assert.ok(
       parsed.agent_permissions?.workspace_uris?.some((u) => u.startsWith("file://"))
     );
     assert.ok(
-      parsed.agent_permissions?.access_grants?.includes("google_calendar_create_event")
+      parsed.agent_permissions?.access_grants?.includes("mcp(gcal/create_event)")
+    );
+    assert.ok(
+      parsed.agent_permissions?.access_grants?.includes("mcp(perry-agent/perry_watchers)")
     );
     for (const grant of parsed.agent_permissions?.access_grants ?? []) {
       assert.equal(grant.includes("*"), false);
+      assert.match(grant, /^mcp\([^/\s]+\/[^/\s]+\)$/);
     }
     assert.equal(
       await exists(path.join(configRoot, "active", ".gemini", "config", "user_config.json")),
@@ -569,7 +728,7 @@ test("applyLocalSchedules emits perry-agent-watchers/sidecar.json only when enab
       perryBin: "/usr/local/bin/perry",
       workspaceDir,
     });
-    assert.equal(dryRunAfterPause.applied.length, 8);
+    assert.equal(dryRunAfterPause.applied.length, 7);
     assert.equal(await exists(watchersPath), true);
 
     // Re-running non-dry-run after pausing removes stale perry-agent-watchers/sidecar.json
@@ -580,7 +739,7 @@ test("applyLocalSchedules emits perry-agent-watchers/sidecar.json only when enab
       perryBin: "/usr/local/bin/perry",
       workspaceDir,
     });
-    assert.equal(afterPause.applied.length, 8);
+    assert.equal(afterPause.applied.length, 7);
     assert.equal(await exists(watchersPath), false);
     assert.equal(await exists(path.dirname(watchersPath)), false);
 

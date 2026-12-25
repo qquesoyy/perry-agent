@@ -145,9 +145,13 @@ export async function installAntigravity(
   const rituals = buildCanonicalRituals(schedule);
 
   // Disabled-by-default sidecar templates only.
+  // Skip hourly reminders sidecar (OS schedulers handle silent hourly checks).
   // NEVER read, create, or modify Antigravity user_config.json.
   const sidecarWrites: Array<{ targetPath: string; content: string }> = [];
   for (const ritual of rituals) {
+    if (ritual === "reminders") {
+      continue;
+    }
     const sidecarPath = path.join(
       paths.antigravitySidecarsDir,
       `perry-agent-${ritual}`,
@@ -157,7 +161,12 @@ export async function installAntigravity(
     if (opts?.preserveExistingSidecars) {
       continue;
     }
-    const sidecar = generateAntigravitySidecar(ritual, schedule, timezone);
+    const sidecar = generateAntigravitySidecar(
+      ritual,
+      schedule,
+      timezone,
+      opts?.workspaceDir
+    );
     sidecarWrites.push({
       targetPath: sidecarPath,
       content: `${JSON.stringify(sidecar, null, 2)}\n`,

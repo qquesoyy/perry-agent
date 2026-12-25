@@ -1,7 +1,9 @@
+import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import type { Readable, Writable } from "node:stream";
+import { promisify } from "node:util";
 import { pathExists } from "../adapters/detect.js";
 import {
   evaluateGuardHook,
@@ -118,7 +120,11 @@ const BOOLEAN_FLAGS = new Set([
   "event-only",
   "include-event-covered",
   "skip-workflows",
+  "run-agentapi",
 ]);
+
+const execFileAsync = promisify(execFile);
+const SAFE_GATE_MODEL_REGEX = /^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$/;
 
 const SELF_UPDATE_ALLOWED_FLAGS = new Set([
   "source",
@@ -798,7 +804,7 @@ Domain commands (--json supported):
   transcripts [sync|search|get-digest|archive]
   notify --title <t> --body <b>
   schedule [get|update|record-run|list-runs|apply]
-  watchers [list|get|upsert|set-mode|pause|resume|delete|due|can-auto-act|record-check|ack-deferred|flush-deferred|render-setup]
+  watchers [list|get|upsert|set-mode|pause|resume|delete|due|can-auto-act|record-check|ack-deferred|flush-deferred|render-setup|gate]
 
 Runtime & admin commands:
   mcp [--read-only|--watcher-mode] Start stdio JSON-RPC 2.0 MCP server
@@ -2339,6 +2345,128 @@ export async function runCli(
       }
       if (sub === "flush_deferred") {
         emit("watchers", await flushDeferredWatcherAlerts(store, trust));
+        return 0;
+      }
+      if (sub === "gate") {
+        const platform = parsed.flags.has("platform")
+          ? assertWatcherPlatform(getStringFlag(parsed, "platform") ?? "")
+          : "antigravity";
+        let watcherId: string | undefined;
+        if (parsed.flags.has("id")) {
+          const rawId = getStringFlag(parsed, "id");
+          if (typeof rawId !== "string" || rawId.trim().length === 0) {
+            throw new Error(
+              "Invalid --id value: expected a valid watcher UUID."
+            );
+          }
+          watcherId = rawId.trim();
+        }
+        let model = "flash_lite";
+        if (parsed.flags.has("model")) {
+          const rawModel = getStringFlag(parsed, "model");
+          if (typeof rawModel !== "string" || !SAFE_GATE_MODEL_REGEX.test(rawModel)) {
+            throw new Error(
+              `Invalid --model "${String(rawModel ?? "")}": expected 1-64 chars [A-Za-z0-9._-] without leading '-'.`
+            );
+          }
+          model = rawModel;
+        }
+        let agentapiBin = "agentapi";
+        if (parsed.flags.has("agentapi-bin")) {
+          const rawBin = getStringFlag(parsed, "agentapi-bin");
+          if (
+            typeof rawBin !== "string" ||
+            rawBin.trim().length === 0 ||
+            /[\0\r\n]/.test(rawBin) ||
+            rawBin.startsWith("-")
+          ) {
+            throw new Error(
+              "Invalid --agentapi-bin: must be non-empty without control characters or leading '-'."
+            );
+          }
+          agentapiBin = rawBin;
+        }
+        const runAgentApi = getBoolFlag(parsed, "run-agentapi");
+
+        const dueResult = await engine.watchers.due({
+          platform,
+          ...(watcherId !== undefined ? { watcher_id: watcherId } : {}),
+        });
+        const dueIds = dueResult.due.map((w) => w.id);
+        const deferredCount = dueResult.deferred_ready.length;
+
+        if (dueIds.length === 0 && deferredCount === 0) {
+          if (wantJson) {
+            stdout.write(
+              `${JSON.stringify({
+                should_wake: false,
+                due_ids: [],
+                deferred_count: 0,
+              })}\n`
+            );
+          }
+          return 0;
+        }
+
+        const promptParts: string[] = [];
+        if (dueResult.due.length > 0) {
+          const items = dueResult.due
+            .map((w) => `${w.watcher.title} (${w.id})`)
+            .join("; ");
+          promptParts.push(`Check only these due Perry watchers: ${items}.`);
+        }
+        if (deferredCount > 0) {
+          promptParts.push(
+            `There ${deferredCount === 1 ? "is 1 deferred watcher alert" : `are ${deferredCount} deferred watcher alerts`} ready to surface.`
+          );
+        }
+        promptParts.push(
+          'Stay silent and never post bare "ok" when nothing actionable is found.',
+          "Record outcomes via perry_watchers (record_check)."
+        );
+        const prompt = promptParts.join(" ");
+
+        if (!runAgentApi) {
+          if (wantJson) {
+            stdout.write(
+              `${JSON.stringify({
+                should_wake: true,
+                due_ids: dueIds,
+                deferred_count: deferredCount,
+                prompt,
+              })}\n`
+            );
+          } else {
+            stdout.write(`${prompt}\n`);
+          }
+          return 0;
+        }
+
+        try {
+          await execFileAsync(
+            agentapiBin,
+            ["new-conversation", `--model=${model}`, "--", prompt],
+            { timeout: 30_000, windowsHide: true }
+          );
+        } catch (err) {
+          const execErr = err as {
+            stderr?: string | Buffer;
+            code?: unknown;
+            message?: string;
+          };
+          const errStderr =
+            typeof execErr.stderr === "string"
+              ? execErr.stderr.trim()
+              : Buffer.isBuffer(execErr.stderr)
+                ? execErr.stderr.toString("utf8").trim()
+                : "";
+          stderr.write(
+            `${redactSecrets(errStderr || execErr.message || String(err))}\n`
+          );
+          return typeof execErr.code === "number" && execErr.code > 0
+            ? execErr.code
+            : 1;
+        }
         return 0;
       }
       if (sub === "render_setup") {

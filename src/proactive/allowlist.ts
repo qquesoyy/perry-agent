@@ -11,7 +11,16 @@ export const SAFE_READ_ONLY_PERRY_TOOLS: readonly string[] = Object.freeze([
 ]);
 
 const SAFE_READ_ONLY_PERRY_SET = new Set<string>(SAFE_READ_ONLY_PERRY_TOOLS);
+const ALLOWED_ANTIGRAVITY_PERRY_TOOLS = new Set<string>([
+  ...SAFE_READ_ONLY_PERRY_TOOLS,
+  "perry_watchers",
+  "perry_schedule",
+]);
 const SAFE_TOOL_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const ANTIGRAVITY_MCP_GRANT_RE = /^mcp\(([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.:-]+)\)$/;
+const MCP_DUNDER_TOOL_RE = /^mcp__([A-Za-z0-9_.-]+?)__([A-Za-z0-9_.:-]+)$/;
+const SLASH_TOOL_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.:-]+)$/;
+const SINGLE_DOT_TOOL_RE = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_:-]+)$/;
 
 const ALLOWED_READ_ONLY_VERBS = new Set<string>([
   "list",
@@ -292,4 +301,65 @@ export function buildHeadlessAllowlist(approvedReadOnlyTools?: string[]): string
     }
   }
   return [...result];
+}
+
+function isAuthorizedPerryServerTool(server: string, tool: string): boolean {
+  return server === "perry-agent" && ALLOWED_ANTIGRAVITY_PERRY_TOOLS.has(tool);
+}
+
+export function formatAntigravityAccessGrant(rawTool: string): string | null {
+  if (typeof rawTool !== "string") return null;
+  if (
+    rawTool.length === 0 ||
+    /\s/.test(rawTool) ||
+    rawTool.includes("*") ||
+    rawTool.includes("?")
+  ) {
+    return null;
+  }
+  if (hasPaymentToolPattern(rawTool)) {
+    return null;
+  }
+  if (ALLOWED_ANTIGRAVITY_PERRY_TOOLS.has(rawTool)) {
+    return `mcp(perry-agent/${rawTool})`;
+  }
+
+  const wrappedMatch = ANTIGRAVITY_MCP_GRANT_RE.exec(rawTool);
+  if (wrappedMatch) {
+    const [, server, tool] = wrappedMatch;
+    if (isPerryToolName(rawTool) && !isAuthorizedPerryServerTool(server, tool)) {
+      return null;
+    }
+    return rawTool;
+  }
+
+  const dunderMatch = MCP_DUNDER_TOOL_RE.exec(rawTool);
+  if (dunderMatch) {
+    const [, server, tool] = dunderMatch;
+    if (tool.includes("__")) return null;
+    if (isPerryToolName(rawTool) && !isAuthorizedPerryServerTool(server, tool)) {
+      return null;
+    }
+    return `mcp(${server}/${tool})`;
+  }
+
+  const slashMatch = SLASH_TOOL_RE.exec(rawTool);
+  if (slashMatch) {
+    const [, server, tool] = slashMatch;
+    if (isPerryToolName(rawTool) && !isAuthorizedPerryServerTool(server, tool)) {
+      return null;
+    }
+    return `mcp(${server}/${tool})`;
+  }
+
+  const dotMatch = SINGLE_DOT_TOOL_RE.exec(rawTool);
+  if (dotMatch) {
+    const [, server, tool] = dotMatch;
+    if (isPerryToolName(rawTool) && !isAuthorizedPerryServerTool(server, tool)) {
+      return null;
+    }
+    return `mcp(${server}/${tool})`;
+  }
+
+  return null;
 }

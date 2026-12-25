@@ -2374,17 +2374,18 @@ export async function runCli(
         let agentapiBin = "agentapi";
         if (parsed.flags.has("agentapi-bin")) {
           const rawBin = getStringFlag(parsed, "agentapi-bin");
+          const trimmedBin = typeof rawBin === "string" ? rawBin.trim() : "";
           if (
             typeof rawBin !== "string" ||
-            rawBin.trim().length === 0 ||
-            /[\0\r\n]/.test(rawBin) ||
-            rawBin.startsWith("-")
+            trimmedBin.length === 0 ||
+            /[\x00-\x1f\x7f]/.test(rawBin) ||
+            trimmedBin.startsWith("-")
           ) {
             throw new Error(
               "Invalid --agentapi-bin: must be non-empty without control characters or leading '-'."
             );
           }
-          agentapiBin = rawBin;
+          agentapiBin = trimmedBin;
         }
         const runAgentApi = getBoolFlag(parsed, "run-agentapi");
 

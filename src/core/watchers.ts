@@ -604,7 +604,7 @@ export function generateAntigravityWatchersSidecar(
       : resolvedWs
         ? path.join(resolvedWs, ".perry", "bin", "perry.mjs")
         : "perry";
-  if (/[\0\r\n]/.test(bin) || bin.startsWith("-")) {
+  if (/[\x00-\x1f\x7f]/.test(bin) || bin.startsWith("-")) {
     throw new Error("Invalid perryBin: must not contain control characters or start with '-'");
   }
   const isJsBin = /\.(mjs|cjs|js)$/i.test(bin);

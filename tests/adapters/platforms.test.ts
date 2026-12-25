@@ -3477,6 +3477,9 @@ test("perry watchers gate stays silent when closed, wakes mock agentapi when due
       ["--model", "-bad"],
       ["--model", "flash lite"],
       ["--agentapi-bin", "-bad"],
+      ["--agentapi-bin", " -bad"],
+      ["--agentapi-bin", "bad\tbin"],
+      ["--agentapi-bin", "bad\x07bin"],
       ["--agentapi-bin", "   "],
     ]) {
       const badRes = await runGate([...badArgs, "--run-agentapi"]);
@@ -3549,6 +3552,18 @@ test("perry watchers gate stays silent when closed, wakes mock agentapi when due
     assert.equal(calls[0].argv[2], "--");
     assert.ok(calls[0].argv[3].includes(dueWatcher.id));
     assert.ok(calls[0].argv[3].includes("VIP Mail"));
+
+    const trimmedRun = await runGate([
+      "--platform",
+      "antigravity",
+      "--run-agentapi",
+      "--agentapi-bin",
+      `  ${mockAgentApi}  `,
+      "--model",
+      "flash_lite",
+    ]);
+    assert.equal(trimmedRun.exitCode, 0, trimmedRun.stderr);
+    assert.equal((await readCalls()).length, 2);
 
     // 6. Non-zero exit from agentapi is propagated with stderr
     const mockAgentApiFail = path.join(root, "mock-agentapi-fail.mjs");

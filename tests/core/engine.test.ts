@@ -1464,3 +1464,61 @@ test("afterWrite is best-effort on index.lock and autoCommit='auto' skips non-gi
     await rm(plainDir, { recursive: true, force: true });
   }
 });
+
+test("buildSessionBriefing ranks omitted/corrupt memory importance as normal and treats date-only due_at as local date", async () => {
+  await withTempEngine(async ({ store, trust, engine }) => {
+    await engine.profile.patch({ timezone: "America/New_York" });
+
+    // Omitted and corrupt importance should rank as "normal" (1), ahead of newer explicit "low" (2)
+    const omitted = await store.put("memory", "00000000-0000-4000-8000-000000000901", {
+      topic: "Omitted importance",
+      content: "Should rank as normal",
+    });
+    const corrupt = await store.put("memory", "00000000-0000-4000-8000-000000000902", {
+      topic: "Corrupt importance",
+      content: "Should fall back to normal",
+      importance: "bogus" as unknown as "normal",
+    });
+    const explicitNormals: string[] = [];
+    for (let i = 1; i <= 6; i += 1) {
+      const m = await store.put("memory", `00000000-0000-4000-8000-00000000091${i}`, {
+        topic: `Normal ${i}`,
+        content: `Normal content ${i}`,
+        importance: "normal",
+      });
+      explicitNormals.push(m.id);
+    }
+    const newerLow = await store.put("memory", "00000000-0000-4000-8000-000000000999", {
+      topic: "Newer low",
+      content: "Should be pushed out by cap of 8",
+      importance: "low",
+    });
+
+    // Afternoon in America/New_York (EST = UTC-5): 2026-12-22 14:00 local time
+    const now = new Date("2026-12-22T19:00:00Z");
+    const dueToday = await engine.tasks.upsert({
+      title: "Date-only due today",
+      priority: "normal",
+      due_at: "2026-12-22",
+    });
+    const dueYesterday = await engine.tasks.upsert({
+      title: "Date-only due yesterday",
+      priority: "normal",
+      due_at: "2026-12-21",
+    });
+
+    const briefing = await buildSessionBriefing(store, trust, now);
+
+    assert.equal(briefing.key_memories.length, 8);
+    const memoryIds = briefing.key_memories.map((m) => m.id);
+    assert.ok(memoryIds.includes(omitted.id), "omitted importance should be kept in top 8");
+    assert.ok(memoryIds.includes(corrupt.id), "corrupt importance should fall back to normal");
+    assert.equal(memoryIds.includes(newerLow.id), false, "newer low should not displace omitted/corrupt");
+    assert.equal(memoryIds[0], explicitNormals[5]);
+
+    const taskById = new Map(briefing.urgent_tasks.map((t) => [t.id, t]));
+    assert.ok(taskById.has(dueToday.id), "date-only task due today should be urgent");
+    assert.equal(taskById.get(dueToday.id)?.overdue_days, undefined);
+    assert.equal(taskById.get(dueYesterday.id)?.overdue_days, 1);
+  });
+});

@@ -1508,6 +1508,13 @@ function truncate(text, maxLen) {
   if (normalized.length <= maxLen) return normalized;
   return `${normalized.slice(0, Math.max(0, maxLen - 1)).trimEnd()}\u2026`;
 }
+function getDueLocalDate(dueAt, timeZone) {
+  const trimmed = dueAt.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const dueMs = Date.parse(trimmed);
+  if (!Number.isFinite(dueMs)) return null;
+  return getLocalDateAndTime(new Date(dueMs), timeZone).localDate;
+}
 function isUrgentTask(task, localDate, nowMs, timeZone) {
   if (task.status === "completed") return false;
   if (task.status === "snoozed" && task.snoozed_until) {
@@ -1519,11 +1526,8 @@ function isUrgentTask(task, localDate, nowMs, timeZone) {
   if (task.priority === "urgent" || task.priority === "high") return true;
   if (task.status === "waiting") return true;
   if (task.due_at) {
-    const dueMs = Date.parse(task.due_at);
-    if (Number.isFinite(dueMs)) {
-      const dueLocal = getLocalDateAndTime(new Date(dueMs), timeZone).localDate;
-      if (dueLocal <= localDate) return true;
-    }
+    const dueLocal = getDueLocalDate(task.due_at, timeZone);
+    if (dueLocal !== null && dueLocal <= localDate) return true;
   }
   return false;
 }
@@ -1612,12 +1616,9 @@ async function buildSessionBriefing(store, trust, now = /* @__PURE__ */ new Date
   const urgent_tasks = urgentEnvs.slice(0, MAX_URGENT_TASKS).map((env) => {
     let overdue_days;
     if (env.data.due_at) {
-      const dueMs = Date.parse(env.data.due_at);
-      if (Number.isFinite(dueMs)) {
-        const dueLocal = getLocalDateAndTime(new Date(dueMs), timeZone).localDate;
-        if (dueLocal < localDate) {
-          overdue_days = diffIsoDays(localDate, dueLocal);
-        }
+      const dueLocal = getDueLocalDate(env.data.due_at, timeZone);
+      if (dueLocal !== null && dueLocal < localDate) {
+        overdue_days = diffIsoDays(localDate, dueLocal);
       }
     }
     let stale_days;
@@ -1642,8 +1643,8 @@ async function buildSessionBriefing(store, trust, now = /* @__PURE__ */ new Date
   const user_profile = buildBriefingProfile(profile);
   const onboarding_summary = nonEmptyString(onboarding?.summary);
   const key_memories = [...memoryEnvs].sort((a, b) => {
-    const rankA = MEMORY_IMPORTANCE_RANK[a.data.importance ?? "low"];
-    const rankB = MEMORY_IMPORTANCE_RANK[b.data.importance ?? "low"];
+    const rankA = MEMORY_IMPORTANCE_RANK[a.data.importance ?? "normal"] ?? 1;
+    const rankB = MEMORY_IMPORTANCE_RANK[b.data.importance ?? "normal"] ?? 1;
     if (rankA !== rankB) return rankA - rankB;
     return b.timestamp_ms - a.timestamp_ms;
   }).slice(0, MAX_KEY_MEMORIES).map((env) => ({
@@ -3350,7 +3351,8 @@ function createCliHeadlessInvoker(opts) {
     const execOpts = {
       timeout,
       maxBuffer: HEADLESS_MAX_BUFFER,
-      windowsHide: true
+      windowsHide: true,
+      ...resolvedWs ? { cwd: resolvedWs } : {}
     };
     if (activeEngine === "codex") {
       const { stdout } = await execImpl(
@@ -14217,6 +14219,7 @@ async function createWorkspaceEngine(opts) {
   const trust = new TrustManager(store);
   const autoCommit = opts?.autoCommit ?? (shouldAutoCommit(env) ? "auto" : false);
   const engine = new PerryEngine(store, trust, {
+    workspaceDir,
     autoCommit,
     repoDir: autoCommit !== false ? workspaceDir : void 0,
     onWarning: opts?.onWarning,
@@ -15706,10 +15709,18 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
           }
           return 0;
         }
+        const sanitizeGateTitle = (raw) => raw.replace(/[\x00-\x1f\x7f\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120).trimEnd();
         const promptParts = [];
         if (dueResult.due.length > 0) {
-          const items = dueResult.due.map((w) => `${w.watcher.title} (${w.id})`).join("; ");
-          promptParts.push(`Check only these due Perry watchers: ${items}.`);
+          const items = JSON.stringify(
+            dueResult.due.map((w) => ({
+              id: w.id,
+              title: sanitizeGateTitle(w.watcher.title)
+            }))
+          );
+          promptParts.push(
+            `Check only these due Perry watchers (JSON data): ${items}.`
+          );
         }
         if (deferredCount > 0) {
           promptParts.push(

@@ -780,6 +780,7 @@ export async function createWorkspaceEngine(opts?: {
   const autoCommit = opts?.autoCommit ?? (shouldAutoCommit(env) ? "auto" : false);
 
   const engine = new PerryEngine(store, trust, {
+    workspaceDir,
     autoCommit,
     repoDir: autoCommit !== false ? workspaceDir : undefined,
     onWarning: opts?.onWarning,
@@ -2460,12 +2461,24 @@ export async function runCli(
           return 0;
         }
 
+        const sanitizeGateTitle = (raw: string): string =>
+          raw
+            .replace(/[\x00-\x1f\x7f\r\n]+/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 120)
+            .trimEnd();
         const promptParts: string[] = [];
         if (dueResult.due.length > 0) {
-          const items = dueResult.due
-            .map((w) => `${w.watcher.title} (${w.id})`)
-            .join("; ");
-          promptParts.push(`Check only these due Perry watchers: ${items}.`);
+          const items = JSON.stringify(
+            dueResult.due.map((w) => ({
+              id: w.id,
+              title: sanitizeGateTitle(w.watcher.title),
+            }))
+          );
+          promptParts.push(
+            `Check only these due Perry watchers (JSON data): ${items}.`
+          );
         }
         if (deferredCount > 0) {
           promptParts.push(

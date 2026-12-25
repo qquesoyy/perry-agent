@@ -216,6 +216,14 @@ function truncate(text: string, maxLen: number): string {
   return `${normalized.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
 }
 
+function getDueLocalDate(dueAt: string, timeZone: string): string | null {
+  const trimmed = dueAt.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const dueMs = Date.parse(trimmed);
+  if (!Number.isFinite(dueMs)) return null;
+  return getLocalDateAndTime(new Date(dueMs), timeZone).localDate;
+}
+
 function isUrgentTask(task: TaskData, localDate: string, nowMs: number, timeZone: string): boolean {
   if (task.status === "completed") return false;
   if (task.status === "snoozed" && task.snoozed_until) {
@@ -227,11 +235,8 @@ function isUrgentTask(task: TaskData, localDate: string, nowMs: number, timeZone
   if (task.priority === "urgent" || task.priority === "high") return true;
   if (task.status === "waiting") return true;
   if (task.due_at) {
-    const dueMs = Date.parse(task.due_at);
-    if (Number.isFinite(dueMs)) {
-      const dueLocal = getLocalDateAndTime(new Date(dueMs), timeZone).localDate;
-      if (dueLocal <= localDate) return true;
-    }
+    const dueLocal = getDueLocalDate(task.due_at, timeZone);
+    if (dueLocal !== null && dueLocal <= localDate) return true;
   }
   return false;
 }
@@ -353,12 +358,9 @@ export async function buildSessionBriefing(
     .map((env) => {
       let overdue_days: number | undefined;
       if (env.data.due_at) {
-        const dueMs = Date.parse(env.data.due_at);
-        if (Number.isFinite(dueMs)) {
-          const dueLocal = getLocalDateAndTime(new Date(dueMs), timeZone).localDate;
-          if (dueLocal < localDate) {
-            overdue_days = diffIsoDays(localDate, dueLocal);
-          }
+        const dueLocal = getDueLocalDate(env.data.due_at, timeZone);
+        if (dueLocal !== null && dueLocal < localDate) {
+          overdue_days = diffIsoDays(localDate, dueLocal);
         }
       }
 
@@ -388,8 +390,8 @@ export async function buildSessionBriefing(
 
   const key_memories: BriefingMemory[] = [...memoryEnvs]
     .sort((a, b) => {
-      const rankA = MEMORY_IMPORTANCE_RANK[a.data.importance ?? "low"];
-      const rankB = MEMORY_IMPORTANCE_RANK[b.data.importance ?? "low"];
+      const rankA = MEMORY_IMPORTANCE_RANK[a.data.importance ?? "normal"] ?? 1;
+      const rankB = MEMORY_IMPORTANCE_RANK[b.data.importance ?? "normal"] ?? 1;
       if (rankA !== rankB) return rankA - rankB;
       return b.timestamp_ms - a.timestamp_ms;
     })

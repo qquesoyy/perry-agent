@@ -1450,6 +1450,7 @@ test("createCliHeadlessInvoker handles claude MCP config lifecycle, codex sandbo
         assert.equal(opts.timeout, 60_000);
         assert.equal(opts.maxBuffer, 2 * 1024 * 1024);
         assert.equal(opts.windowsHide, true);
+        assert.equal(opts.cwd, path.resolve(workspaceDir));
         const cfgIdx = args.indexOf("--mcp-config");
         assert.ok(cfgIdx !== -1);
         capturedMcpPath = args[cfgIdx + 1];
@@ -1524,12 +1525,14 @@ test("createCliHeadlessInvoker handles claude MCP config lifecycle, codex sandbo
     // 3. Codex: passes ["exec", "--sandbox", "read-only", prompt]
     let codexFile = "";
     let codexArgs: string[] = [];
+    let codexCwd: string | undefined;
     let codexPromptSeen = "";
     const codexInvoker = createCliHeadlessInvoker({
       workspaceDir,
-      execImpl: async (file, args) => {
+      execImpl: async (file, args, opts) => {
         codexFile = file;
         codexArgs = args;
+        codexCwd = opts.cwd;
         return { stdout: "Codex summary ready\n", stderr: "" };
       },
     });
@@ -1542,6 +1545,7 @@ test("createCliHeadlessInvoker handles claude MCP config lifecycle, codex sandbo
     });
     assert.equal(codexOut, "Codex summary ready");
     assert.equal(codexFile, "codex");
+    assert.equal(codexCwd, path.resolve(workspaceDir));
     assert.deepEqual(codexArgs, ["exec", "--sandbox", "read-only", "Weekly prompt"]);
 
     // 4. Empty stdout throws so runRitual falls back deterministically

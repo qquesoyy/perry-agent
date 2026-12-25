@@ -75,13 +75,13 @@ export type HeadlessInvoker = (input: {
 export type CliExecFn = (
   file: string,
   args: string[],
-  opts: { timeout: number; maxBuffer: number; windowsHide: boolean }
+  opts: { timeout: number; maxBuffer: number; windowsHide: boolean; cwd?: string }
 ) => Promise<{ stdout: string; stderr: string }>;
 
 function defaultCliExec(
   file: string,
   args: string[],
-  opts: { timeout: number; maxBuffer: number; windowsHide: boolean }
+  opts: { timeout: number; maxBuffer: number; windowsHide: boolean; cwd?: string }
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     execFile(file, args, { ...opts, encoding: "utf8" }, (err, stdout, stderr) => {
@@ -140,6 +140,7 @@ export function createCliHeadlessInvoker(opts?: {
       timeout,
       maxBuffer: HEADLESS_MAX_BUFFER,
       windowsHide: true,
+      ...(resolvedWs ? { cwd: resolvedWs } : {}),
     };
 
     if (activeEngine === "codex") {

@@ -10,6 +10,7 @@ import {
   readFile,
   rm,
   stat,
+  symlink,
 } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -495,6 +496,10 @@ describe("template/ rules, skills, and static files", () => {
     assert.ok(serverEntry, "mcp_config.json must define mcpServers.perry-agent");
     assert.equal(typeof serverEntry.command, "string");
     assert.ok(Array.isArray(serverEntry.args) && serverEntry.args.length > 0);
+    assert.ok(
+      Buffer.byteLength(serverEntry.args[1], "utf8") < 4096,
+      `launcherCode must stay well under 4096 UTF-8 bytes, got ${Buffer.byteLength(serverEntry.args[1], "utf8")}`
+    );
 
     const tempWs = await mkdtemp(path.join(os.tmpdir(), "perry-ws-plugin-test-"));
     try {
@@ -510,7 +515,9 @@ describe("template/ rules, skills, and static files", () => {
         { label: "ws root, PLUGIN_ROOT set", cwd: tempWs, pluginRoot: wsPluginDir },
         { label: "plugin subdir, PLUGIN_ROOT unset", cwd: wsPluginDir, pluginRoot: undefined },
         { label: "plugin subdir, PLUGIN_ROOT set", cwd: wsPluginDir, pluginRoot: wsPluginDir },
+        { label: "nested subdir, PLUGIN_ROOT unset", cwd: path.join(wsPluginDir, "nested"), pluginRoot: undefined },
       ];
+      await mkdir(path.join(wsPluginDir, "nested"), { recursive: true });
 
       for (const tc of cases) {
         const env: NodeJS.ProcessEnv = { ...process.env, PERRY_VAULT_KEY: key };
@@ -592,6 +599,40 @@ describe("template/ rules, skills, and static files", () => {
           "0.2.0",
           `${tc.label}: expected serverInfo.version === "0.2.0"`
         );
+      }
+
+      // Symlinked .perry/bin/perry.mjs must be rejected both via PLUGIN_ROOT and walk-up
+      const symlinkWs = await mkdtemp(path.join(os.tmpdir(), "perry-ws-symlink-test-"));
+      try {
+        const realBinDir = path.join(symlinkWs, ".perry", "bin");
+        await mkdir(realBinDir, { recursive: true });
+        await symlink(BUNDLE_PATH, path.join(realBinDir, "perry.mjs"));
+        const symlinkPluginDir = path.join(symlinkWs, ".agents", "plugins", "perry-workspace");
+        await mkdir(symlinkPluginDir, { recursive: true });
+
+        for (const tc of [
+          { label: "symlink walk-up", pluginRoot: undefined },
+          { label: "symlink PLUGIN_ROOT", pluginRoot: symlinkPluginDir },
+        ]) {
+          const env: NodeJS.ProcessEnv = { ...process.env, PERRY_VAULT_KEY: key };
+          if (tc.pluginRoot) {
+            env.PLUGIN_ROOT = tc.pluginRoot;
+          } else {
+            delete env.PLUGIN_ROOT;
+          }
+          const exitCode = await new Promise<number | null>((resolve, reject) => {
+            const child = spawn(serverEntry.command, serverEntry.args, {
+              cwd: symlinkWs,
+              env,
+              stdio: ["ignore", "ignore", "pipe"],
+            });
+            child.on("error", reject);
+            child.on("close", resolve);
+          });
+          assert.equal(exitCode, 1, `${tc.label}: symlinked perry.mjs must exit 1`);
+        }
+      } finally {
+        await rm(symlinkWs, { recursive: true, force: true });
       }
     } finally {
       await rm(tempWs, { recursive: true, force: true });

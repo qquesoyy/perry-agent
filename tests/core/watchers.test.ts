@@ -1850,6 +1850,17 @@ test("local check-clock degrades safely on corrupt JSON, symlinked file, and unw
     });
     assert.equal(r3.written, false);
     assert.equal(await c3.countStateFiles(), c3Initial);
+
+    // 4. Future clock skew must not suppress due()
+    const skewedPath = path.join(dir, "skewed.json");
+    const c4 = await setupWatcher(skewedPath);
+    await writeFile(
+      skewedPath,
+      JSON.stringify({ [c4.id]: t0.getTime() + 60 * 60 * 1000 }),
+      { encoding: "utf8", mode: 0o600 }
+    );
+    const d4 = await c4.manager.due({ now: t0 });
+    assert.equal(d4.due.some((w) => w.id === c4.id), true);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

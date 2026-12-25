@@ -1776,7 +1776,7 @@ test("local check-clock enforces interval_minutes across ok_silent with zero vau
   }
 });
 
-test("local check-clock degrades safely on corrupt JSON, symlinked file, and unwritable dir", async () => {
+test("local check-clock degrades safely on corrupt JSON, symlinked file, unwritable dir, and future clock skew", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "perry-clock-bad-"));
   try {
     const vaultDir = path.join(dir, "vault");
@@ -1851,16 +1851,43 @@ test("local check-clock degrades safely on corrupt JSON, symlinked file, and unw
     assert.equal(r3.written, false);
     assert.equal(await c3.countStateFiles(), c3Initial);
 
-    // 4. Future clock skew must not suppress due()
+    // 4. Future clock skew must not mask a valid vault last_checked_at and self-heals on ok_silent
     const skewedPath = path.join(dir, "skewed.json");
     const c4 = await setupWatcher(skewedPath);
+    await c4.manager.recordCheck({
+      id: c4.id,
+      status: "ok_silent",
+      checked_at: new Date(t0.getTime() - 5 * 60_000).toISOString(),
+      force_touch_checked_at: true,
+    });
     await writeFile(
       skewedPath,
       JSON.stringify({ [c4.id]: t0.getTime() + 60 * 60 * 1000 }),
       { encoding: "utf8", mode: 0o600 }
     );
     const d4 = await c4.manager.due({ now: t0 });
-    assert.equal(d4.due.some((w) => w.id === c4.id), true);
+    assert.equal(d4.due.some((w) => w.id === c4.id), false);
+
+    // Self-heal: ok_silent at t0 overwrites the skewed entry; at t0+11m (16m after vault check)
+    // the healed clock suppresses due(), and at t0+16m it becomes due again.
+    const r4 = await c4.manager.recordCheck({
+      id: c4.id,
+      status: "ok_silent",
+      checked_at: t0.toISOString(),
+    });
+    assert.equal(r4.written, false);
+    assert.equal(
+      (await c4.manager.due({ now: new Date(t0.getTime() + 11 * 60_000) })).due.some(
+        (w) => w.id === c4.id
+      ),
+      false
+    );
+    assert.equal(
+      (await c4.manager.due({ now: new Date(t0.getTime() + 16 * 60_000) })).due.some(
+        (w) => w.id === c4.id
+      ),
+      true
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

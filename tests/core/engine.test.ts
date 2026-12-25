@@ -932,3 +932,357 @@ test("PerryEngine.watchers Silence-on-Git controls autoCommit and sessionBriefin
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("buildSessionBriefing returns living context, task pattern signals, and caps/truncations", async () => {
+  await withTempEngine(async ({ store, trust, engine }) => {
+    const now = new Date("2026-12-22T10:00:00Z"); // Tuesday, localDate = 2026-12-22
+
+    // Empty profile projection fields and empty onboarding summary must be omitted
+    const emptyBriefing = await buildSessionBriefing(store, trust, now);
+    assert.equal("user_profile" in emptyBriefing, false);
+    assert.equal("onboarding_summary" in emptyBriefing, false);
+    assert.deepEqual(emptyBriefing.key_memories, []);
+    assert.deepEqual(emptyBriefing.active_goals, []);
+    assert.deepEqual(emptyBriefing.active_habits, []);
+    assert.deepEqual(emptyBriefing.recent_life_logs, []);
+
+    // Even with only empty roles / whitespace strings, user_profile & onboarding_summary stay omitted
+    await engine.profile.patch({
+      assistant_name: "Perry",
+      roles: [],
+      notes: "   ",
+    });
+    await engine.onboarding.pause({ summary: "   " });
+    const blankProfileBriefing = await buildSessionBriefing(store, trust, now);
+    assert.equal("user_profile" in blankProfileBriefing, false);
+    assert.equal("onboarding_summary" in blankProfileBriefing, false);
+
+    // Seed living profile and onboarding summary
+    await engine.profile.patch({
+      user_name: "Kirill",
+      roles: ["founder", "father"],
+      daily_rhythm: "Deep work mornings, calls after 14:00",
+      timezone: "UTC",
+      notes: "Prefers direct, warm check-ins",
+    });
+    await engine.onboarding.complete({
+      summary: "Focused on shipping v0.2 and protecting family evenings",
+    });
+
+    // Seed 10 memories (mix of high, normal, low/unset, one > 200 chars)
+    const longMemoryText = `High detail ${"a".repeat(240)}`;
+    const memIds: Record<string, string> = {};
+    for (let i = 1; i <= 4; i += 1) {
+      const m = await store.put(
+        "memory",
+        `00000000-0000-4000-8000-00000000010${i}`,
+        {
+          topic: `Low ${i}`,
+          content: `Low memory ${i}`,
+          importance: i === 4 ? undefined : "low",
+        }
+      );
+      memIds[`low${i}`] = m.id;
+    }
+    for (let i = 1; i <= 3; i += 1) {
+      const m = await store.put(
+        "memory",
+        `00000000-0000-4000-8000-00000000020${i}`,
+        {
+          topic: `Normal ${i}`,
+          content: `Normal memory ${i}`,
+          importance: "normal",
+        }
+      );
+      memIds[`normal${i}`] = m.id;
+    }
+    for (let i = 1; i <= 3; i += 1) {
+      const m = await store.put(
+        "memory",
+        `00000000-0000-4000-8000-00000000030${i}`,
+        {
+          topic: `High ${i}`,
+          content: i === 3 ? longMemoryText : `High memory ${i}`,
+          importance: "high",
+          tags: ["core"],
+        }
+      );
+      memIds[`high${i}`] = m.id;
+    }
+
+    // Seed 6 active + 1 completed goal
+    for (let i = 1; i <= 6; i += 1) {
+      await store.put(
+        "goal",
+        `00000000-0000-4000-8000-00000000040${i}`,
+        {
+          title: `Active goal ${i}`,
+          area: "health",
+          status: "active",
+          progress: i * 10,
+        }
+      );
+    }
+    await store.put(
+      "goal",
+      "00000000-0000-4000-8000-000000000499",
+      {
+        title: "Completed goal",
+        area: "career",
+        status: "completed",
+      }
+    );
+
+    // Seed 6 active + 1 inactive habit
+    for (let i = 1; i <= 6; i += 1) {
+      await store.put(
+        "habit",
+        `00000000-0000-4000-8000-00000000050${i}`,
+        {
+          title: `Active habit ${i}`,
+          cadence: "daily",
+          target_per_period: 1,
+          active: true,
+        }
+      );
+    }
+    await store.put(
+      "habit",
+      "00000000-0000-4000-8000-000000000599",
+      {
+        title: "Inactive habit",
+        cadence: "daily",
+        active: false,
+      }
+    );
+
+    // Seed 6 life logs within 7 days (one > 160 chars) + 1 older than 7 days
+    const longLogSummary = `Energy check ${"b".repeat(200)}`;
+    const recentDates = [
+      "2026-12-16",
+      "2026-12-17",
+      "2026-12-18",
+      "2026-12-19",
+      "2026-12-20",
+      "2026-12-22",
+    ];
+    for (let i = 0; i < recentDates.length; i += 1) {
+      await store.put(
+        "life_log",
+        `00000000-0000-4000-8000-00000000060${i + 1}`,
+        {
+          area: "journal",
+          date: recentDates[i],
+          summary: i === recentDates.length - 1 ? longLogSummary : `Log ${i + 1}`,
+          value: i + 1,
+          unit: "pts",
+        }
+      );
+    }
+    await store.put(
+      "life_log",
+      "00000000-0000-4000-8000-000000000699",
+      {
+        area: "health",
+        date: "2026-12-14",
+        summary: "Too old log (8 days ago)",
+      }
+    );
+
+    // Overdue task (due 2 days before localDate)
+    const overdue = await engine.tasks.upsert({
+      title: "Overdue invoice",
+      priority: "urgent",
+      due_at: "2026-12-20T09:00:00Z",
+    });
+
+    // Stale waiting task (created_at 4 days ago)
+    const stale = await store.put(
+      "task",
+      "00000000-0000-4000-8000-000000000701",
+      {
+        title: "Waiting on vendor",
+        status: "waiting",
+        waiting_on: "Vendor",
+        priority: "high",
+        created_at: "2026-12-18T08:00:00Z",
+      }
+    );
+
+    // Snooze twice and verify snooze_count persists across subsequent upsert
+    const snoozable = await engine.tasks.upsert({
+      title: "Dentist booking",
+      priority: "high",
+      due_at: "2026-12-21T10:00:00Z",
+    });
+    const firstSnooze = await engine.tasks.snooze(
+      snoozable.id,
+      "2026-12-22T09:00:00Z"
+    );
+    assert.equal(firstSnooze.data.snooze_count, 1);
+    const secondSnooze = await engine.tasks.snooze(
+      snoozable.id,
+      "2026-12-22T09:30:00Z"
+    );
+    assert.equal(secondSnooze.data.snooze_count, 2);
+    const renamed = await engine.tasks.upsert({
+      id: snoozable.id,
+      title: "Dentist booking (confirmed clinic)",
+    });
+    assert.equal(renamed.data.snooze_count, 2);
+    assert.ok(renamed.data.created_at);
+
+    const briefing = await buildSessionBriefing(store, trust, now);
+
+    assert.deepEqual(briefing.user_profile, {
+      user_name: "Kirill",
+      roles: ["founder", "father"],
+      daily_rhythm: "Deep work mornings, calls after 14:00",
+      timezone: "UTC",
+      notes: "Prefers direct, warm check-ins",
+    });
+    assert.equal(
+      briefing.onboarding_summary,
+      "Focused on shipping v0.2 and protecting family evenings"
+    );
+
+    assert.equal(briefing.key_memories.length, 8);
+    assert.deepEqual(
+      briefing.key_memories.map((m) => m.id),
+      [
+        memIds.high3,
+        memIds.high2,
+        memIds.high1,
+        memIds.normal3,
+        memIds.normal2,
+        memIds.normal1,
+        memIds.low4,
+        memIds.low3,
+      ]
+    );
+    assert.ok(briefing.key_memories[0].content.length <= 200);
+    assert.ok(briefing.key_memories[0].content.endsWith("…"));
+    assert.deepEqual(briefing.key_memories[0].tags, ["core"]);
+
+    assert.equal(briefing.active_goals.length, 5);
+    assert.equal(briefing.active_goals[0].title, "Active goal 6");
+    assert.equal(
+      briefing.active_goals.some((g) => g.title === "Completed goal"),
+      false
+    );
+
+    assert.equal(briefing.active_habits.length, 5);
+    assert.equal(briefing.active_habits[0].title, "Active habit 6");
+    assert.equal(
+      briefing.active_habits.some((h) => h.title === "Inactive habit"),
+      false
+    );
+
+    assert.equal(briefing.recent_life_logs.length, 5);
+    assert.equal(briefing.recent_life_logs[0].date, "2026-12-22");
+    assert.ok(briefing.recent_life_logs[0].summary.length <= 160);
+    assert.ok(briefing.recent_life_logs[0].summary.endsWith("…"));
+    assert.equal(
+      briefing.recent_life_logs.some((l) => l.date === "2026-12-14"),
+      false
+    );
+    assert.equal(
+      briefing.recent_life_logs.some((l) => l.date === "2026-12-16"),
+      false
+    );
+
+    const byId = new Map(briefing.urgent_tasks.map((t) => [t.id, t]));
+    assert.equal(byId.get(overdue.id)?.overdue_days, 2);
+    assert.equal(byId.get(stale.id)?.stale_days, 4);
+    assert.equal(byId.get(snoozable.id)?.snooze_count, 2);
+    assert.equal(byId.get(snoozable.id)?.overdue_days, 1);
+  });
+});
+
+test("buildSessionBriefing detects missed morning, evening, and weekly rituals in local timezone", async () => {
+  await withTempEngine(async ({ store, trust, engine }) => {
+    await engine.profile.patch({ timezone: "Asia/Tokyo" }); // UTC+9
+    await engine.schedule.update({
+      timezone: "Asia/Tokyo",
+      morning_time: "08:30",
+      evening_time: "20:30",
+      weekly_day: 0, // Sunday
+      weekly_time: "18:00",
+      enabled_rituals: ["morning", "evening", "weekly"],
+    });
+
+    // 2026-12-22 (Tue) 12:00Z == 21:00 JST -> morning & evening missed, weekly NOT missed (wrong weekday)
+    const tueEvening = await buildSessionBriefing(
+      store,
+      trust,
+      new Date("2026-12-22T12:00:00Z")
+    );
+    assert.deepEqual(tueEvening.missed_rituals, ["morning", "evening"]);
+    assert.equal(tueEvening.missedMorningRitual, true);
+    assert.ok(tueEvening.bullets.some((b) => /evening/i.test(b)));
+
+    // 2026-12-27 (Sun) 09:30Z == 18:30 JST -> morning & weekly missed, evening not yet due
+    const sunBeforeEvening = await buildSessionBriefing(
+      store,
+      trust,
+      new Date("2026-12-27T09:30:00Z")
+    );
+    assert.deepEqual(sunBeforeEvening.missed_rituals, ["morning", "weekly"]);
+    assert.equal(sunBeforeEvening.missedMorningRitual, true);
+    assert.ok(sunBeforeEvening.bullets.some((b) => /weekly/i.test(b)));
+
+    // 2026-12-27 (Sun) 12:00Z == 21:00 JST -> all three missed
+    const sunLate = await buildSessionBriefing(
+      store,
+      trust,
+      new Date("2026-12-27T12:00:00Z")
+    );
+    assert.deepEqual(sunLate.missed_rituals, ["morning", "evening", "weekly"]);
+    assert.equal(sunLate.missedMorningRitual, true);
+
+    // Failed run does NOT clear missed ritual
+    await engine.schedule.record_run({
+      ritual_type: "evening",
+      local_date: "2026-12-27",
+      status: "failed",
+    });
+    const afterFailedEvening = await buildSessionBriefing(
+      store,
+      trust,
+      new Date("2026-12-27T12:00:00Z")
+    );
+    assert.deepEqual(afterFailedEvening.missed_rituals, ["morning", "evening", "weekly"]);
+
+    // Non-failed runs clear each corresponding ritual for localDate
+    await engine.schedule.record_run({
+      ritual_type: "morning",
+      local_date: "2026-12-27",
+      status: "completed",
+    });
+    const afterMorning = await buildSessionBriefing(
+      store,
+      trust,
+      new Date("2026-12-27T12:00:00Z")
+    );
+    assert.deepEqual(afterMorning.missed_rituals, ["evening", "weekly"]);
+    assert.equal(afterMorning.missedMorningRitual, false);
+
+    await engine.schedule.record_run({
+      ritual_type: "evening",
+      local_date: "2026-12-27",
+      status: "skipped",
+    });
+    await engine.schedule.record_run({
+      ritual_type: "weekly",
+      local_date: "2026-12-27",
+      status: "completed",
+    });
+    const afterAll = await buildSessionBriefing(
+      store,
+      trust,
+      new Date("2026-12-27T12:00:00Z")
+    );
+    assert.deepEqual(afterAll.missed_rituals, []);
+    assert.equal(afterAll.missedMorningRitual, false);
+  });
+});

@@ -1,7 +1,17 @@
 import type {
+  BriefingGoal,
+  BriefingHabit,
+  BriefingLifeLog,
+  BriefingMemory,
+  BriefingProfile,
+  BriefingTask,
   CommsSnapshotData,
   DeferredBriefingAlert,
+  GoalData,
+  HabitData,
   HandoffData,
+  LifeLogData,
+  MemoryData,
   OnboardingData,
   ProfileData,
   RitualRunData,
@@ -17,14 +27,42 @@ import type { TrustManager } from "./trust.js";
 
 export const MAX_BRIEFING_BULLETS = 7;
 const MAX_URGENT_TASKS = 5;
+const MAX_KEY_MEMORIES = 8;
+const MAX_ACTIVE_GOALS = 5;
+const MAX_ACTIVE_HABITS = 5;
+const MAX_RECENT_LIFE_LOGS = 5;
+const MEMORY_CONTENT_MAX_LEN = 200;
+const LIFE_LOG_SUMMARY_MAX_LEN = 160;
+const STALE_TASK_DAYS = 3;
+const LIFE_LOG_WINDOW_DAYS = 6;
+const DAY_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MORNING_TIME = "08:30";
-const DEFAULT_SNAPSHOT_FRESH_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_SNAPSHOT_FRESH_MS = DAY_MS;
 
 const PRIORITY_RANK: Record<NonNullable<TaskData["priority"]>, number> = {
   urgent: 0,
   high: 1,
   normal: 2,
   low: 3,
+};
+
+const MEMORY_IMPORTANCE_RANK: Record<
+  NonNullable<MemoryData["importance"]>,
+  number
+> = {
+  high: 0,
+  normal: 1,
+  low: 2,
+};
+
+const WEEKDAY_INDEX: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
 };
 
 export const DEFAULT_SCHEDULE_CONFIG: Readonly<ScheduleConfig> = Object.freeze({
@@ -93,6 +131,57 @@ export function getLocalDateAndTime(
     localTime: `${hour}:${minute}`,
     timeZone: effectiveTz,
   };
+}
+
+function getLocalWeekday(date: Date, timeZone: string): number {
+  const short = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    weekday: "short",
+  }).format(date);
+  return WEEKDAY_INDEX[short] ?? date.getUTCDay();
+}
+
+function parseIsoDateUtcMs(isoDate: string): number {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  return Date.UTC(y, m - 1, d);
+}
+
+function shiftIsoDate(isoDate: string, deltaDays: number): string {
+  return new Date(parseIsoDateUtcMs(isoDate) + deltaDays * DAY_MS)
+    .toISOString()
+    .slice(0, 10);
+}
+
+function diffIsoDays(a: string, b: string): number {
+  return Math.round((parseIsoDateUtcMs(a) - parseIsoDateUtcMs(b)) / DAY_MS);
+}
+
+function toCanonicalRitual(ritual: RitualType): RitualType {
+  return ritual === "deadline" ? "reminders" : ritual;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+function buildBriefingProfile(profile: ProfileData | null): BriefingProfile | undefined {
+  if (!profile) return undefined;
+  const user_name = nonEmptyString(profile.user_name);
+  const roles =
+    Array.isArray(profile.roles) && profile.roles.length > 0
+      ? profile.roles
+      : undefined;
+  const daily_rhythm = nonEmptyString(profile.daily_rhythm);
+  const timezone = nonEmptyString(profile.timezone);
+  const notes = nonEmptyString(profile.notes);
+  const projection: BriefingProfile = {
+    ...(user_name !== undefined ? { user_name } : {}),
+    ...(roles !== undefined ? { roles } : {}),
+    ...(daily_rhythm !== undefined ? { daily_rhythm } : {}),
+    ...(timezone !== undefined ? { timezone } : {}),
+    ...(notes !== undefined ? { notes } : {}),
+  };
+  return Object.keys(projection).length > 0 ? projection : undefined;
 }
 
 export function checkCommsSnapshotFreshness(
@@ -166,6 +255,10 @@ export async function buildSessionBriefing(
     profile,
     onboarding,
     schedule,
+    memoryEnvs,
+    goalEnvs,
+    habitEnvs,
+    lifeLogEnvs,
     taskEnvs,
     pendingApprovals,
     commsEnvs,
@@ -177,6 +270,10 @@ export async function buildSessionBriefing(
     getSingletonOrLatest<ProfileData>(store, "profile"),
     getSingletonOrLatest<OnboardingData>(store, "onboarding"),
     getSingletonOrLatest<ScheduleConfig>(store, "schedule"),
+    store.list<MemoryData>("memory"),
+    store.list<GoalData>("goal"),
+    store.list<HabitData>("habit"),
+    store.list<LifeLogData>("life_log"),
     store.list<TaskData>("task"),
     trust.listPending(),
     store.list<CommsSnapshotData>("comms_snapshot"),
@@ -188,20 +285,49 @@ export async function buildSessionBriefing(
 
   const effectiveTz = profile?.timezone ?? schedule?.timezone;
   const { localDate, localTime, timeZone } = getLocalDateAndTime(now, effectiveTz);
+  const localWeekday = getLocalWeekday(now, timeZone);
   const nowMs = now.getTime();
 
-  const morningTime = schedule?.morning_time ?? DEFAULT_MORNING_TIME;
-  const morningEnabled = schedule ? schedule.enabled_rituals.includes("morning") : true;
-  const hasMorningRunToday = ritualRuns.some(
-    (env) =>
-      env.data.ritual_type === "morning" &&
-      env.data.local_date === localDate &&
-      env.data.status !== "failed"
+  const enabledRituals = new Set<RitualType>(
+    (schedule?.enabled_rituals ?? DEFAULT_SCHEDULE_CONFIG.enabled_rituals).map(
+      toCanonicalRitual
+    )
   );
+  const hasNonFailedRunToday = (target: RitualType): boolean =>
+    ritualRuns.some(
+      (env) =>
+        toCanonicalRitual(env.data.ritual_type) === target &&
+        env.data.local_date === localDate &&
+        env.data.status !== "failed"
+    );
+
+  const morningTime = schedule?.morning_time ?? DEFAULT_SCHEDULE_CONFIG.morning_time;
+  const eveningTime = schedule?.evening_time ?? DEFAULT_SCHEDULE_CONFIG.evening_time;
+  const weeklyDay = schedule?.weekly_day ?? DEFAULT_SCHEDULE_CONFIG.weekly_day;
+  const weeklyTime = schedule?.weekly_time ?? DEFAULT_SCHEDULE_CONFIG.weekly_time;
 
   const missed_rituals: RitualType[] = [];
-  if (morningEnabled && localTime > morningTime && !hasMorningRunToday) {
+  if (
+    enabledRituals.has("morning") &&
+    localTime > morningTime &&
+    !hasNonFailedRunToday("morning")
+  ) {
     missed_rituals.push("morning");
+  }
+  if (
+    enabledRituals.has("evening") &&
+    localTime > eveningTime &&
+    !hasNonFailedRunToday("evening")
+  ) {
+    missed_rituals.push("evening");
+  }
+  if (
+    enabledRituals.has("weekly") &&
+    localWeekday === weeklyDay &&
+    localTime > weeklyTime &&
+    !hasNonFailedRunToday("weekly")
+  ) {
+    missed_rituals.push("weekly");
   }
   const missedMorningRitual = missed_rituals.includes("morning");
 
@@ -222,7 +348,103 @@ export async function buildSessionBriefing(
     if (dueA !== dueB) return dueA - dueB;
     return b.timestamp_ms - a.timestamp_ms;
   });
-  const urgent_tasks = urgentEnvs.slice(0, MAX_URGENT_TASKS).map((env) => env.data);
+  const urgent_tasks: BriefingTask[] = urgentEnvs
+    .slice(0, MAX_URGENT_TASKS)
+    .map((env) => {
+      let overdue_days: number | undefined;
+      if (env.data.due_at) {
+        const dueMs = Date.parse(env.data.due_at);
+        if (Number.isFinite(dueMs)) {
+          const dueLocal = getLocalDateAndTime(new Date(dueMs), timeZone).localDate;
+          if (dueLocal < localDate) {
+            overdue_days = diffIsoDays(localDate, dueLocal);
+          }
+        }
+      }
+
+      let stale_days: number | undefined;
+      if (env.data.status === "open" || env.data.status === "waiting") {
+        const createdMs = env.data.created_at ? Date.parse(env.data.created_at) : Number.NaN;
+        const baseMs = Number.isFinite(createdMs) ? createdMs : env.timestamp_ms;
+        if (Number.isFinite(baseMs)) {
+          const createdLocal = getLocalDateAndTime(new Date(baseMs), timeZone).localDate;
+          const ageDays = diffIsoDays(localDate, createdLocal);
+          if (ageDays >= STALE_TASK_DAYS) {
+            stale_days = ageDays;
+          }
+        }
+      }
+
+      return {
+        ...env.data,
+        id: env.id,
+        ...(overdue_days !== undefined ? { overdue_days } : {}),
+        ...(stale_days !== undefined ? { stale_days } : {}),
+      };
+    });
+
+  const user_profile = buildBriefingProfile(profile);
+  const onboarding_summary = nonEmptyString(onboarding?.summary);
+
+  const key_memories: BriefingMemory[] = [...memoryEnvs]
+    .sort((a, b) => {
+      const rankA = MEMORY_IMPORTANCE_RANK[a.data.importance ?? "low"];
+      const rankB = MEMORY_IMPORTANCE_RANK[b.data.importance ?? "low"];
+      if (rankA !== rankB) return rankA - rankB;
+      return b.timestamp_ms - a.timestamp_ms;
+    })
+    .slice(0, MAX_KEY_MEMORIES)
+    .map((env) => ({
+      id: env.id,
+      topic: env.data.topic,
+      content: truncate(env.data.content, MEMORY_CONTENT_MAX_LEN),
+      ...(env.data.importance !== undefined ? { importance: env.data.importance } : {}),
+      ...(env.data.tags !== undefined ? { tags: env.data.tags } : {}),
+    }));
+
+  const active_goals: BriefingGoal[] = goalEnvs
+    .filter((env) => env.data.status === "active")
+    .sort((a, b) => b.timestamp_ms - a.timestamp_ms)
+    .slice(0, MAX_ACTIVE_GOALS)
+    .map((env) => ({
+      id: env.id,
+      title: env.data.title,
+      area: env.data.area,
+      ...(env.data.target_date !== undefined ? { target_date: env.data.target_date } : {}),
+      ...(env.data.progress !== undefined ? { progress: env.data.progress } : {}),
+    }));
+
+  const active_habits: BriefingHabit[] = habitEnvs
+    .filter((env) => env.data.active === true)
+    .sort((a, b) => b.timestamp_ms - a.timestamp_ms)
+    .slice(0, MAX_ACTIVE_HABITS)
+    .map((env) => ({
+      id: env.id,
+      title: env.data.title,
+      cadence: env.data.cadence,
+      ...(env.data.target_per_period !== undefined
+        ? { target_per_period: env.data.target_per_period }
+        : {}),
+    }));
+
+  const minLifeLogDate = shiftIsoDate(localDate, -LIFE_LOG_WINDOW_DAYS);
+  const recent_life_logs: BriefingLifeLog[] = lifeLogEnvs
+    .filter((env) => env.data.date >= minLifeLogDate && env.data.date <= localDate)
+    .sort((a, b) => {
+      if (a.data.date !== b.data.date) {
+        return a.data.date > b.data.date ? -1 : 1;
+      }
+      return b.timestamp_ms - a.timestamp_ms;
+    })
+    .slice(0, MAX_RECENT_LIFE_LOGS)
+    .map((env) => ({
+      id: env.id,
+      area: env.data.area,
+      date: env.data.date,
+      summary: truncate(env.data.summary, LIFE_LOG_SUMMARY_MAX_LEN),
+      ...(env.data.value !== undefined ? { value: env.data.value } : {}),
+      ...(env.data.unit !== undefined ? { unit: env.data.unit } : {}),
+    }));
 
   const rawSnapshot = commsEnvs[0]?.data ?? null;
   const snapshotFreshness = checkCommsSnapshotFreshness(rawSnapshot, now);
@@ -278,6 +500,12 @@ export async function buildSessionBriefing(
   if (missedMorningRitual) {
     pushBullet(`Missed morning plan (${localDate}) — ready to catch up.`);
   }
+  if (missed_rituals.includes("evening")) {
+    pushBullet(`Missed evening check-in (${localDate}) — ready to wrap up.`);
+  }
+  if (missed_rituals.includes("weekly")) {
+    pushBullet(`Missed weekly review (${localDate}) — ready to catch up.`);
+  }
   if (onboarding_state !== "completed") {
     pushBullet(`Onboarding is ${onboarding_state.replace("_", " ")} — continue when ready.`);
   }
@@ -325,7 +553,13 @@ export async function buildSessionBriefing(
     assistant_name: profile?.assistant_name ?? "Perry",
     ...(profile?.tone !== undefined ? { tone: profile.tone } : {}),
     ...(profile?.language !== undefined ? { language: profile.language } : {}),
+    ...(user_profile !== undefined ? { user_profile } : {}),
     onboarding_state,
+    ...(onboarding_summary !== undefined ? { onboarding_summary } : {}),
+    key_memories,
+    active_goals,
+    active_habits,
+    recent_life_logs,
     urgent_tasks,
     pending_approvals: pendingApprovals,
     comms_snapshot,

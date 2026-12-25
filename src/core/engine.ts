@@ -532,6 +532,10 @@ export class PerryEngine {
         ...base,
         title: assertNonEmpty(input.title, "title"),
         status: input.status ?? base?.status ?? "open",
+        created_at: base?.created_at ?? new Date().toISOString(),
+        ...(base?.snooze_count !== undefined
+          ? { snooze_count: base.snooze_count }
+          : {}),
         ...(input.due_at !== undefined ? { due_at: input.due_at } : {}),
         ...(input.snoozed_until !== undefined
           ? { snoozed_until: input.snoozed_until }
@@ -582,6 +586,7 @@ export class PerryEngine {
         ...existing.data,
         status: "snoozed",
         snoozed_until: snoozedUntil,
+        snooze_count: (existing.data.snooze_count ?? 0) + 1,
       };
       const saved = await this.store.put("task", id, updated, { mergeFields: false });
       await this.afterWrite();

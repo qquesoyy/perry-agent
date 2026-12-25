@@ -126,10 +126,12 @@ export interface TaskData {
   status: "open" | "waiting" | "snoozed" | "completed";
   due_at?: string;
   snoozed_until?: string;
+  snooze_count?: number;
   priority?: "low" | "normal" | "high" | "urgent";
   project?: string;
   waiting_on?: string;
   notes?: string;
+  created_at?: string;
   completed_at?: string;
 }
 
@@ -338,12 +340,64 @@ export interface DeferredBriefingAlert {
   urgency?: WatcherUrgency;
 }
 
+export interface BriefingTask extends TaskData {
+  id: string;
+  overdue_days?: number;
+  stale_days?: number;
+}
+
+export interface BriefingProfile {
+  user_name?: string;
+  roles?: string[];
+  daily_rhythm?: string;
+  timezone?: string;
+  notes?: string;
+}
+
+export interface BriefingMemory {
+  id: string;
+  topic: string;
+  content: string;
+  importance?: MemoryData["importance"];
+  tags?: string[];
+}
+
+export interface BriefingGoal {
+  id: string;
+  title: string;
+  area: GoalData["area"];
+  target_date?: string;
+  progress?: number;
+}
+
+export interface BriefingHabit {
+  id: string;
+  title: string;
+  cadence: HabitData["cadence"];
+  target_per_period?: number;
+}
+
+export interface BriefingLifeLog {
+  id: string;
+  area: LifeLogData["area"];
+  date: string;
+  summary: string;
+  value?: number;
+  unit?: string;
+}
+
 export interface SessionBriefing {
   assistant_name: string;
   tone?: string;
   language?: string;
+  user_profile?: BriefingProfile;
   onboarding_state: OnboardingState;
-  urgent_tasks: TaskData[];
+  onboarding_summary?: string;
+  key_memories: BriefingMemory[];
+  active_goals: BriefingGoal[];
+  active_habits: BriefingHabit[];
+  recent_life_logs: BriefingLifeLog[];
+  urgent_tasks: BriefingTask[];
   pending_approvals: ApprovalRecord[];
   comms_snapshot?: CommsSnapshotData | null;
   latest_handoff?: HandoffData | null;

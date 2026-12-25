@@ -722,3 +722,179 @@ test("security fix wave: compact payment tokens classify as payments and perry-p
     await cleanup();
   }
 });
+
+test("evaluateGuardHook and handlePostToolUseHook support Antigravity toolCall envelope and namespaced prefixes", async () => {
+  const { dir, trust, cleanup } = await setupTrust();
+  const grantsDir = path.join(dir, "grants");
+  const watcherId = randomUUID();
+  try {
+    await trust.setPolicyOutOfBand("comms_send", "ask");
+    const commsGrant = await issueWatcherGrant({
+      watcherId,
+      category: "comms_send",
+      grantsDir,
+    });
+    if (process.platform !== "win32") {
+      await chmod(grantsDir, 0o700);
+    }
+
+    // Valid Antigravity toolCall payloads and namespaced Perry prefixes
+    const allowTasks = await evaluateGuardHook(
+      {
+        platform: "antigravity",
+        toolCall: {
+          id: "t1",
+          name: "mcp_perry-agent_perry_tasks",
+          args: { action: "list" },
+        },
+      },
+      trust,
+      { grantsDir }
+    );
+    assert.equal(allowTasks.decision, "allow");
+
+    const allowUnderscorePrefix = await evaluateGuardHook(
+      {
+        platform: "antigravity",
+        toolCall: {
+          id: "t1b",
+          name: "mcp_perry_agent_perry_tasks",
+          args: { action: "list" },
+        },
+      },
+      trust,
+      { grantsDir }
+    );
+    assert.equal(allowUnderscorePrefix.decision, "allow");
+
+    const askWatchersAutoAct = await evaluateGuardHook(
+      {
+        platform: "antigravity",
+        toolCall: {
+          id: "t2",
+          name: "perry-agent/perry_watchers",
+          args: { action: "upsert", action_mode: "auto_act" },
+        },
+      },
+      trust,
+      { grantsDir }
+    );
+    assert.equal(askWatchersAutoAct.decision, "ask");
+
+    const askComms = await evaluateGuardHook(
+      {
+        platform: "antigravity",
+        toolCall: { id: "t3", name: "mcp__gmail__send_email", args: {} },
+      },
+      trust,
+      { grantsDir, allowWatcherGrants: false }
+    );
+    assert.equal(askComms.decision, "ask");
+    assert.match(askComms.reason ?? "", /comms_send/);
+
+    const denyPayment = await evaluateGuardHook(
+      {
+        platform: "antigravity",
+        toolCall: { id: "t4", name: "stripe_charge", args: {} },
+      },
+      trust,
+      { grantsDir }
+    );
+    assert.equal(denyPayment.decision, "deny");
+    assert.match(denyPayment.reason ?? "", /payments/);
+
+    // Empty/malformed toolCall payloads fail closed to ask
+    for (const badPayload of [
+      { toolCall: {} },
+      { toolCall: { name: "" } },
+      { toolCall: { name: "", args: {} }, tool_name: "Read" },
+      { toolCall: { name: 123 as unknown as string } },
+      { toolCall: "bad" as unknown as { name: string } },
+      { toolCall: [] as unknown as { name: string } },
+      {
+        toolCall: {
+          name: "mcp_perry-agent_perry_watchers",
+          args: [] as unknown as Record<string, unknown>,
+        },
+      },
+      {
+        toolCall: {
+          name: "mcp_perry-agent_perry_watchers",
+          args: null as unknown as Record<string, unknown>,
+        },
+        tool_input: { action: "list" },
+      },
+    ]) {
+      const res = await evaluateGuardHook(badPayload, trust, { grantsDir });
+      assert.equal(res.decision, "ask", `expected ask for ${JSON.stringify(badPayload)}`);
+    }
+
+    // Spoofed Antigravity tool prefixes fail closed and never consume grants
+    for (const spoofed of ["mcp_evil_perry_trust", "mcp_my-perry_send_email"]) {
+      const res = await evaluateGuardHook(
+        {
+          platform: "antigravity",
+          toolCall: { name: spoofed, args: {} },
+        },
+        trust,
+        { grantsDir }
+      );
+      assert.equal(res.decision, "ask", `expected ask for spoofed ${spoofed}`);
+      assert.doesNotMatch(res.reason ?? "", /^watcher_auto_act:/);
+    }
+    const remaining = await readdir(grantsDir);
+    assert.ok(
+      remaining.includes(`grant-${commsGrant.grant_id}.json`),
+      "comms_send grant must remain unconsumed after spoofed Antigravity prefixes"
+    );
+
+    // PostToolUse resolves pending approval from toolCall envelope and error field
+    const pendingDelete = await trust.requestApproval({
+      category: "file_delete",
+      action: "delete_file",
+      preview: "Delete old.log",
+      platform: "antigravity",
+    });
+    const postRes = await handlePostToolUseHook(
+      {
+        platform: "antigravity",
+        toolCall: { name: "delete_file", args: {} },
+        error: "denied",
+      },
+      trust
+    );
+    assert.equal(postRes.recorded, true);
+    assert.equal(postRes.approval_id, pendingDelete.approval_id);
+    assert.equal(postRes.status, "failed");
+
+    // Nested approval_id inside toolCall.args must be ignored (cannot disambiguate two pending approvals)
+    await trust.requestApproval({
+      category: "comms_send",
+      action: "send_email",
+      preview: "Competing send_email approval",
+      platform: "antigravity",
+    });
+    const nestedTarget = await trust.requestApproval({
+      category: "comms_send",
+      action: "send_email",
+      preview: "Nested toolCall.args spoofing test",
+      platform: "antigravity",
+    });
+    const nestedPost = await handlePostToolUseHook(
+      {
+        platform: "antigravity",
+        toolCall: {
+          name: "mcp__gmail__send_email",
+          args: { approval_id: nestedTarget.approval_id },
+        },
+      },
+      trust
+    );
+    assert.equal(nestedPost.recorded, false);
+    assert.ok(
+      (await trust.listPending()).some((r) => r.approval_id === nestedTarget.approval_id)
+    );
+  } finally {
+    await cleanup();
+  }
+});

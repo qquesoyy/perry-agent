@@ -10,6 +10,7 @@ export interface HookInput {
   platform?: "claude" | "antigravity" | "codex" | string;
   event?: "PreToolUse" | "PostToolUse" | string;
   hook_event_name?: string;
+  toolCall?: { id?: string; name?: string; args?: Record<string, unknown> };
   tool_name?: string;
   toolName?: string;
   tool_input?: Record<string, unknown>;
@@ -157,9 +158,26 @@ function splitIdentifierTokens(name: string): string[] {
     .filter(Boolean);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function getToolName(payload: HookInput): string {
-  const raw = payload.tool_name ?? payload.toolName ?? "";
+  const toolCall = isPlainObject(payload.toolCall) ? payload.toolCall : undefined;
+  const raw =
+    toolCall && toolCall.name !== undefined
+      ? toolCall.name
+      : (payload.tool_name ?? payload.toolName ?? "");
   return typeof raw === "string" ? raw.trim() : "";
+}
+
+function getToolInput(payload: HookInput): Record<string, unknown> | undefined {
+  const toolCall = isPlainObject(payload.toolCall) ? payload.toolCall : undefined;
+  const raw =
+    toolCall && toolCall.args !== undefined
+      ? toolCall.args
+      : (payload.tool_input ?? payload.toolInput);
+  return isPlainObject(raw) ? raw : undefined;
 }
 
 function getActionSegment(toolName: string): string {
@@ -182,7 +200,10 @@ function classifyPerryTool(
   normalized: string,
   toolInput?: Record<string, unknown>
 ): { matched: boolean; category: TrustCategory | null } {
-  const match = /^(?:mcp__perry[-_]agent__)?(perry_[a-z_]+)$/i.exec(normalized);
+  const match =
+    /^(?:mcp__perry[-_]agent__|mcp_perry[-_]agent_|perry[-_]agent\/)?(perry_[a-z_]+)$/i.exec(
+      normalized
+    );
   if (!match) return { matched: false, category: null };
   const tool = match[1].toLowerCase();
   if (tool === "perry_session_briefing") {
@@ -328,7 +349,7 @@ export async function evaluateGuardHook(
     };
   }
 
-  const toolInput = payload.tool_input ?? payload.toolInput;
+  const toolInput = getToolInput(payload);
   const category = classifyToolCategory(toolName, toolInput);
   if (category === null) {
     return {
@@ -407,7 +428,7 @@ export async function handlePostToolUseHook(
   const toolName = getToolName(payload);
   const { status, note } = detectOutcome(payload);
 
-  const toolInput = payload.tool_input ?? payload.toolInput;
+  const toolInput = getToolInput(payload);
   const category = classifyToolCategory(toolName, toolInput);
   if (!category) {
     return { recorded: false };

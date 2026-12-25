@@ -78,7 +78,8 @@ export async function installAntigravity(
 
   const pluginManifest = {
     name: "perry-agent",
-    version: "0.1.0",
+    displayName: "Perry",
+    version: "0.2.0",
     description:
       "Mobile-first encrypted personal assistant with cross-AI memory, trust policies, and proactive rituals.",
     mcpConfig: "./mcp_config.json",
@@ -94,7 +95,7 @@ export async function installAntigravity(
   };
 
   const hooksConfig = {
-    hooks: {
+    "perry-guard": {
       PreToolUse: [
         {
           matcher: ".*",

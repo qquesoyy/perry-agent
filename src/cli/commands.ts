@@ -893,6 +893,14 @@ function emitPreToolUseDecision(
   }
 }
 
+function emitPostToolUseResult(
+  stdout: Writable,
+  platform: string,
+  result: { recorded: boolean; approval_id?: string; status?: "executed" | "failed" }
+): void {
+  stdout.write(platform === "antigravity" ? "{}\n" : `${JSON.stringify(result)}\n`);
+}
+
 export async function runCli(
   argv: string[],
   runtime?: CliRuntimeOptions
@@ -1228,27 +1236,33 @@ export async function runCli(
             typeof parsedPayload !== "object" ||
             Array.isArray(parsedPayload)
           ) {
-            stdout.write(`${JSON.stringify({ recorded: false })}\n`);
+            emitPostToolUseResult(stdout, platform, { recorded: false });
             return 0;
           }
           payload = parsedPayload as HookInput;
         } catch {
-          stdout.write(`${JSON.stringify({ recorded: false })}\n`);
+          emitPostToolUseResult(stdout, platform, { recorded: false });
           return 0;
         }
         if (!(await isVaultInitialized(workspaceDir))) {
-          stdout.write(`${JSON.stringify({ recorded: false })}\n`);
+          emitPostToolUseResult(stdout, platform, { recorded: false });
           return 0;
         }
-        const ctx = await createWorkspaceEngine({
-          workspaceDir,
-          env,
-          socketPath: runtime?.socketPath,
-          keychain: runtime?.keychain,
-          transcriptRoots: runtime?.transcriptRoots,
-        });
-        const res = await handlePostToolUseHook(payload, ctx.trust);
-        stdout.write(`${JSON.stringify(res)}\n`);
+        try {
+          const ctx = await createWorkspaceEngine({
+            workspaceDir,
+            env,
+            socketPath: runtime?.socketPath,
+            keychain: runtime?.keychain,
+            transcriptRoots: runtime?.transcriptRoots,
+          });
+          const res = await handlePostToolUseHook(payload, ctx.trust);
+          emitPostToolUseResult(stdout, platform, res);
+        } catch (err) {
+          if (platform !== "antigravity") throw err;
+          stderr.write(`${redactSecrets(err instanceof Error ? err.message : String(err))}\n`);
+          emitPostToolUseResult(stdout, platform, { recorded: false });
+        }
         return 0;
       }
 

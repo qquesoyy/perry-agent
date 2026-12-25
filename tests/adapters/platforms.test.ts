@@ -247,6 +247,8 @@ test("all three platform adapters are non-destructive, idempotent, and cleanly r
     const pluginDir = path.join(homeDir, ".gemini", "config", "plugins", "perry-agent");
     const pluginJson = JSON.parse(await readFile(path.join(pluginDir, "plugin.json"), "utf8"));
     assert.equal(pluginJson.name, "perry-agent");
+    assert.equal(pluginJson.displayName, "Perry");
+    assert.equal(pluginJson.version, "0.2.0");
 
     const agMcpRaw = await readFile(path.join(pluginDir, "mcp_config.json"), "utf8");
     const agMcp = JSON.parse(agMcpRaw);
@@ -254,7 +256,9 @@ test("all three platform adapters are non-destructive, idempotent, and cleanly r
     assert.doesNotMatch(agMcpRaw, /PERRY_VAULT_KEY|perry_v1_/);
 
     const agHooks = JSON.parse(await readFile(path.join(pluginDir, "hooks.json"), "utf8"));
-    assert.ok(agHooks.hooks || agHooks.PreToolUse);
+    assert.ok(Array.isArray(agHooks["perry-guard"]?.PreToolUse));
+    assert.ok(Array.isArray(agHooks["perry-guard"]?.PostToolUse));
+    assert.equal(agHooks.hooks, undefined);
 
     const agRules = await readFile(path.join(pluginDir, "rules", "AGENTS.md"), "utf8");
     assert.equal(countOccurrences(agRules, FENCE_START), 1);
@@ -3255,6 +3259,129 @@ test("CLI self-update (alias update) works without vault key, validates flags, r
       tools.some((t) => /self[-_]?update/i.test(t.name)),
       false
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("hook post-tool-use emits strict {} for antigravity and full JSON for claude", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "perry-ag-posthook-"));
+  try {
+    const workspaceDir = path.join(root, "ws");
+    const emptyWorkspace = path.join(root, "empty");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(emptyWorkspace, { recursive: true });
+
+    const keyStr = generateMasterKey();
+    const store = new VaultStore(path.join(workspaceDir, "vault"), parseMasterKey(keyStr));
+    await store.ensureInitialized();
+    const trust = new TrustManager(store);
+
+    const runHook = async (
+      args: string[],
+      stdinText: string,
+      env: NodeJS.ProcessEnv = { PERRY_VAULT_KEY: keyStr }
+    ) => {
+      const stdoutBuf: string[] = [];
+      const stderrBuf: string[] = [];
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.on("data", (c) => stdoutBuf.push(String(c)));
+      stderr.on("data", (c) => stderrBuf.push(String(c)));
+      const stdin = new PassThrough();
+      stdin.end(stdinText);
+      const exitCode = await runCli(args, {
+        env,
+        cwd: emptyWorkspace,
+        homeDir: root,
+        stdin,
+        stdout,
+        stderr,
+        isTTY: false,
+      });
+      return { exitCode, stdout: stdoutBuf.join(""), stderr: stderrBuf.join("") };
+    };
+
+    // 1. Valid recorded outcome for --platform antigravity emits strictly "{}\n"
+    const agApproval = await trust.requestApproval({
+      category: "file_delete",
+      action: "delete_file",
+      preview: "Delete temp.bin",
+      platform: "antigravity",
+    });
+    const agRecorded = await runHook(
+      ["hook", "post-tool-use", "--platform", "antigravity", "--workspace", workspaceDir],
+      JSON.stringify({
+        toolCall: { name: "delete_file", args: {} },
+        error: "denied",
+      })
+    );
+    assert.equal(agRecorded.exitCode, 0, agRecorded.stderr);
+    assert.equal(agRecorded.stdout, "{}\n");
+    assert.ok(
+      (await trust.auditLog()).some(
+        (r) => r.approval_id === agApproval.approval_id && r.status === "failed"
+      )
+    );
+
+    // 2. Malformed and non-object stdin JSON emit strictly "{}\n" for antigravity
+    for (const badInput of ["{not-json", "null", "[]"]) {
+      const agBad = await runHook(
+        ["hook", "post-tool-use", "--platform", "antigravity", "--workspace", workspaceDir],
+        badInput
+      );
+      assert.equal(agBad.exitCode, 0, agBad.stderr);
+      assert.equal(agBad.stdout, "{}\n");
+    }
+
+    // 3. Uninitialized vault emits strictly "{}\n" for antigravity and does not create vault/
+    const agUninit = await runHook(
+      ["hook", "post-tool-use", "--platform", "antigravity", "--workspace", emptyWorkspace],
+      JSON.stringify({ toolCall: { name: "delete_file", args: {} } })
+    );
+    assert.equal(agUninit.exitCode, 0, agUninit.stderr);
+    assert.equal(agUninit.stdout, "{}\n");
+    assert.equal(await exists(path.join(emptyWorkspace, "vault")), false);
+
+    // 4. Vault error (locked vault) emits strictly "{}\n" on PostToolUse and fails closed on PreToolUse
+    const agPreLocked = await runHook(
+      ["hook", "pre-tool-use", "--platform", "antigravity", "--workspace", workspaceDir],
+      JSON.stringify({ toolCall: { name: "mcp__gmail__send_email", args: {} } }),
+      {}
+    );
+    assert.equal(agPreLocked.exitCode, 0, agPreLocked.stderr);
+    assert.equal(JSON.parse(agPreLocked.stdout).decision, "ask");
+
+    const agPostLocked = await runHook(
+      ["hook", "post-tool-use", "--platform", "antigravity", "--workspace", workspaceDir],
+      JSON.stringify({ toolCall: { name: "delete_file", args: {} } }),
+      {}
+    );
+    assert.equal(agPostLocked.exitCode, 0);
+    assert.equal(agPostLocked.stdout, "{}\n");
+    assert.ok(agPostLocked.stderr.length > 0);
+    assert.doesNotMatch(agPostLocked.stderr, /perry_v1_/);
+
+    // 5. Claude still receives full { recorded, approval_id, status } JSON
+    const claudeApproval = await trust.requestApproval({
+      category: "comms_send",
+      action: "send_email",
+      preview: "Send update",
+      platform: "claude",
+    });
+    const claudeRecorded = await runHook(
+      ["hook", "post-tool-use", "--platform", "claude", "--workspace", workspaceDir],
+      JSON.stringify({
+        tool_name: "mcp__gmail__send_email",
+        approval_id: claudeApproval.approval_id,
+      })
+    );
+    assert.equal(claudeRecorded.exitCode, 0, claudeRecorded.stderr);
+    assert.deepEqual(JSON.parse(claudeRecorded.stdout), {
+      recorded: true,
+      approval_id: claudeApproval.approval_id,
+      status: "executed",
+    });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

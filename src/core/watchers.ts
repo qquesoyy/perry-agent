@@ -1,4 +1,13 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  open,
+  rename,
+  unlink,
+  type FileHandle,
+} from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -29,6 +38,7 @@ import {
 import {
   countActiveWatcherGrants,
   issueWatcherGrant,
+  resolveWatcherGrantsDir,
 } from "../security/watcher-grants.js";
 import { DEFAULT_SCHEDULE_CONFIG, getLocalDateAndTime } from "./briefing.js";
 import type { TrustManager } from "./trust.js";
@@ -726,19 +736,189 @@ export function collectDeferredAlerts(
   return alerts;
 }
 
+function isErrno(err: unknown, code: string): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === code
+  );
+}
+
+async function assertSafeRuntimeDir(dirPath: string): Promise<void> {
+  const dirStat = await lstat(dirPath);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Watcher check-clock directory is not a real directory: ${dirPath}`);
+  }
+  if (process.platform !== "win32") {
+    if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) {
+      throw new Error(`Watcher check-clock directory is not owned by current user: ${dirPath}`);
+    }
+    if ((dirStat.mode & 0o077) !== 0) {
+      throw new Error(`Watcher check-clock directory must not be accessible to group/others: ${dirPath}`);
+    }
+  }
+}
+
+async function readCheckClockMap(filePath: string): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  let st;
+  try {
+    await assertSafeRuntimeDir(path.dirname(filePath));
+    st = await lstat(filePath);
+  } catch {
+    return out;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return out;
+  }
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fh: FileHandle | undefined;
+  let raw: string;
+  try {
+    fh = await open(filePath, openFlags);
+    const fstat = await fh.stat();
+    if (!fstat.isFile() || fstat.dev !== st.dev || fstat.ino !== st.ino) {
+      return out;
+    }
+    raw = (await fh.readFile()).toString("utf8");
+  } catch {
+    return out;
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => {});
+    }
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return out;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return out;
+  }
+  for (const [key, value] of Object.entries(parsed)) {
+    if (
+      UUID_REGEX.test(key) &&
+      typeof value === "number" &&
+      Number.isFinite(value) &&
+      value >= 0
+    ) {
+      out.set(key, value);
+    }
+  }
+  return out;
+}
+
+async function writeCheckClockMap(
+  filePath: string,
+  clock: Map<string, number>
+): Promise<void> {
+  const dir = path.dirname(filePath);
+  let tmpPath: string | undefined;
+  let fh: FileHandle | undefined;
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await assertSafeRuntimeDir(dir);
+    try {
+      const existing = await lstat(filePath);
+      if (existing.isSymbolicLink() || !existing.isFile()) {
+        return;
+      }
+    } catch (err) {
+      if (!isErrno(err, "ENOENT")) return;
+    }
+    tmpPath = path.join(
+      dir,
+      `${path.basename(filePath)}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`
+    );
+    fh = await open(tmpPath, "wx", 0o600);
+    await fh.writeFile(JSON.stringify(Object.fromEntries(clock)), "utf8");
+    await fh.sync();
+    await fh.close();
+    fh = undefined;
+    await rename(tmpPath, filePath);
+    tmpPath = undefined;
+  } catch {
+    // Best-effort local cache; never fail watcher checks on unwritable/unsafe runtime dir
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => {});
+    }
+    if (tmpPath) {
+      await unlink(tmpPath).catch(() => {});
+    }
+  }
+}
+
 export class WatcherManager {
   private readonly store: VaultStore;
   private readonly trust: TrustManager;
   private readonly grantsDir?: string;
+  private readonly checkClockPath?: string;
+  private readonly workspaceDir?: string;
 
   constructor(
     store: VaultStore,
     trust: TrustManager,
-    opts?: { grantsDir?: string }
+    opts?: { grantsDir?: string; checkClockPath?: string; workspaceDir?: string }
   ) {
     this.store = store;
     this.trust = trust;
     this.grantsDir = opts?.grantsDir;
+    this.checkClockPath = opts?.checkClockPath;
+    this.workspaceDir = opts?.workspaceDir;
+  }
+
+  private async resolveCheckClockPath(): Promise<string> {
+    if (this.checkClockPath !== undefined) {
+      return this.checkClockPath;
+    }
+    const manifest = await this.store.ensureInitialized();
+    const digest = createHash("sha256")
+      .update(manifest.vault_id, "utf8")
+      .digest("hex")
+      .slice(0, 16);
+    return path.join(
+      path.dirname(resolveWatcherGrantsDir()),
+      `watcher-checks-${digest}.json`
+    );
+  }
+
+  private async loadLocalCheckClock(): Promise<Map<string, number>> {
+    try {
+      const clockPath = await this.resolveCheckClockPath();
+      return await readCheckClockMap(clockPath);
+    } catch {
+      return new Map<string, number>();
+    }
+  }
+
+  private async setLocalCheckTime(id: string, checkedAtMs: number): Promise<void> {
+    if (!UUID_REGEX.test(id) || !Number.isFinite(checkedAtMs) || checkedAtMs < 0) {
+      return;
+    }
+    try {
+      const clockPath = await this.resolveCheckClockPath();
+      const clock = await readCheckClockMap(clockPath);
+      clock.set(id, checkedAtMs);
+      await writeCheckClockMap(clockPath, clock);
+    } catch {
+      // Best-effort local cache
+    }
+  }
+
+  private async clearLocalCheckTime(id: string): Promise<void> {
+    if (!UUID_REGEX.test(id)) return;
+    try {
+      const clockPath = await this.resolveCheckClockPath();
+      const clock = await readCheckClockMap(clockPath);
+      if (!clock.delete(id)) return;
+      await writeCheckClockMap(clockPath, clock);
+    } catch {
+      // Best-effort local cache
+    }
   }
 
   private async readScheduleAndTimezone(): Promise<{
@@ -990,6 +1170,14 @@ export class WatcherManager {
       });
     }
 
+    if (
+      existing !== undefined &&
+      ((existing.enabled === false && enabled === true) ||
+        existing.interval_minutes !== intervalMinutes)
+    ) {
+      await this.clearLocalCheckTime(id);
+    }
+
     return { id, watcher, state: nextState };
   }
 
@@ -1067,6 +1255,7 @@ export class WatcherManager {
       updated_at: now.toISOString(),
     };
     await this.store.put("watcher", id, next, { mergeFields: false });
+    await this.clearLocalCheckTime(id);
     return next;
   }
 
@@ -1098,6 +1287,7 @@ export class WatcherManager {
       tombstone: true,
       mergeFields: false,
     });
+    await this.clearLocalCheckTime(id);
     return { deleted: true, id };
   }
 
@@ -1127,10 +1317,13 @@ export class WatcherManager {
       timezone
     );
 
-    const enabled = await this.list({
-      enabled_only: true,
-      source_kind: opts?.source_kind,
-    });
+    const [enabled, localClock] = await Promise.all([
+      this.list({
+        enabled_only: true,
+        source_kind: opts?.source_kind,
+      }),
+      this.loadLocalCheckClock(),
+    ]);
     const due: WatcherWithState[] = [];
 
     for (const item of enabled) {
@@ -1163,15 +1356,26 @@ export class WatcherManager {
         continue;
       }
 
-      if (state.last_checked_at) {
-        const lastCheckedMs = Date.parse(state.last_checked_at);
-        if (
-          Number.isFinite(lastCheckedMs) &&
-          nowMs >= lastCheckedMs &&
-          nowMs - lastCheckedMs < watcher.interval_minutes * 60_000
-        ) {
-          continue;
-        }
+      const vaultLastCheckedMs = state.last_checked_at
+        ? Date.parse(state.last_checked_at)
+        : NaN;
+      const localLastCheckedMs = localClock.get(item.id);
+      const validVaultMs = Number.isFinite(vaultLastCheckedMs)
+        ? vaultLastCheckedMs
+        : -Infinity;
+      const validLocalMs =
+        localLastCheckedMs !== undefined &&
+        Number.isFinite(localLastCheckedMs) &&
+        localLastCheckedMs <= nowMs
+          ? localLastCheckedMs
+          : -Infinity;
+      const effectiveLastCheckedMs = Math.max(validVaultMs, validLocalMs);
+      if (
+        Number.isFinite(effectiveLastCheckedMs) &&
+        nowMs >= effectiveLastCheckedMs &&
+        nowMs - effectiveLastCheckedMs < watcher.interval_minutes * 60_000
+      ) {
+        continue;
       }
 
       due.push(item);
@@ -1527,6 +1731,7 @@ export class WatcherManager {
       state.last_status !== "error";
 
     if (isSilentNoop) {
+      await this.setLocalCheckTime(input.id, checkedAtMs);
       return { written: false, state };
     }
 
@@ -1699,7 +1904,7 @@ export class WatcherManager {
         targetWatchers,
         schedule,
         timezone,
-        opts?.workspaceDir,
+        opts?.workspaceDir ?? this.workspaceDir,
         { watcherId }
       );
       const instructions = [

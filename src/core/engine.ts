@@ -166,6 +166,7 @@ export interface NotifyResult {
 export interface PerryEngineDeps {
   autoCommit?: boolean;
   repoDir?: string;
+  workspaceDir?: string;
   syncTranscripts?: (opts?: TranscriptSyncOptions) => Promise<TranscriptSyncResult>;
   sendNotification?: (input: NotifyInput) => Promise<NotifyResult>;
 }
@@ -287,7 +288,9 @@ export class PerryEngine {
   constructor(store: VaultStore, trust: TrustManager, deps?: PerryEngineDeps) {
     this.store = store;
     this.trustManager = trust;
-    this.watcherManager = new WatcherManager(store, trust);
+    this.watcherManager = new WatcherManager(store, trust, {
+      workspaceDir: deps?.workspaceDir ?? deps?.repoDir,
+    });
     this.autoCommit = deps?.autoCommit === true;
     this.repoDir = deps?.repoDir;
     if (

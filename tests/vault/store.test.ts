@@ -1184,7 +1184,7 @@ test("merges concurrent watcher_state revisions by union and preserves acked_def
     const t1 = 1_700_000_000_000;
     const t2 = t1 + 10_000;
     const t3 = t1 + 20_000;
-    const staleTs = t3 - dayMs - 1;
+    const staleTs = t3 - dayMs - 21;
     const boundaryTs = t3 - dayMs;
 
     const makeHash = (n: number): string => n.toString(16).padStart(64, "0");
@@ -1630,6 +1630,131 @@ test("merges concurrent watcher_state revisions by union and preserves acked_def
       edgeState.data.deferred_alerts.find((a) => a.item_hash === makeHash(9903))?.summary,
       "later-rev-wins"
     );
+  } finally {
+    await rm(vaultDir, { recursive: true, force: true });
+  }
+});
+
+test("reduceWatcherStateRevisions prunes action and notification timestamps against their own event horizon", async () => {
+  const vaultDir = await makeTempVaultDir();
+  try {
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+    await store.ensureInitialized();
+
+    const watcherId = "watcher-horizon";
+    const dayMs = 24 * 60 * 60 * 1000;
+    const hourMs = 60 * 60 * 1000;
+    const actionHorizon = Date.parse("2026-12-22T12:00:00Z");
+    const notifHorizon = actionHorizon - 6 * hourMs;
+    const envelopeTs = actionHorizon + 40 * dayMs;
+
+    const actionTail = Array.from({ length: 505 }, (_, i) => actionHorizon - 504 + i);
+    const notifTail = Array.from({ length: 505 }, (_, i) => notifHorizon - 504 + i);
+
+    await writeRawEventFile<WatcherStateData>(
+      vaultDir,
+      key,
+      "0000000001000-00000001.enc",
+      {
+        id: watcherId,
+        kind: "watcher_state",
+        timestamp_ms: envelopeTs - 1000,
+        schema_ver: SCHEMA_VER,
+        data: {
+          watcher_id: watcherId,
+          last_status: "auto_acted",
+          seen_hashes: [],
+          acked_deferred_hashes: [],
+          deferred_alerts: [],
+          recent_action_timestamps_ms: [
+            actionHorizon - 25 * hourMs,
+            actionHorizon - dayMs,
+            ...actionTail.slice(0, 250),
+          ],
+          recent_notification_timestamps_ms: [
+            notifHorizon - 25 * hourMs,
+            notifHorizon - dayMs,
+            notifHorizon - 20 * hourMs,
+            ...notifTail.slice(0, 250),
+          ],
+        },
+      }
+    );
+    await writeRawEventFile<WatcherStateData>(
+      vaultDir,
+      key,
+      "0000000002000-00000002.enc",
+      {
+        id: watcherId,
+        kind: "watcher_state",
+        timestamp_ms: envelopeTs,
+        schema_ver: SCHEMA_VER,
+        data: {
+          watcher_id: watcherId,
+          last_status: "ok_silent",
+          seen_hashes: [],
+          acked_deferred_hashes: [],
+          deferred_alerts: [],
+          recent_action_timestamps_ms: actionTail.slice(250),
+          recent_notification_timestamps_ms: notifTail.slice(250),
+        },
+      }
+    );
+
+    const reduced = await store.get<WatcherStateData>("watcher_state", watcherId);
+    assert.ok(reduced);
+
+    // Both series retain timestamps within 24h of their own horizon even when envelope ts is 40 days later,
+    // drop values >24h before their own horizon, sort ascending, and cap at 500 newest.
+    assert.equal(reduced.data.recent_action_timestamps_ms.length, 500);
+    assert.deepEqual(reduced.data.recent_action_timestamps_ms, actionTail.slice(-500));
+    assert.equal(reduced.data.recent_notification_timestamps_ms.length, 500);
+    assert.deepEqual(reduced.data.recent_notification_timestamps_ms, notifTail.slice(-500));
+
+    // Verify exact 24h boundary and independent horizon without 500-cap eviction
+    const indepId = "watcher-horizon-indep";
+    await writeRawEventFile<WatcherStateData>(
+      vaultDir,
+      key,
+      "0000000001000-00000003.enc",
+      {
+        id: indepId,
+        kind: "watcher_state",
+        timestamp_ms: envelopeTs,
+        schema_ver: SCHEMA_VER,
+        data: {
+          watcher_id: indepId,
+          last_status: "notified",
+          seen_hashes: [],
+          acked_deferred_hashes: [],
+          deferred_alerts: [],
+          recent_action_timestamps_ms: [
+            actionHorizon - 25 * hourMs,
+            actionHorizon - dayMs,
+            actionHorizon,
+          ],
+          recent_notification_timestamps_ms: [
+            notifHorizon - 25 * hourMs,
+            notifHorizon - dayMs,
+            actionHorizon - 26 * hourMs,
+            notifHorizon,
+          ],
+        },
+      }
+    );
+
+    const indep = await store.get<WatcherStateData>("watcher_state", indepId);
+    assert.ok(indep);
+    assert.deepEqual(indep.data.recent_action_timestamps_ms, [
+      actionHorizon - dayMs,
+      actionHorizon,
+    ]);
+    assert.deepEqual(indep.data.recent_notification_timestamps_ms, [
+      notifHorizon - dayMs,
+      actionHorizon - 26 * hourMs,
+      notifHorizon,
+    ]);
   } finally {
     await rm(vaultDir, { recursive: true, force: true });
   }

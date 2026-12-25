@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { generateMasterKey, parseMasterKey } from "../../src/vault/crypto.js";
@@ -1660,4 +1660,197 @@ test("security fix wave: unified payment/perry guards, empty allowed_tools rejec
     assert.equal(afterRecord.allowed, false);
     assert.equal(afterRecord.reason, "rate_limited");
   });
+});
+
+test("local check-clock enforces interval_minutes across ok_silent with zero vault writes and clears on resume/delete/interval edit", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "perry-clock-test-"));
+  try {
+    const vaultDir = path.join(dir, "vault");
+    const grantsDir = path.join(dir, "grants");
+    const checkClockPath = path.join(dir, "watcher-checks.json");
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+    const trust = new TrustManager(store);
+    const manager = new WatcherManager(store, trust, { grantsDir, checkClockPath });
+
+    const created = await manager.upsert({
+      title: "Hourly check",
+      source_kind: "web",
+      condition: "price drop",
+      interval_minutes: 15,
+    });
+
+    const stateDir = path.join(vaultDir, "events", "watcher_state", created.id);
+    const countStateFiles = async () =>
+      (await readdir(stateDir)).filter((f) => f.endsWith(".enc")).length;
+    const initialFiles = await countStateFiles();
+
+    const t0 = Date.parse("2026-12-25T10:00:00.000Z");
+    const silent = await manager.recordCheck({
+      id: created.id,
+      status: "ok_silent",
+      checked_at: new Date(t0).toISOString(),
+    });
+    assert.equal(silent.written, false);
+    assert.equal(await countStateFiles(), initialFiles);
+
+    const at5m = await manager.due({ now: new Date(t0 + 5 * 60_000) });
+    assert.equal(at5m.due.some((w) => w.id === created.id), false);
+
+    const at16m = await manager.due({ now: new Date(t0 + 16 * 60_000) });
+    assert.equal(at16m.due.some((w) => w.id === created.id), true);
+
+    // resume() clears the clock entry so watcher is due immediately
+    await manager.recordCheck({
+      id: created.id,
+      status: "ok_silent",
+      checked_at: new Date(t0 + 16 * 60_000).toISOString(),
+    });
+    assert.equal(
+      (await manager.due({ now: new Date(t0 + 17 * 60_000) })).due.some((w) => w.id === created.id),
+      false
+    );
+    await manager.pause(created.id, new Date(t0 + 17 * 60_000));
+    await manager.resume(created.id, new Date(t0 + 17 * 60_000));
+    assert.equal(
+      (await manager.due({ now: new Date(t0 + 17 * 60_000) })).due.some((w) => w.id === created.id),
+      true
+    );
+
+    // upsert() changing enabled false -> true clears the clock entry
+    await manager.recordCheck({
+      id: created.id,
+      status: "ok_silent",
+      checked_at: new Date(t0 + 17 * 60_000).toISOString(),
+    });
+    await manager.pause(created.id, new Date(t0 + 18 * 60_000));
+    await manager.upsert({
+      id: created.id,
+      title: "Hourly check",
+      source_kind: "web",
+      condition: "price drop",
+      interval_minutes: 15,
+      enabled: true,
+    });
+    assert.equal(
+      (await manager.due({ now: new Date(t0 + 18 * 60_000) })).due.some((w) => w.id === created.id),
+      true
+    );
+
+    // upsert() changing interval_minutes clears the clock entry
+    await manager.recordCheck({
+      id: created.id,
+      status: "ok_silent",
+      checked_at: new Date(t0 + 18 * 60_000).toISOString(),
+    });
+    assert.equal(
+      (await manager.due({ now: new Date(t0 + 19 * 60_000) })).due.some((w) => w.id === created.id),
+      false
+    );
+    await manager.upsert({
+      id: created.id,
+      title: "Hourly check",
+      source_kind: "web",
+      condition: "price drop",
+      interval_minutes: 30,
+    });
+    assert.equal(
+      (await manager.due({ now: new Date(t0 + 19 * 60_000) })).due.some((w) => w.id === created.id),
+      true
+    );
+
+    // delete() removes the clock entry from disk
+    await manager.recordCheck({
+      id: created.id,
+      status: "ok_silent",
+      checked_at: new Date(t0 + 19 * 60_000).toISOString(),
+    });
+    const beforeDelete = JSON.parse(await readFile(checkClockPath, "utf8")) as Record<string, number>;
+    assert.equal(beforeDelete[created.id], t0 + 19 * 60_000);
+    await manager.delete(created.id);
+    const afterDelete = JSON.parse(await readFile(checkClockPath, "utf8")) as Record<string, number>;
+    assert.equal(Object.hasOwn(afterDelete, created.id), false);
+    assert.equal(await countStateFiles(), initialFiles + 1); // only tombstone added
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("local check-clock degrades safely on corrupt JSON, symlinked file, and unwritable dir", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "perry-clock-bad-"));
+  try {
+    const vaultDir = path.join(dir, "vault");
+    const grantsDir = path.join(dir, "grants");
+    const key = parseMasterKey(generateMasterKey());
+    const store = new VaultStore(vaultDir, key);
+    const trust = new TrustManager(store);
+
+    const setupWatcher = async (checkClockPath: string) => {
+      const manager = new WatcherManager(store, trust, { grantsDir, checkClockPath });
+      const created = await manager.upsert({
+        title: "Safe check",
+        source_kind: "web",
+        condition: "status change",
+        interval_minutes: 15,
+      });
+      const stateDir = path.join(vaultDir, "events", "watcher_state", created.id);
+      const countStateFiles = async () =>
+        (await readdir(stateDir)).filter((f) => f.endsWith(".enc")).length;
+      return { manager, id: created.id, countStateFiles };
+    };
+
+    const t0 = new Date("2026-12-25T10:00:00.000Z");
+
+    // 1. Corrupt JSON
+    const corruptPath = path.join(dir, "corrupt.json");
+    await writeFile(corruptPath, "{bad", "utf8");
+    const c1 = await setupWatcher(corruptPath);
+    const c1Initial = await c1.countStateFiles();
+    const d1 = await c1.manager.due({ now: t0 });
+    assert.equal(d1.due.some((w) => w.id === c1.id), true);
+    const r1 = await c1.manager.recordCheck({
+      id: c1.id,
+      status: "ok_silent",
+      checked_at: t0.toISOString(),
+    });
+    assert.equal(r1.written, false);
+    assert.equal(await c1.countStateFiles(), c1Initial);
+
+    // 2. Symlinked clock file must never be followed or overwritten
+    const decoyTarget = path.join(dir, "decoy.txt");
+    await writeFile(decoyTarget, "untouched-secret", "utf8");
+    const linkPath = path.join(dir, "linked-checks.json");
+    await symlink(decoyTarget, linkPath);
+    const c2 = await setupWatcher(linkPath);
+    const c2Initial = await c2.countStateFiles();
+    const d2 = await c2.manager.due({ now: t0 });
+    assert.equal(d2.due.some((w) => w.id === c2.id), true);
+    const r2 = await c2.manager.recordCheck({
+      id: c2.id,
+      status: "ok_silent",
+      checked_at: t0.toISOString(),
+    });
+    assert.equal(r2.written, false);
+    assert.equal(await c2.countStateFiles(), c2Initial);
+    assert.equal((await lstat(linkPath)).isSymbolicLink(), true);
+    assert.equal(await readFile(decoyTarget, "utf8"), "untouched-secret");
+
+    // 3. Unwritable parent (regular file used as parent dir)
+    const fileAsParent = path.join(dir, "not-a-dir");
+    await writeFile(fileAsParent, "x", "utf8");
+    const badParentClock = path.join(fileAsParent, "watcher-checks.json");
+    const c3 = await setupWatcher(badParentClock);
+    const c3Initial = await c3.countStateFiles();
+    const d3 = await c3.manager.due({ now: t0 });
+    assert.equal(d3.due.some((w) => w.id === c3.id), true);
+    const r3 = await c3.manager.recordCheck({
+      id: c3.id,
+      status: "ok_silent",
+      checked_at: t0.toISOString(),
+    });
+    assert.equal(r3.written, false);
+    assert.equal(await c3.countStateFiles(), c3Initial);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

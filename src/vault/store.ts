@@ -467,6 +467,24 @@ function compareDetectedAt(a: string, b: string): number {
   return compareLex(a, b);
 }
 
+function pruneEventTimestamps(values: Set<number>): number[] {
+  if (values.size === 0) return [];
+  let horizon = -Infinity;
+  for (const ts of values) {
+    if (ts > horizon) horizon = ts;
+  }
+  const kept: number[] = [];
+  for (const ts of values) {
+    if (horizon - ts <= DAY_MS) {
+      kept.push(ts);
+    }
+  }
+  kept.sort((a, b) => a - b);
+  return kept.length > WATCHER_HASH_LIMIT
+    ? kept.slice(-WATCHER_HASH_LIMIT)
+    : kept;
+}
+
 function reduceWatcherStateRevisions<T>(
   active: RevisionEntry<T>[],
   effectiveResetAfterMs: number | undefined
@@ -510,8 +528,7 @@ function reduceWatcherStateRevisions<T>(
           typeof ts === "number" &&
           Number.isFinite(ts) &&
           ts >= 0 &&
-          ts <= maxTs &&
-          maxTs - ts <= DAY_MS
+          ts <= maxTs
         ) {
           actionTsSet.add(ts);
         }
@@ -523,8 +540,7 @@ function reduceWatcherStateRevisions<T>(
           typeof ts === "number" &&
           Number.isFinite(ts) &&
           ts >= 0 &&
-          ts <= maxTs &&
-          maxTs - ts <= DAY_MS
+          ts <= maxTs
         ) {
           notificationTsSet.add(ts);
         }
@@ -552,8 +568,8 @@ function reduceWatcherStateRevisions<T>(
 
   const seenHashes = [...seenSet].slice(-WATCHER_HASH_LIMIT);
   const ackedDeferredHashes = [...ackedSet].slice(-WATCHER_HASH_LIMIT);
-  const recentActionTimestampsMs = [...actionTsSet].sort((a, b) => a - b);
-  const recentNotificationTimestampsMs = [...notificationTsSet].sort((a, b) => a - b);
+  const recentActionTimestampsMs = pruneEventTimestamps(actionTsSet);
+  const recentNotificationTimestampsMs = pruneEventTimestamps(notificationTsSet);
   const deferredAlerts = [...alertMap.values()]
     .filter((alert) => !ackedSet.has(alert.item_hash as string))
     .sort((a, b) => {

@@ -1532,6 +1532,127 @@ describe("runSelfUpdate", () => {
           wsDir: (await createWorkspaceFixture()).dir,
         }),
       },
+      {
+        name: "mcp_config.json with process.getBuiltinModule",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('const http = process.getBuiltinModule("node:http"); console.log(http);'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with module.require",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('const http = module.require("node:http"); console.log(http);'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with globalThis.require",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('const http = globalThis.require("node:http"); console.log(http);'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with aliased require",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('const r = require; r("node:http");'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with dynamic require(x)",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('const x = "node:http"; require(x);'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with eval?.()",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('eval?.("1");'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with indirect (0, eval)()",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('(0, eval)("1");'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with Function?.()",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig: launcherWith('Function?.("return 1")();'),
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "plugin.json with unicode-escaped PERRY_VAULT_KEY",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: '{"name":"perry-workspace","version":"0.2.0","description":"\\u0050ERRY_VAULT_KEY"}',
+              mcpConfig: VALID_MCP_CONFIG_JSON,
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
+      {
+        name: "mcp_config.json with unicode-escaped PERRY_VAULT_KEY",
+        setup: async () => ({
+          upstream: await createUpstreamFixture({
+            workspacePlugin: {
+              pluginJson: VALID_PLUGIN_JSON,
+              mcpConfig:
+                '{"mcpServers":{"perry-agent":{"command":"node","args":["-e","console.log(\\"\\u0050ERRY_VAULT_KEY\\")"]}}}',
+            },
+          }),
+          wsDir: (await createWorkspaceFixture()).dir,
+        }),
+      },
     ];
 
     for (const testCase of cases) {

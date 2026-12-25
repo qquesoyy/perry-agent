@@ -53,11 +53,7 @@ const PLUGIN_SECRET_PATTERNS = [
   /perry_v1_[A-Za-z0-9_-]+/,
   /(?<![A-Za-z0-9])(?:ghp_|github_pat_|ghs_|gho_|ghu_)[A-Za-z0-9_]+/,
 ] as const;
-const PLUGIN_DYNAMIC_CODE_PATTERNS = [
-  /\beval\s*\(/,
-  /\bnew\s+Function\b/,
-  /\bFunction\s*\(/,
-] as const;
+const PLUGIN_DYNAMIC_CODE_PATTERNS = [/\beval\b/, /\bFunction\b/] as const;
 const BUNDLE_REL_PATH = ".perry/bin/perry.mjs";
 const VERSION_REL_PATH = ".perry/version.json";
 const RULE_FILES = ["AGENTS.md", "CLAUDE.md"] as const;
@@ -746,8 +742,14 @@ function scanBundleImports(
       prevIsDot = false;
       const { ident, end } = readIdent(i);
 
-      if (ident === "createRequire") {
-        violations.add("createRequire");
+      if (ident === "createRequire" || ident === "getBuiltinModule") {
+        violations.add(ident);
+      }
+      if (
+        opts?.allowedNodeBuiltins &&
+        (ident === "binding" || ident === "_linkedBinding")
+      ) {
+        violations.add(ident);
       }
 
       if (!isPropertyAccess && ident === "import") {
@@ -946,21 +948,41 @@ function scanBundleImports(
         continue;
       }
 
-      if (!isPropertyAccess && ident === "require") {
-        const afterReq = skipTrivia(content, end);
-        let callParenPos = -1;
-        if (content[afterReq] === "(") {
-          callParenPos = afterReq;
-        } else if (content[afterReq] === "?" && content[afterReq + 1] === ".") {
-          const afterOpt = skipTrivia(content, afterReq + 2);
-          if (content[afterOpt] === "(") {
-            callParenPos = afterOpt;
+      if (ident === "require") {
+        if (opts?.allowedNodeBuiltins) {
+          if (isPropertyAccess) {
+            violations.add("require(property-access)");
+            i = end;
+            resetFlags({ regex: false });
+            continue;
           }
-        }
-        if (callParenPos !== -1) {
-          i = validateCallSpecifier("require", callParenPos);
+          const afterReq = skipTrivia(content, end);
+          if (content[afterReq] !== "(") {
+            violations.add("require(non-direct-call)");
+            i = end;
+            resetFlags({ regex: false });
+            continue;
+          }
+          i = validateCallSpecifier("require", afterReq);
           resetFlags({ regex: false });
           continue;
+        }
+        if (!isPropertyAccess) {
+          const afterReq = skipTrivia(content, end);
+          let callParenPos = -1;
+          if (content[afterReq] === "(") {
+            callParenPos = afterReq;
+          } else if (content[afterReq] === "?" && content[afterReq + 1] === ".") {
+            const afterOpt = skipTrivia(content, afterReq + 2);
+            if (content[afterOpt] === "(") {
+              callParenPos = afterOpt;
+            }
+          }
+          if (callParenPos !== -1) {
+            i = validateCallSpecifier("require", callParenPos);
+            resetFlags({ regex: false });
+            continue;
+          }
         }
       }
 
@@ -1412,12 +1434,15 @@ function assertNoPluginSecrets(raw: string, relPosix: string): void {
   for (const pattern of PLUGIN_SECRET_PATTERNS) {
     if (pattern.test(raw)) {
       throw new Error(
-        `Invalid upstream ${relPosix}: contains forbidden secret or env reference`
+        `Invalid upstream ${relPosix}: contains forbidden secret token or key reference`
       );
     }
   }
 }
 
+// Defense-in-depth static screening for the upstream workspace plugin launcher,
+// not a JS sandbox (the launcher requires node:child_process to spawn perry.mjs).
+// Authenticity comes from HTTPS/SSH upstream sources and human PR review.
 function validateWorkspacePluginFiles(pluginRaw: string, mcpRaw: string): void {
   const [pluginRel, mcpRel] = WORKSPACE_PLUGIN_FILES;
 
@@ -1430,6 +1455,7 @@ function validateWorkspacePluginFiles(pluginRaw: string, mcpRaw: string): void {
   } catch {
     throw new Error(`Invalid JSON in upstream ${pluginRel}`);
   }
+  assertNoPluginSecrets(JSON.stringify(pluginParsed), pluginRel);
   if (
     !isPlainObject(pluginParsed) ||
     pluginParsed.name !== "perry-workspace" ||
@@ -1447,6 +1473,7 @@ function validateWorkspacePluginFiles(pluginRaw: string, mcpRaw: string): void {
   } catch {
     throw new Error(`Invalid JSON in upstream ${mcpRel}`);
   }
+  assertNoPluginSecrets(JSON.stringify(mcpParsed), mcpRel);
   if (
     !isPlainObject(mcpParsed) ||
     Object.keys(mcpParsed).length !== 1 ||

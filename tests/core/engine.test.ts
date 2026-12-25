@@ -1286,3 +1286,78 @@ test("buildSessionBriefing detects missed morning, evening, and weekly rituals i
     assert.equal(afterAll.missedMorningRitual, false);
   });
 });
+
+test("tasks.upsert preserves legacy timestamp_ms as created_at and stale_days on edit", async (t) => {
+  await withTempEngine(async ({ store, trust, engine }) => {
+    await engine.profile.patch({ timezone: "UTC" });
+
+    // Seed a legacy task stored without created_at
+    const legacy = await store.put("task", "00000000-0000-4000-8000-000000000801", {
+      title: "Legacy waiting task",
+      status: "waiting",
+      waiting_on: "Alex",
+      priority: "high",
+    });
+    const laterMs = legacy.timestamp_ms + 4 * 86_400_000;
+    const expectedCreatedAt = new Date(legacy.timestamp_ms).toISOString();
+
+    t.mock.timers.enable({ apis: ["Date"], now: laterMs });
+    try {
+      const updated = await engine.tasks.upsert({
+        id: legacy.id,
+        title: "Legacy waiting task (edited)",
+      });
+      assert.equal(updated.data.created_at, expectedCreatedAt);
+
+      const briefing = await buildSessionBriefing(store, trust, new Date(laterMs));
+      const found = briefing.urgent_tasks.find((task) => task.id === legacy.id);
+      assert.equal(found?.stale_days, 4);
+    } finally {
+      t.mock.timers.reset();
+    }
+  });
+});
+
+test("buildSessionBriefing filters recent_life_logs by 7-day window independently of cap", async () => {
+  await withTempEngine(async ({ store, trust, engine }) => {
+    await engine.profile.patch({ timezone: "UTC" });
+    const now = new Date("2026-12-22T10:00:00Z");
+
+    // 4 total entries (< 5): 2 on inclusive lower bound (2026-12-16) with distinct timestamp_ms,
+    // 1 at localDate - 7d (2026-12-15, excluded), and 1 future date (2026-12-23, excluded).
+    const sameDayOlder = await store.put(
+      "life_log",
+      "00000000-0000-4000-8000-000000000901",
+      {
+        area: "journal",
+        date: "2026-12-16",
+        summary: "Earlier note on boundary day",
+      }
+    );
+    const sameDayNewer = await store.put(
+      "life_log",
+      "00000000-0000-4000-8000-000000000902",
+      {
+        area: "journal",
+        date: "2026-12-16",
+        summary: "Later note on boundary day",
+      }
+    );
+    await store.put("life_log", "00000000-0000-4000-8000-000000000903", {
+      area: "health",
+      date: "2026-12-15",
+      summary: "Seven days ago — outside window",
+    });
+    await store.put("life_log", "00000000-0000-4000-8000-000000000904", {
+      area: "journal",
+      date: "2026-12-23",
+      summary: "Future entry — outside window",
+    });
+
+    const briefing = await buildSessionBriefing(store, trust, now);
+    assert.deepEqual(
+      briefing.recent_life_logs.map((l) => l.id),
+      [sameDayNewer.id, sameDayOlder.id]
+    );
+  });
+});

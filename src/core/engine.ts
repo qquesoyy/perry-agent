@@ -509,7 +509,10 @@ export class PerryEngine {
       return searchRecords(records, filter?.query ?? "", { limit: filter?.limit });
     },
     upsert: async (
-      input: { id?: string } & Omit<TaskData, "status"> & {
+      input: { id?: string } & Omit<
+        TaskData,
+        "status" | "created_at" | "snooze_count"
+      > & {
         status?: TaskData["status"];
       }
     ): Promise<VaultEventEnvelope<TaskData>> => {
@@ -532,7 +535,11 @@ export class PerryEngine {
         ...base,
         title: assertNonEmpty(input.title, "title"),
         status: input.status ?? base?.status ?? "open",
-        created_at: base?.created_at ?? new Date().toISOString(),
+        created_at:
+          base?.created_at ??
+          (existing
+            ? new Date(existing.timestamp_ms).toISOString()
+            : new Date().toISOString()),
         ...(base?.snooze_count !== undefined
           ? { snooze_count: base.snooze_count }
           : {}),

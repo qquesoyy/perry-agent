@@ -61,31 +61,33 @@ perry unlock --ttl-hours 8
 
 [`assets/rules/PERRY_CORE.md`](assets/rules/PERRY_CORE.md) stays under 4,000 bytes and enforces strict context isolation:
 
-- **Inside `my-perry` (or explicitly approved personal folders):** Perry automatically runs `perry_session_briefing` and surfaces a crisp mobile-first summary (max 5–7 bullets), stalled follow-ups, missed morning rituals, and adaptive onboarding if incomplete.
+- **Inside `my-perry` (or explicitly approved personal folders):** Perry automatically calls `perry_session_briefing` once and delivers a living **Chief-of-Staff + partner** experience — warm, sharp, human conversation that weaves together your profile, onboarding summary, key memories, active goals/habits, recent life logs, urgent task signals (`snooze_count`, `overdue_days`, `stale_days`), and `missed_rituals` (`morning`, `evening`, `weekly`), with internal plumbing (`vault`, `.enc`, tool names, `Silence-on-Git`) kept hidden.
 - **Inside unrelated work or client code repos:** Perry stays completely silent and never mixes personal data (health, finance, family, goals) until you explicitly invoke `/perry` or address it by name.
 
 ## Two Proactive Contours (No Telegram, No 24/7 Polling Daemon in v1)
 
 perry-agent intentionally ships **no Telegram bot** and **no 24/7 background polling daemon** in v1.
 
-- **Contour 1 — In-chat proactivity (Mobile / Web / Desktop):** works anywhere, even when your laptop is off. On session open inside `my-perry`, Perry checks `ritual_run` history, surfaces any missed morning/evening ritual immediately, and highlights urgent tasks and fresh `comms_snapshot` data.
+- **Contour 1 — In-chat proactivity (Mobile / Web / Desktop):** works anywhere, even when your laptop is off. On session open inside `my-perry`, a single `perry_session_briefing` call loads your living context, checks `ritual_run` history, surfaces missed `morning`/`evening`/`weekly` rituals immediately, and highlights urgent/snoozed tasks and fresh `comms_snapshot` data.
 - **Contour 2 — Optional scheduled rituals (active PC / home host):**
-  - **Antigravity:** creates native `sidecar.json` templates under `~/.gemini/config/sidecars/perry-agent-*/` (**disabled by default** until you enable them in Automations) for native mobile pushes in Antigravity Mobile.
-  - **Claude Code & Codex:** generates native OS scheduler jobs (`launchd` on macOS, Task Scheduler artifacts on Windows, `systemd --user` timers on Linux) that run `perry run-ritual <morning|evening|weekly|reminders>` and deliver desktop OS notifications with quiet hours, rate limits, deduplication (`(ritual_type, local_date)`), a read-only allowlist, and a deterministic vault-only fallback if AI quota or network is unavailable.
+  - **Antigravity:** creates native `sidecar.json` templates under `~/.gemini/config/sidecars/perry-agent-*/` (**disabled by default** until you enable them in Automations) for native mobile pushes in Antigravity Mobile. In addition, the template ships a collision-free workspace plugin under `.agents/plugins/perry-workspace/` (zero secrets) for cloud/mobile sessions; desktop users who also have the global `perry-agent` plugin installed may disable `perry-workspace` if a duplicate MCP server appears.
+  - **Claude Code & Codex:** generates native OS scheduler jobs (`launchd` on macOS, Task Scheduler artifacts on Windows, `systemd --user` timers on Linux) that run `perry run-ritual <morning|evening|weekly|reminders> --engine claude|codex` and deliver desktop OS notifications with quiet hours, rate limits, deduplication (`(ritual_type, local_date)`), and a deterministic vault-only fallback if AI quota or network is unavailable. Note: `--engine claude` launches Claude with an ephemeral read-only `--mcp-config` and `--allowedTools`, while `--engine codex` runs `codex exec --sandbox read-only` using your pre-configured Codex MCP setup (no ephemeral MCP flag is passed).
   - Apply schedule changes synced from your phone on your desktop with `perry schedule apply`.
+  - Production vault writes perform best-effort `autoCommit` with opaque `perry: sync <ISO>` messages (never failing an already-persisted `.enc` write on `index.lock` or read-only `.git`); set `PERRY_AUTO_COMMIT=0` to opt out.
 
 ## Universal Watchers (`perry_watchers` / `perry-watchers` skill)
 
 Monitor any source (calendar, email, web, GitHub, tasks, or custom) across Antigravity, Claude, and Codex — **no Google Apps Script**, no Telegram bot, and no 24/7 polling server.
 
+- **Zero-spam proactivity (`perry watchers gate`):** run `perry watchers gate --json` before waking an LLM. It checks due watchers and `deferred_ready` alerts locally (using a non-git check-clock cache for `ok_silent` checks) and exits without calling an LLM when nothing is due — **no 15-minute cloud LLM polling**, keeping normal usage to **1–2 daily cloud touches**.
 - **Two modes:** `notify_only` (default) and scoped `auto_act`. Enabling or widening `auto_act` requires explicit consent via a 4-line consent card (`confirmed_auto_act: true` in interactive MCP chat) or local desktop CLI: `perry watchers set-mode <id> auto_act --interactive --data '{"auto_action":{...}}'`.
-- **Hard bans:** `payments` is permanently forbidden in `auto_act`. Always specify a narrow non-empty `allowed_tools` list (exact tool names only; no wildcards `*`/`?`, no `perry_*`, no payment tools — if omitted or empty, a grant matches any non-`payments`, non-`perry_` tool in that `category`).
-- **Silence-on-Git:** repeated `ok_silent` checks write zero `.enc` files, zero git commits/PRs, and zero notifications.
+- **Hard bans:** `payments` is permanently forbidden in `auto_act`. Always specify a narrow non-empty `allowed_tools` list (exact tool names only; no wildcards `*`/`?`, no `perry_*`, no payment tools). Passing an empty array `[]` is rejected; omit `allowed_tools` only if you intentionally want a broad grant covering any non-`payments`, non-`perry_` tool in that `category`.
+- **Silence-on-Git:** repeated `ok_silent` checks update only the local non-git check-clock cache — writing zero `.enc` files, zero git commits/PRs, and zero notifications.
 - **Quiet hours & `deferred_alerts`:** normal alerts wait in `deferred_alerts` / `deferred_watcher_alerts` until morning. Approved `auto_act` runs immediately even at night and defers its report (when `notify_on_action` is `true`). `urgency: "urgent"` bypasses quiet hours in `due().deferred_ready` and `flushDeferredWatcherAlerts` (rate limits still apply).
 - **Isolated `--watcher-mode`:** run scheduled sweeps via `perry mcp --watcher-mode`. It allows read-only tools plus `can_auto_act`, `record_check`, and `ack_deferred`, blocking watcher edits and memory/task/rule/trust mutations.
 - **Native triggers by platform:**
-  - **Antigravity:** `perry-agent-watchers/sidecar.json` (disabled by default until you review narrow `access_grants` and enable it).
-  - **Claude:** Cloud Routines hybrid (GitHub/HTTP API event triggers + one shared `/schedule` sweep) with Mobile Push enabled.
+  - **Antigravity:** `perry-agent-watchers/sidecar.json` (disabled by default until you review narrow `access_grants` in `mcp(...)` format and enable it).
+  - **Claude:** Cloud Routines hybrid (GitHub/HTTP API event triggers + 1–2 daily `/schedule` sweeps gated by `perry watchers gate`) with Mobile Push enabled.
   - **Codex:** separate event-triggered automation (native Gmail/GitHub) + single scheduled sweep. Speed tip: enable built-in email notifications to Gmail on calendars/trackers so Codex's native Gmail trigger catches events in seconds.
 
 ## Essential CLI Commands
@@ -98,7 +100,8 @@ Run `perry <cmd> --json` or `node .perry/bin/perry.mjs <cmd> --json` inside any 
 | `perry doctor [--json]` | Inspect vault manifest, key source/match, detected platforms, and local schedules |
 | `perry sync [--no-pull] [--no-push]` | Commit encrypted `vault/` changes with opaque messages, rebase-pull, and push |
 | `perry schedule apply [--dry-run]` | Apply synced schedule & quiet hours to OS schedulers / sidecar configs |
-| `perry watchers <subcommand>` | Manage watchers (`list`, `get`, `upsert`, `set-mode`, `pause`, `resume`, `delete`, `due`, `can-auto-act`, `record-check`, `ack-deferred`, `flush-deferred`, `render-setup`) |
+| `perry watchers <subcommand>` | Manage watchers (`list`, `get`, `upsert`, `set-mode`, `pause`, `resume`, `delete`, `due`, `can-auto-act`, `record-check`, `ack-deferred`, `flush-deferred`, `render-setup`, `gate`) |
+| `perry run-ritual <ritual> [--engine claude\|codex]` | Run a scheduled ritual with read-only safety, quiet hours, and deterministic vault fallback |
 | `perry mcp [--read-only\|--watcher-mode]` | Start stdio MCP server (use `--watcher-mode` for isolated background sweeps) |
 | `perry upgrade [--dry-run]` | Refresh vendored `.perry/bin/perry.mjs`, rules, and skills (preserves `vault/`) |
 | `perry self-update [--source <url\|dir>] [--ref <ref>] [--dry-run] [--skip-workflows] [--json]` | Update workspace `.perry/`, fenced rules, `perry-*` skills, and optional workflows (alias: `update`; CLI-only, no `PERRY_VAULT_KEY`) |
@@ -112,7 +115,7 @@ All 16 domain operations (`perry_session_briefing`, `perry_profile`, `perry_onbo
 
 ## Updating `my-perry`
 
-Updates refresh only `.perry/`, fenced `AGENTS.md`/`CLAUDE.md` rules, `perry-*` skills, and optional managed workflows — `vault/`, custom notes, custom skills, and `.mcp.json` stay untouched, and **no `PERRY_VAULT_KEY` is needed**.
+Updates refresh only `.perry/`, fenced `AGENTS.md`/`CLAUDE.md` rules, `perry-*` skills, `.agents/plugins/perry-workspace/`, and optional managed workflows — `vault/`, custom notes, custom skills, and `.mcp.json` stay untouched, and **no `PERRY_VAULT_KEY` is needed**.
 
 - **Phone / Web (1-tap):**
   - Open **Actions → Update Perry → Run workflow**, then review and merge the `perry/update` PR (`perry-automerge.yml` never auto-merges updates).

@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 
 // src/cli/commands.ts
+import { execFile as execFile7 } from "node:child_process";
 import { readFile as readFile4 } from "node:fs/promises";
 import path18 from "node:path";
 import { createInterface as createInterface2 } from "node:readline/promises";
+import { promisify as promisify4 } from "node:util";
 
 // src/adapters/detect.ts
 import { randomBytes } from "node:crypto";
@@ -306,7 +308,16 @@ var SAFE_READ_ONLY_PERRY_TOOLS = Object.freeze([
   "perry_schedule"
 ]);
 var SAFE_READ_ONLY_PERRY_SET = new Set(SAFE_READ_ONLY_PERRY_TOOLS);
+var ALLOWED_ANTIGRAVITY_PERRY_TOOLS = /* @__PURE__ */ new Set([
+  ...SAFE_READ_ONLY_PERRY_TOOLS,
+  "perry_watchers",
+  "perry_schedule"
+]);
 var SAFE_TOOL_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+var ANTIGRAVITY_MCP_GRANT_RE = /^mcp\(([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.:-]+)\)$/;
+var MCP_DUNDER_TOOL_RE = /^mcp__([A-Za-z0-9_.-]+?)__([A-Za-z0-9_.:-]+)$/;
+var SLASH_TOOL_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.:-]+)$/;
+var SINGLE_DOT_TOOL_RE = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_:-]+)$/;
 var ALLOWED_READ_ONLY_VERBS = /* @__PURE__ */ new Set([
   "list",
   "get",
@@ -561,6 +572,55 @@ function buildHeadlessAllowlist(approvedReadOnlyTools) {
     }
   }
   return [...result];
+}
+function isAuthorizedPerryServerTool(server, tool) {
+  return server === "perry-agent" && ALLOWED_ANTIGRAVITY_PERRY_TOOLS.has(tool);
+}
+function formatAntigravityAccessGrant(rawTool) {
+  if (typeof rawTool !== "string") return null;
+  if (rawTool.length === 0 || /\s/.test(rawTool) || rawTool.includes("*") || rawTool.includes("?")) {
+    return null;
+  }
+  if (hasPaymentToolPattern(rawTool)) {
+    return null;
+  }
+  if (ALLOWED_ANTIGRAVITY_PERRY_TOOLS.has(rawTool)) {
+    return `mcp(perry-agent/${rawTool})`;
+  }
+  const wrappedMatch = ANTIGRAVITY_MCP_GRANT_RE.exec(rawTool);
+  if (wrappedMatch) {
+    const [, server, tool] = wrappedMatch;
+    if (isPerryToolName(rawTool) && !isAuthorizedPerryServerTool(server, tool)) {
+      return null;
+    }
+    return rawTool;
+  }
+  const dunderMatch = MCP_DUNDER_TOOL_RE.exec(rawTool);
+  if (dunderMatch) {
+    const [, server, tool] = dunderMatch;
+    if (tool.includes("__")) return null;
+    if (isPerryToolName(rawTool) && !isAuthorizedPerryServerTool(server, tool)) {
+      return null;
+    }
+    return `mcp(${server}/${tool})`;
+  }
+  const slashMatch = SLASH_TOOL_RE.exec(rawTool);
+  if (slashMatch) {
+    const [, server, tool] = slashMatch;
+    if (isPerryToolName(rawTool) && !isAuthorizedPerryServerTool(server, tool)) {
+      return null;
+    }
+    return `mcp(${server}/${tool})`;
+  }
+  const dotMatch = SINGLE_DOT_TOOL_RE.exec(rawTool);
+  if (dotMatch) {
+    const [, server, tool] = dotMatch;
+    if (isPerryToolName(rawTool) && !isAuthorizedPerryServerTool(server, tool)) {
+      return null;
+    }
+    return `mcp(${server}/${tool})`;
+  }
+  return null;
 }
 
 // src/security/watcher-grants.ts
@@ -1070,9 +1130,18 @@ var WEB_SUBMIT_PHRASES = ["submit_form", "browser_submit", "post_form"];
 function splitIdentifierTokens2(name) {
   return name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 }
+function isPlainObject2(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 function getToolName(payload) {
-  const raw = payload.tool_name ?? payload.toolName ?? "";
+  const toolCall = isPlainObject2(payload.toolCall) ? payload.toolCall : void 0;
+  const raw = toolCall && toolCall.name !== void 0 ? toolCall.name : payload.tool_name ?? payload.toolName ?? "";
   return typeof raw === "string" ? raw.trim() : "";
+}
+function getToolInput(payload) {
+  const toolCall = isPlainObject2(payload.toolCall) ? payload.toolCall : void 0;
+  const raw = toolCall && toolCall.args !== void 0 ? toolCall.args : payload.tool_input ?? payload.toolInput;
+  return isPlainObject2(raw) ? raw : void 0;
 }
 function getActionSegment(toolName) {
   const parts = toolName.split(/[:/.]|__/).filter(Boolean);
@@ -1088,7 +1157,9 @@ function hasAllTokens(tokens, a, b) {
   return a.some((x) => tokens.has(x)) && b.some((y) => tokens.has(y));
 }
 function classifyPerryTool(normalized, toolInput) {
-  const match = /^(?:mcp__perry[-_]agent__)?(perry_[a-z_]+)$/i.exec(normalized);
+  const match = /^(?:mcp__perry[-_]agent__|mcp_perry[-_]agent_|perry[-_]agent\/)?(perry_[a-z_]+)$/i.exec(
+    normalized
+  );
   if (!match) return { matched: false, category: null };
   const tool = match[1].toLowerCase();
   if (tool === "perry_session_briefing") {
@@ -1174,7 +1245,7 @@ async function evaluateGuardHook(payload, trust, opts) {
       reason: "Missing tool name in guard hook payload; requiring confirmation."
     };
   }
-  const toolInput = payload.tool_input ?? payload.toolInput;
+  const toolInput = getToolInput(payload);
   const category = classifyToolCategory(toolName, toolInput);
   if (category === null) {
     return {
@@ -1233,7 +1304,7 @@ function detectOutcome(payload) {
 async function handlePostToolUseHook(payload, trust) {
   const toolName = getToolName(payload);
   const { status, note } = detectOutcome(payload);
-  const toolInput = payload.tool_input ?? payload.toolInput;
+  const toolInput = getToolInput(payload);
   const category = classifyToolCategory(toolName, toolInput);
   if (!category) {
     return { recorded: false };
@@ -1270,27 +1341,51 @@ async function handlePostToolUseHook(payload, trust) {
 }
 
 // src/adapters/installer.ts
-import { copyFile as copyFile2, mkdir as mkdir7, readdir as readdir6, readFile as readFile2, rm as rm3 } from "node:fs/promises";
+import { copyFile as copyFile2, mkdir as mkdir8, readdir as readdir6, readFile as readFile2, rm as rm4 } from "node:fs/promises";
 import os7 from "node:os";
 import path12 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/proactive/runner.ts
+import { execFile as execFile2 } from "node:child_process";
 import { createHash as createHash2 } from "node:crypto";
-import { lstat as lstat3, mkdir as mkdir3, open as open3, unlink as unlink3 } from "node:fs/promises";
+import { access as access2, lstat as lstat4, mkdir as mkdir4, mkdtemp, open as open4, rm as rm2, unlink as unlink4, writeFile } from "node:fs/promises";
 import os3 from "node:os";
 import path4 from "node:path";
 
 // src/core/briefing.ts
 var MAX_BRIEFING_BULLETS = 7;
 var MAX_URGENT_TASKS = 5;
+var MAX_KEY_MEMORIES = 8;
+var MAX_ACTIVE_GOALS = 5;
+var MAX_ACTIVE_HABITS = 5;
+var MAX_RECENT_LIFE_LOGS = 5;
+var MEMORY_CONTENT_MAX_LEN = 200;
+var LIFE_LOG_SUMMARY_MAX_LEN = 160;
+var STALE_TASK_DAYS = 3;
+var LIFE_LOG_WINDOW_DAYS = 6;
+var DAY_MS = 24 * 60 * 60 * 1e3;
 var DEFAULT_MORNING_TIME = "08:30";
-var DEFAULT_SNAPSHOT_FRESH_MS = 24 * 60 * 60 * 1e3;
+var DEFAULT_SNAPSHOT_FRESH_MS = DAY_MS;
 var PRIORITY_RANK = {
   urgent: 0,
   high: 1,
   normal: 2,
   low: 3
+};
+var MEMORY_IMPORTANCE_RANK = {
+  high: 0,
+  normal: 1,
+  low: 2
+};
+var WEEKDAY_INDEX = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6
 };
 var DEFAULT_SCHEDULE_CONFIG = Object.freeze({
   timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
@@ -1349,6 +1444,45 @@ function getLocalDateAndTime(date, timeZone) {
     timeZone: effectiveTz
   };
 }
+function getLocalWeekday(date, timeZone) {
+  const short = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    weekday: "short"
+  }).format(date);
+  return WEEKDAY_INDEX[short] ?? date.getUTCDay();
+}
+function parseIsoDateUtcMs(isoDate) {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  return Date.UTC(y, m - 1, d);
+}
+function shiftIsoDate(isoDate, deltaDays) {
+  return new Date(parseIsoDateUtcMs(isoDate) + deltaDays * DAY_MS).toISOString().slice(0, 10);
+}
+function diffIsoDays(a, b) {
+  return Math.round((parseIsoDateUtcMs(a) - parseIsoDateUtcMs(b)) / DAY_MS);
+}
+function toCanonicalRitual(ritual) {
+  return ritual === "deadline" ? "reminders" : ritual;
+}
+function nonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0 ? value : void 0;
+}
+function buildBriefingProfile(profile) {
+  if (!profile) return void 0;
+  const user_name = nonEmptyString(profile.user_name);
+  const roles = Array.isArray(profile.roles) && profile.roles.length > 0 ? profile.roles : void 0;
+  const daily_rhythm = nonEmptyString(profile.daily_rhythm);
+  const timezone = nonEmptyString(profile.timezone);
+  const notes = nonEmptyString(profile.notes);
+  const projection = {
+    ...user_name !== void 0 ? { user_name } : {},
+    ...roles !== void 0 ? { roles } : {},
+    ...daily_rhythm !== void 0 ? { daily_rhythm } : {},
+    ...timezone !== void 0 ? { timezone } : {},
+    ...notes !== void 0 ? { notes } : {}
+  };
+  return Object.keys(projection).length > 0 ? projection : void 0;
+}
 function checkCommsSnapshotFreshness(snapshot, now) {
   if (!snapshot) {
     return { fresh: false, stale_reason: "missing" };
@@ -1404,6 +1538,10 @@ async function buildSessionBriefing(store, trust, now = /* @__PURE__ */ new Date
     profile,
     onboarding,
     schedule,
+    memoryEnvs,
+    goalEnvs,
+    habitEnvs,
+    lifeLogEnvs,
     taskEnvs,
     pendingApprovals,
     commsEnvs,
@@ -1415,6 +1553,10 @@ async function buildSessionBriefing(store, trust, now = /* @__PURE__ */ new Date
     getSingletonOrLatest(store, "profile"),
     getSingletonOrLatest(store, "onboarding"),
     getSingletonOrLatest(store, "schedule"),
+    store.list("memory"),
+    store.list("goal"),
+    store.list("habit"),
+    store.list("life_log"),
     store.list("task"),
     trust.listPending(),
     store.list("comms_snapshot"),
@@ -1425,15 +1567,29 @@ async function buildSessionBriefing(store, trust, now = /* @__PURE__ */ new Date
   ]);
   const effectiveTz = profile?.timezone ?? schedule?.timezone;
   const { localDate, localTime, timeZone } = getLocalDateAndTime(now, effectiveTz);
+  const localWeekday = getLocalWeekday(now, timeZone);
   const nowMs = now.getTime();
-  const morningTime = schedule?.morning_time ?? DEFAULT_MORNING_TIME;
-  const morningEnabled = schedule ? schedule.enabled_rituals.includes("morning") : true;
-  const hasMorningRunToday = ritualRuns.some(
-    (env) => env.data.ritual_type === "morning" && env.data.local_date === localDate && env.data.status !== "failed"
+  const enabledRituals = new Set(
+    (schedule?.enabled_rituals ?? DEFAULT_SCHEDULE_CONFIG.enabled_rituals).map(
+      toCanonicalRitual
+    )
   );
+  const hasNonFailedRunToday = (target) => ritualRuns.some(
+    (env) => toCanonicalRitual(env.data.ritual_type) === target && env.data.local_date === localDate && env.data.status !== "failed"
+  );
+  const morningTime = schedule?.morning_time ?? DEFAULT_SCHEDULE_CONFIG.morning_time;
+  const eveningTime = schedule?.evening_time ?? DEFAULT_SCHEDULE_CONFIG.evening_time;
+  const weeklyDay = schedule?.weekly_day ?? DEFAULT_SCHEDULE_CONFIG.weekly_day;
+  const weeklyTime = schedule?.weekly_time ?? DEFAULT_SCHEDULE_CONFIG.weekly_time;
   const missed_rituals = [];
-  if (morningEnabled && localTime > morningTime && !hasMorningRunToday) {
+  if (enabledRituals.has("morning") && localTime > morningTime && !hasNonFailedRunToday("morning")) {
     missed_rituals.push("morning");
+  }
+  if (enabledRituals.has("evening") && localTime > eveningTime && !hasNonFailedRunToday("evening")) {
+    missed_rituals.push("evening");
+  }
+  if (enabledRituals.has("weekly") && localWeekday === weeklyDay && localTime > weeklyTime && !hasNonFailedRunToday("weekly")) {
+    missed_rituals.push("weekly");
   }
   const missedMorningRitual = missed_rituals.includes("morning");
   const urgentEnvs = taskEnvs.filter(
@@ -1453,7 +1609,77 @@ async function buildSessionBriefing(store, trust, now = /* @__PURE__ */ new Date
     if (dueA !== dueB) return dueA - dueB;
     return b.timestamp_ms - a.timestamp_ms;
   });
-  const urgent_tasks = urgentEnvs.slice(0, MAX_URGENT_TASKS).map((env) => env.data);
+  const urgent_tasks = urgentEnvs.slice(0, MAX_URGENT_TASKS).map((env) => {
+    let overdue_days;
+    if (env.data.due_at) {
+      const dueMs = Date.parse(env.data.due_at);
+      if (Number.isFinite(dueMs)) {
+        const dueLocal = getLocalDateAndTime(new Date(dueMs), timeZone).localDate;
+        if (dueLocal < localDate) {
+          overdue_days = diffIsoDays(localDate, dueLocal);
+        }
+      }
+    }
+    let stale_days;
+    if (env.data.status === "open" || env.data.status === "waiting") {
+      const createdMs = env.data.created_at ? Date.parse(env.data.created_at) : Number.NaN;
+      const baseMs = Number.isFinite(createdMs) ? createdMs : env.timestamp_ms;
+      if (Number.isFinite(baseMs)) {
+        const createdLocal = getLocalDateAndTime(new Date(baseMs), timeZone).localDate;
+        const ageDays = diffIsoDays(localDate, createdLocal);
+        if (ageDays >= STALE_TASK_DAYS) {
+          stale_days = ageDays;
+        }
+      }
+    }
+    return {
+      ...env.data,
+      id: env.id,
+      ...overdue_days !== void 0 ? { overdue_days } : {},
+      ...stale_days !== void 0 ? { stale_days } : {}
+    };
+  });
+  const user_profile = buildBriefingProfile(profile);
+  const onboarding_summary = nonEmptyString(onboarding?.summary);
+  const key_memories = [...memoryEnvs].sort((a, b) => {
+    const rankA = MEMORY_IMPORTANCE_RANK[a.data.importance ?? "low"];
+    const rankB = MEMORY_IMPORTANCE_RANK[b.data.importance ?? "low"];
+    if (rankA !== rankB) return rankA - rankB;
+    return b.timestamp_ms - a.timestamp_ms;
+  }).slice(0, MAX_KEY_MEMORIES).map((env) => ({
+    id: env.id,
+    topic: env.data.topic,
+    content: truncate(env.data.content, MEMORY_CONTENT_MAX_LEN),
+    ...env.data.importance !== void 0 ? { importance: env.data.importance } : {},
+    ...env.data.tags !== void 0 ? { tags: env.data.tags } : {}
+  }));
+  const active_goals = goalEnvs.filter((env) => env.data.status === "active").sort((a, b) => b.timestamp_ms - a.timestamp_ms).slice(0, MAX_ACTIVE_GOALS).map((env) => ({
+    id: env.id,
+    title: env.data.title,
+    area: env.data.area,
+    ...env.data.target_date !== void 0 ? { target_date: env.data.target_date } : {},
+    ...env.data.progress !== void 0 ? { progress: env.data.progress } : {}
+  }));
+  const active_habits = habitEnvs.filter((env) => env.data.active === true).sort((a, b) => b.timestamp_ms - a.timestamp_ms).slice(0, MAX_ACTIVE_HABITS).map((env) => ({
+    id: env.id,
+    title: env.data.title,
+    cadence: env.data.cadence,
+    ...env.data.target_per_period !== void 0 ? { target_per_period: env.data.target_per_period } : {}
+  }));
+  const minLifeLogDate = shiftIsoDate(localDate, -LIFE_LOG_WINDOW_DAYS);
+  const recent_life_logs = lifeLogEnvs.filter((env) => env.data.date >= minLifeLogDate && env.data.date <= localDate).sort((a, b) => {
+    if (a.data.date !== b.data.date) {
+      return a.data.date > b.data.date ? -1 : 1;
+    }
+    return b.timestamp_ms - a.timestamp_ms;
+  }).slice(0, MAX_RECENT_LIFE_LOGS).map((env) => ({
+    id: env.id,
+    area: env.data.area,
+    date: env.data.date,
+    summary: truncate(env.data.summary, LIFE_LOG_SUMMARY_MAX_LEN),
+    ...env.data.value !== void 0 ? { value: env.data.value } : {},
+    ...env.data.unit !== void 0 ? { unit: env.data.unit } : {}
+  }));
   const rawSnapshot = commsEnvs[0]?.data ?? null;
   const snapshotFreshness = checkCommsSnapshotFreshness(rawSnapshot, now);
   const comms_snapshot = snapshotFreshness.fresh ? rawSnapshot : null;
@@ -1502,6 +1728,12 @@ async function buildSessionBriefing(store, trust, now = /* @__PURE__ */ new Date
   if (missedMorningRitual) {
     pushBullet(`Missed morning plan (${localDate}) \u2014 ready to catch up.`);
   }
+  if (missed_rituals.includes("evening")) {
+    pushBullet(`Missed evening check-in (${localDate}) \u2014 ready to wrap up.`);
+  }
+  if (missed_rituals.includes("weekly")) {
+    pushBullet(`Missed weekly review (${localDate}) \u2014 ready to catch up.`);
+  }
   if (onboarding_state !== "completed") {
     pushBullet(`Onboarding is ${onboarding_state.replace("_", " ")} \u2014 continue when ready.`);
   }
@@ -1538,7 +1770,13 @@ async function buildSessionBriefing(store, trust, now = /* @__PURE__ */ new Date
     assistant_name: profile?.assistant_name ?? "Perry",
     ...profile?.tone !== void 0 ? { tone: profile.tone } : {},
     ...profile?.language !== void 0 ? { language: profile.language } : {},
+    ...user_profile !== void 0 ? { user_profile } : {},
     onboarding_state,
+    ...onboarding_summary !== void 0 ? { onboarding_summary } : {},
+    key_memories,
+    active_goals,
+    active_habits,
+    recent_life_logs,
     urgent_tasks,
     pending_approvals: pendingApprovals,
     comms_snapshot,
@@ -1553,7 +1791,15 @@ async function buildSessionBriefing(store, trust, now = /* @__PURE__ */ new Date
 }
 
 // src/core/watchers.ts
-import { createHash, randomUUID as randomUUID2 } from "node:crypto";
+import { createHash, randomBytes as randomBytes3, randomUUID as randomUUID2 } from "node:crypto";
+import { constants as fsConstants3 } from "node:fs";
+import {
+  lstat as lstat3,
+  mkdir as mkdir3,
+  open as open3,
+  rename as rename3,
+  unlink as unlink3
+} from "node:fs/promises";
 import path3 from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -1690,7 +1936,7 @@ var WATCHER_MIN_MAX_ACTIONS_PER_HOUR = 1;
 var WATCHER_MAX_MAX_ACTIONS_PER_HOUR = 20;
 var WATCHER_MAX_ERROR_LENGTH = 300;
 var HOUR_MS = 60 * 60 * 1e3;
-var DAY_MS = 24 * HOUR_MS;
+var DAY_MS2 = 24 * HOUR_MS;
 var MIN_PLATFORM_INTERVAL_MINUTES = 15;
 var MAX_NOTIFIED_COUNT_PER_CHECK = 100;
 var UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1904,7 +2150,7 @@ function pruneTimestamps24h(timestamps, refMs) {
     }
   }
   for (const ts of timestamps) {
-    if (typeof ts === "number" && Number.isFinite(ts) && ts >= 0 && ts <= maxMs && maxMs - ts <= DAY_MS) {
+    if (typeof ts === "number" && Number.isFinite(ts) && ts >= 0 && ts <= maxMs && maxMs - ts <= DAY_MS2) {
       unique.add(ts);
     }
   }
@@ -1973,8 +2219,9 @@ function assertValidTimezone(timezone) {
 }
 function buildWatchersPrompt(platform, timezone, schedule, watcherId) {
   const scopeArg = watcherId ? ` (watcher_id: ${watcherId})` : "";
+  const accessClause = platform === "antigravity" ? "using the perry-agent MCP server and narrow Antigravity access_grants" : "using isolated --watcher-mode MCP access (perry mcp --watcher-mode)";
   return [
-    `Run the Perry watchers sweep on ${platform}${scopeArg} using isolated --watcher-mode MCP access (perry mcp --watcher-mode).`,
+    `Run the Perry watchers sweep on ${platform}${scopeArg} ${accessClause}.`,
     `Call perry_watchers (action: "due", platform: "${platform}") first, respecting quiet hours (${schedule.quiet_hours_start}-${schedule.quiet_hours_end} ${timezone}) for notifications.`,
     'Follow Silence-on-Git: when nothing is new, do not notify and do not write changes; call record_check with status "ok_silent".',
     "For approved auto_act watchers, always call can_auto_act first (allowed even during quiet hours), execute only within target_scope, defer reports to deferred_alerts during quiet hours, and log every executed action via record_check.executed_actions[]."
@@ -1991,38 +2238,57 @@ function generateAntigravityWatchersSidecar(watchers, schedule, timezone, worksp
     Math.min(...intervalSource.map((w) => w.watcher.interval_minutes))
   ) : MIN_PLATFORM_INTERVAL_MINUTES;
   const cronExpr = buildCronForInterval(recommendedInterval);
-  const prompt = buildWatchersPrompt("antigravity", tz, schedule, opts?.watcherId);
-  const grantSet = new Set(
-    buildHeadlessAllowlist(schedule.approved_background_connectors).filter(
-      (tool) => !isPerryToolName(tool)
-    )
-  );
-  grantSet.add("perry_watchers");
+  const resolvedWs = workspaceDir && workspaceDir.trim().length > 0 ? path3.resolve(workspaceDir) : void 0;
+  const bin = opts?.perryBin !== void 0 && opts.perryBin.trim().length > 0 ? opts.perryBin.trim() : resolvedWs ? path3.join(resolvedWs, ".perry", "bin", "perry.mjs") : "perry";
+  if (/[\x00-\x1f\x7f]/.test(bin) || bin.startsWith("-")) {
+    throw new Error("Invalid perryBin: must not contain control characters or start with '-'");
+  }
+  const isJsBin = /\.(mjs|cjs|js)$/i.test(bin);
+  const gateArgs = [
+    `CRON_TZ=${tz} ${cronExpr}`,
+    ...isJsBin ? [process.execPath, bin] : [bin],
+    "watchers",
+    "gate",
+    "--platform",
+    "antigravity",
+    ...resolvedWs ? ["--workspace", resolvedWs] : [],
+    ...opts?.watcherId ? ["--id", opts.watcherId] : [],
+    "--run-agentapi"
+  ];
+  const grantSet = /* @__PURE__ */ new Set();
+  for (const tool of buildHeadlessAllowlist(schedule.approved_background_connectors)) {
+    if (isPerryToolName(tool)) continue;
+    const formatted = formatAntigravityAccessGrant(tool);
+    if (formatted !== null) {
+      grantSet.add(formatted);
+    }
+  }
+  const perryWatchersGrant = formatAntigravityAccessGrant("perry_watchers");
+  if (perryWatchersGrant !== null) {
+    grantSet.add(perryWatchersGrant);
+  }
   for (const item of activeWatchers) {
     if (item.watcher.action_mode === "auto_act" && item.watcher.auto_action && item.watcher.auto_action.category !== "payments") {
       for (const tool of item.watcher.auto_action.allowed_tools ?? []) {
         if (tool.length > 0 && !tool.includes("*") && !tool.includes("?") && !isPerryToolName(tool) && !hasPaymentToolPattern(tool) && SAFE_TOOL_NAME_RE2.test(tool)) {
-          grantSet.add(tool);
+          const formatted = formatAntigravityAccessGrant(tool);
+          if (formatted !== null) {
+            grantSet.add(formatted);
+          }
         }
       }
     }
   }
   const agentPermissions = {
-    ...workspaceDir && workspaceDir.trim().length > 0 ? { workspace_uris: [pathToFileURL(path3.resolve(workspaceDir)).href] } : {},
+    ...resolvedWs ? { workspace_uris: [pathToFileURL(resolvedWs).href] } : {},
     access_grants: [...grantSet]
   };
   return {
     builtin: "schedule",
     display_name: "Perry Watchers",
-    description: "Universal encrypted watcher sweep using isolated --watcher-mode access.",
+    description: "Deterministic zero-LLM watcher pre-gate that wakes Antigravity only when a watcher is due or deferred alerts are ready.",
     restart_policy: "always",
-    args: [
-      `CRON_TZ=${tz} ${cronExpr}`,
-      "agentapi",
-      "new-conversation",
-      "--",
-      prompt
-    ],
+    args: gateArgs,
     agent_permissions: agentPermissions
   };
 }
@@ -2092,14 +2358,160 @@ function collectDeferredAlerts(watchers, inQuietHours) {
   });
   return alerts;
 }
+function isErrno2(err, code) {
+  return typeof err === "object" && err !== null && "code" in err && err.code === code;
+}
+async function assertSafeRuntimeDir(dirPath) {
+  const dirStat = await lstat3(dirPath);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Watcher check-clock directory is not a real directory: ${dirPath}`);
+  }
+  if (process.platform !== "win32") {
+    if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) {
+      throw new Error(`Watcher check-clock directory is not owned by current user: ${dirPath}`);
+    }
+    if ((dirStat.mode & 63) !== 0) {
+      throw new Error(`Watcher check-clock directory must not be accessible to group/others: ${dirPath}`);
+    }
+  }
+}
+async function readCheckClockMap(filePath) {
+  const out = /* @__PURE__ */ new Map();
+  let st;
+  try {
+    await assertSafeRuntimeDir(path3.dirname(filePath));
+    st = await lstat3(filePath);
+  } catch {
+    return out;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return out;
+  }
+  const openFlags = fsConstants3.O_RDONLY | (fsConstants3.O_NOFOLLOW ?? 0);
+  let fh;
+  let raw;
+  try {
+    fh = await open3(filePath, openFlags);
+    const fstat = await fh.stat();
+    if (!fstat.isFile() || fstat.dev !== st.dev || fstat.ino !== st.ino) {
+      return out;
+    }
+    raw = (await fh.readFile()).toString("utf8");
+  } catch {
+    return out;
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => {
+      });
+    }
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return out;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return out;
+  }
+  for (const [key, value] of Object.entries(parsed)) {
+    if (UUID_REGEX.test(key) && typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      out.set(key, value);
+    }
+  }
+  return out;
+}
+async function writeCheckClockMap(filePath, clock) {
+  const dir = path3.dirname(filePath);
+  let tmpPath;
+  let fh;
+  try {
+    await mkdir3(dir, { recursive: true, mode: 448 });
+    await assertSafeRuntimeDir(dir);
+    try {
+      const existing = await lstat3(filePath);
+      if (existing.isSymbolicLink() || !existing.isFile()) {
+        return;
+      }
+    } catch (err) {
+      if (!isErrno2(err, "ENOENT")) return;
+    }
+    tmpPath = path3.join(
+      dir,
+      `${path3.basename(filePath)}.tmp.${process.pid}.${randomBytes3(4).toString("hex")}`
+    );
+    fh = await open3(tmpPath, "wx", 384);
+    await fh.writeFile(JSON.stringify(Object.fromEntries(clock)), "utf8");
+    await fh.sync();
+    await fh.close();
+    fh = void 0;
+    await rename3(tmpPath, filePath);
+    tmpPath = void 0;
+  } catch {
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => {
+      });
+    }
+    if (tmpPath) {
+      await unlink3(tmpPath).catch(() => {
+      });
+    }
+  }
+}
 var WatcherManager = class {
   store;
   trust;
   grantsDir;
+  checkClockPath;
+  workspaceDir;
   constructor(store, trust, opts) {
     this.store = store;
     this.trust = trust;
     this.grantsDir = opts?.grantsDir;
+    this.checkClockPath = opts?.checkClockPath;
+    this.workspaceDir = opts?.workspaceDir;
+  }
+  async resolveCheckClockPath() {
+    if (this.checkClockPath !== void 0) {
+      return this.checkClockPath;
+    }
+    const manifest = await this.store.ensureInitialized();
+    const digest = createHash("sha256").update(manifest.vault_id, "utf8").digest("hex").slice(0, 16);
+    return path3.join(
+      path3.dirname(resolveWatcherGrantsDir()),
+      `watcher-checks-${digest}.json`
+    );
+  }
+  async loadLocalCheckClock() {
+    try {
+      const clockPath = await this.resolveCheckClockPath();
+      return await readCheckClockMap(clockPath);
+    } catch {
+      return /* @__PURE__ */ new Map();
+    }
+  }
+  async setLocalCheckTime(id, checkedAtMs) {
+    if (!UUID_REGEX.test(id) || !Number.isFinite(checkedAtMs) || checkedAtMs < 0) {
+      return;
+    }
+    try {
+      const clockPath = await this.resolveCheckClockPath();
+      const clock = await readCheckClockMap(clockPath);
+      clock.set(id, checkedAtMs);
+      await writeCheckClockMap(clockPath, clock);
+    } catch {
+    }
+  }
+  async clearLocalCheckTime(id) {
+    if (!UUID_REGEX.test(id)) return;
+    try {
+      const clockPath = await this.resolveCheckClockPath();
+      const clock = await readCheckClockMap(clockPath);
+      if (!clock.delete(id)) return;
+      await writeCheckClockMap(clockPath, clock);
+    } catch {
+    }
   }
   async readScheduleAndTimezone() {
     const [scheduleDefault, profileDefault] = await Promise.all([
@@ -2283,6 +2695,9 @@ var WatcherManager = class {
         mergeFields: true
       });
     }
+    if (existing !== void 0 && (existing.enabled === false && enabled === true || existing.interval_minutes !== intervalMinutes)) {
+      await this.clearLocalCheckTime(id);
+    }
     return { id, watcher, state: nextState };
   }
   async setMode(input, opts) {
@@ -2348,6 +2763,7 @@ var WatcherManager = class {
       updated_at: now.toISOString()
     };
     await this.store.put("watcher", id, next, { mergeFields: false });
+    await this.clearLocalCheckTime(id);
     return next;
   }
   async delete(id) {
@@ -2378,6 +2794,7 @@ var WatcherManager = class {
       tombstone: true,
       mergeFields: false
     });
+    await this.clearLocalCheckTime(id);
     return { deleted: true, id };
   }
   async due(opts) {
@@ -2400,10 +2817,13 @@ var WatcherManager = class {
       schedule.quiet_hours_end,
       timezone
     );
-    const enabled = await this.list({
-      enabled_only: true,
-      source_kind: opts?.source_kind
-    });
+    const [enabled, localClock] = await Promise.all([
+      this.list({
+        enabled_only: true,
+        source_kind: opts?.source_kind
+      }),
+      this.loadLocalCheckClock()
+    ]);
     const due = [];
     for (const item of enabled) {
       if (opts?.watcher_id && item.id !== opts.watcher_id) continue;
@@ -2421,11 +2841,13 @@ var WatcherManager = class {
       if (watcher.action_mode === "notify_only" && watcher.active_hours && !isWithinActiveHours(now, watcher.active_hours, timezone)) {
         continue;
       }
-      if (state.last_checked_at) {
-        const lastCheckedMs = Date.parse(state.last_checked_at);
-        if (Number.isFinite(lastCheckedMs) && nowMs >= lastCheckedMs && nowMs - lastCheckedMs < watcher.interval_minutes * 6e4) {
-          continue;
-        }
+      const vaultLastCheckedMs = state.last_checked_at ? Date.parse(state.last_checked_at) : NaN;
+      const localLastCheckedMs = localClock.get(item.id);
+      const validVaultMs = Number.isFinite(vaultLastCheckedMs) ? vaultLastCheckedMs : -Infinity;
+      const validLocalMs = localLastCheckedMs !== void 0 && Number.isFinite(localLastCheckedMs) && localLastCheckedMs <= nowMs ? localLastCheckedMs : -Infinity;
+      const effectiveLastCheckedMs = Math.max(validVaultMs, validLocalMs);
+      if (Number.isFinite(effectiveLastCheckedMs) && nowMs >= effectiveLastCheckedMs && nowMs - effectiveLastCheckedMs < watcher.interval_minutes * 6e4) {
+        continue;
       }
       due.push(item);
     }
@@ -2688,6 +3110,7 @@ var WatcherManager = class {
     const sanitizedError = input.error !== void 0 ? sanitizeLastError(input.error) : void 0;
     const isSilentNoop = status === "ok_silent" && !input.force_touch_checked_at && mergedSeen.addedCount === 0 && !deferredChanged && executedActions.length === 0 && notifiedCount === 0 && state.last_status !== "error";
     if (isSilentNoop) {
+      await this.setLocalCheckTime(input.id, checkedAtMs);
       return { written: false, state };
     }
     const nextLastError = status === "error" ? sanitizedError !== void 0 ? sanitizedError : state.last_error : void 0;
@@ -2794,21 +3217,40 @@ var WatcherManager = class {
         targetWatchers,
         schedule,
         timezone,
-        opts?.workspaceDir,
+        opts?.workspaceDir ?? this.workspaceDir,
         { watcherId }
       );
+      const droppedTools = [];
+      const droppedSet = /* @__PURE__ */ new Set();
+      for (const item of targetWatchers) {
+        if (!item.watcher.enabled) continue;
+        if (item.watcher.action_mode !== "auto_act" || !item.watcher.auto_action) {
+          continue;
+        }
+        for (const tool of item.watcher.auto_action.allowed_tools ?? []) {
+          if (!isPerryToolName(tool) && !hasPaymentToolPattern(tool) && !tool.includes("*") && !tool.includes("?") && SAFE_TOOL_NAME_RE2.test(tool) && formatAntigravityAccessGrant(tool) === null && !droppedSet.has(tool)) {
+            droppedSet.add(tool);
+            droppedTools.push(tool);
+          }
+        }
+      }
+      const warnings = droppedTools.length > 0 ? [
+        `Omitted unconvertible bare allowed_tools from Antigravity access_grants: ${droppedTools.join(", ")}. Use <server>/<tool>, <server>.<tool>, or mcp__<server>__<tool> for unattended Antigravity runs.`
+      ] : void 0;
       const instructions2 = [
-        `Antigravity setup (unified cron sweep every ${recommendedInterval} min in ${timezone}):`,
-        "1. Connect an isolated MCP profile running `perry mcp --watcher-mode`.",
-        "2. Paste the generated prompt into Cloud Automations, or review and enable the generated sidecar.json on desktop (disabled by default).",
-        "3. Confirm the narrow non-wildcard access_grants in the Antigravity UI before enabling."
+        `Antigravity setup (zero-spam, ${timezone}):`,
+        "- Cloud / Phone: Do NOT create a 15-minute LLM watcher cron in cloud chat. Use 1-2 daily check-ins (morning focus / evening check-in) plus in-chat catch-up, or native event triggers / silent external webhooks for instant alerts.",
+        `- Desktop: Review and enable the generated pre-gate sidecar.json (disabled by default, every ${recommendedInterval} min). It runs \`perry watchers gate\` deterministically with zero LLM cost and wakes a conversation only when a watcher is due or deferred alerts are ready.`,
+        "- Confirm the narrow mcp(...) access_grants in the Antigravity UI before enabling.",
+        ...warnings ? [`- Warning: ${warnings[0]}`] : []
       ].join("\n");
       return {
         strategy,
         instructions: instructions2,
         prompt,
         recommended_interval_minutes: recommendedInterval,
-        sidecar
+        sidecar,
+        ...warnings ? { warnings } : {}
       };
     }
     if (platform === "claude") {
@@ -2816,7 +3258,7 @@ var WatcherManager = class {
         `Claude setup (${strategy}):`,
         "- Event-triggered GitHub watchers: create a Claude Cloud Routine triggered by GitHub events (or HTTP API) with Mobile Push enabled.",
         `- All other watchers (calendar, email, web, tasks, custom): create one shared Claude Cloud Routine (/schedule) every ${recommendedInterval} min in ${timezone} using official connectors and Mobile Push.`,
-        "- Connect an isolated `perry mcp --watcher-mode` profile and keep the Silence-on-Git rule (send nothing when there are no new items)."
+        "- If using an isolated `perry mcp --watcher-mode` profile, register it explicitly as a separate stdio MCP server and keep the Silence-on-Git rule (send nothing when there are no new items)."
       ].join("\n");
       return {
         strategy,
@@ -2828,7 +3270,7 @@ var WatcherManager = class {
     const instructions = [
       `Codex setup (${strategy} \u2014 event triggers and cron schedules are separate automations in Codex):`,
       "- Event-Triggered Automation (Scheduled section): use native Gmail or GitHub triggers for email/github watchers (instant delivery into Scheduled inbox).",
-      `- Scheduled Automation (single sweep): run every ${recommendedInterval} min in ${timezone} for calendar, web, tasks, and custom watchers using an isolated \`perry mcp --watcher-mode\` profile.`,
+      `- Scheduled Automation (single sweep): run every ${recommendedInterval} min in ${timezone} for calendar, web, tasks, and custom watchers; register an isolated \`perry mcp --watcher-mode\` stdio profile explicitly if used.`,
       "- Speed tip: to get near-instant alerts for a calendar, tracker, or other service without custom scripts, turn on that service's built-in email notifications to Gmail so Codex's native Gmail trigger catches them automatically."
     ].join("\n");
     return {
@@ -2849,6 +3291,9 @@ var VALID_RITUAL_TYPES = /* @__PURE__ */ new Set([
   "deadline"
 ]);
 var ONE_HOUR_MS2 = 60 * 60 * 1e3;
+var HEADLESS_TIMEOUT_MS = 6e4;
+var HEADLESS_MAX_BUFFER = 2 * 1024 * 1024;
+var SAFE_READ_ONLY_PERRY_SET2 = new Set(SAFE_READ_ONLY_PERRY_TOOLS);
 var STALE_LOCK_MS = 60 * 1e3;
 var LOCK_WAIT_MS = 15;
 var LOCK_MAX_WAIT_MS = 10 * 1e3;
@@ -2859,6 +3304,107 @@ var RITUAL_TITLES = {
   weekly: "Weekly review",
   reminders: "Reminders"
 };
+function defaultCliExec(file, args, opts) {
+  return new Promise((resolve, reject) => {
+    execFile2(file, args, { ...opts, encoding: "utf8" }, (err, stdout, stderr) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      resolve({ stdout: stdout ?? "", stderr: stderr ?? "" });
+    });
+  });
+}
+async function resolvePerryMcpCommand2(workspaceDir, explicitBin) {
+  let bin;
+  if (explicitBin !== void 0 && explicitBin.trim().length > 0) {
+    bin = explicitBin.trim();
+  } else {
+    const bundled = path4.join(workspaceDir, ".perry", "bin", "perry.mjs");
+    try {
+      await access2(bundled);
+      bin = bundled;
+    } catch {
+      bin = "perry";
+    }
+  }
+  const isJsBin = /\.(mjs|cjs|js)$/i.test(bin);
+  return {
+    command: isJsBin ? process.execPath : bin,
+    args: [
+      ...isJsBin ? [bin] : [],
+      "mcp",
+      "--read-only",
+      "--workspace",
+      workspaceDir
+    ]
+  };
+}
+function createCliHeadlessInvoker(opts) {
+  const execImpl = opts?.execImpl ?? defaultCliExec;
+  const timeout = opts?.timeoutMs ?? HEADLESS_TIMEOUT_MS;
+  const resolvedWs = path4.resolve(
+    opts?.workspaceDir ?? process.env.PERRY_AGENT_HOME ?? process.cwd()
+  );
+  return async ({ prompt, allowlist, activeEngine }) => {
+    const execOpts = {
+      timeout,
+      maxBuffer: HEADLESS_MAX_BUFFER,
+      windowsHide: true
+    };
+    if (activeEngine === "codex") {
+      const { stdout } = await execImpl(
+        "codex",
+        ["exec", "--sandbox", "read-only", prompt],
+        execOpts
+      );
+      const trimmed = typeof stdout === "string" ? stdout.trim() : "";
+      if (trimmed.length === 0) {
+        throw new Error("Headless codex returned empty output");
+      }
+      return trimmed;
+    }
+    const mappedTools = allowlist.map(
+      (tool) => SAFE_READ_ONLY_PERRY_SET2.has(tool) ? `mcp__perry-agent__${tool}` : tool
+    );
+    const mcpServer = await resolvePerryMcpCommand2(resolvedWs, opts?.perryBin);
+    const tmpDir = await mkdtemp(path4.join(os3.tmpdir(), "perry-mcp-"));
+    const mcpConfigPath = path4.join(tmpDir, "mcp.json");
+    try {
+      await writeFile(
+        mcpConfigPath,
+        JSON.stringify(
+          { mcpServers: { "perry-agent": mcpServer } },
+          null,
+          2
+        ),
+        { encoding: "utf8", mode: 384 }
+      );
+      const { stdout } = await execImpl(
+        "claude",
+        [
+          "-p",
+          prompt,
+          "--mcp-config",
+          mcpConfigPath,
+          "--allowedTools",
+          mappedTools.join(","),
+          "--output-format",
+          "text"
+        ],
+        execOpts
+      );
+      const trimmed = typeof stdout === "string" ? stdout.trim() : "";
+      if (trimmed.length === 0) {
+        throw new Error("Headless claude returned empty output");
+      }
+      return trimmed;
+    } finally {
+      await rm2(tmpDir, { recursive: true, force: true }).catch(() => {
+      });
+    }
+  };
+}
 function canonicalRitualType(ritual) {
   if (!VALID_RITUAL_TYPES.has(ritual)) {
     throw new Error(`Invalid ritual type: ${String(ritual)}`);
@@ -2916,8 +3462,8 @@ function getPerUserLockDir(env = process.env) {
 }
 async function ensurePerUserLockDir() {
   const lockDir = getPerUserLockDir();
-  await mkdir3(lockDir, { recursive: true, mode: 448 });
-  const dirStat = await lstat3(lockDir);
+  await mkdir4(lockDir, { recursive: true, mode: 448 });
+  const dirStat = await lstat4(lockDir);
   if (!dirStat.isDirectory()) {
     throw new Error(`Ritual lock directory is not a real directory: ${lockDir}`);
   }
@@ -2941,11 +3487,11 @@ async function withFileLock(lockKey, fn) {
   let acquired = false;
   while (!acquired) {
     try {
-      const fh = await open3(lockPath, "wx", 384);
+      const fh = await open4(lockPath, "wx", 384);
       try {
         await fh.close();
       } catch (closeErr) {
-        await unlink3(lockPath).catch(() => {
+        await unlink4(lockPath).catch(() => {
         });
         throw closeErr;
       }
@@ -2956,9 +3502,9 @@ async function withFileLock(lockKey, fn) {
         throw err;
       }
       try {
-        const st = await lstat3(lockPath);
+        const st = await lstat4(lockPath);
         if (st.isFile() && Date.now() - st.mtimeMs > STALE_LOCK_MS) {
-          await unlink3(lockPath).catch(() => {
+          await unlink4(lockPath).catch(() => {
           });
           continue;
         }
@@ -2976,16 +3522,18 @@ async function withFileLock(lockKey, fn) {
   try {
     return await fn();
   } finally {
-    await unlink3(lockPath).catch(() => {
+    await unlink4(lockPath).catch(() => {
     });
   }
 }
 async function withVaultRitualLock(vaultId, fn) {
   return withInProcessLock(vaultId, () => withFileLock(vaultId, fn));
 }
-function buildHeadlessPrompt(ritual, localDate) {
+function buildHeadlessPrompt(ritual, localDate, activeEngine) {
+  const mcpBoundary = activeEngine === "codex" ? "Codex runs with `exec --sandbox read-only` and no per-invocation `--mcp-config`, so use only read-only Perry/external MCP tools preconfigured in Codex (or state honestly when data is unavailable)." : "Claude runs with a temporary read-only MCP config (`perry mcp --read-only --workspace <dir>`) and read-only tools only.";
   return [
-    `Run the ${ritual} ritual for ${localDate} using read-only MCP access (perry mcp --read-only) and read-only tools only.`,
+    `Run the ${ritual} ritual for ${localDate} using read-only access only.`,
+    mcpBoundary,
     "Summarize concisely for mobile (short bullets, no wide tables).",
     "Never send messages, modify external systems, delete files, write to perry_schedule/perry_approvals/perry_memory, or loosen trust policies; runRitual records ritual_run automatically."
   ].join(" ");
@@ -3267,7 +3815,7 @@ async function runRitual(store, trust, ritual, opts) {
     try {
       const response = await opts.invokeHeadless({
         ritual: canonicalRitual,
-        prompt: buildHeadlessPrompt(canonicalRitual, localDate),
+        prompt: buildHeadlessPrompt(canonicalRitual, localDate, activeEngine),
         allowlist,
         activeEngine,
         localDate
@@ -3374,13 +3922,14 @@ async function runRitual(store, trust, ritual, opts) {
 }
 
 // src/proactive/scheduler.ts
-import { execFile as execFile2 } from "node:child_process";
-import { randomBytes as randomBytes3 } from "node:crypto";
+import { execFile as execFile3 } from "node:child_process";
+import { randomBytes as randomBytes4 } from "node:crypto";
 import { constants } from "node:fs";
-import { access as access2, lstat as lstat4, mkdir as mkdir4, open as open4, readdir as readdir3, rename as rename3, rmdir, unlink as unlink4 } from "node:fs/promises";
+import { access as access3, lstat as lstat5, mkdir as mkdir5, open as open5, readdir as readdir3, rename as rename4, rmdir, unlink as unlink5 } from "node:fs/promises";
 import os4 from "node:os";
 import path5 from "node:path";
 import { promisify as promisify2 } from "node:util";
+import { pathToFileURL as pathToFileURL2 } from "node:url";
 
 // src/core/trust.ts
 import { randomUUID as randomUUID3 } from "node:crypto";
@@ -3627,7 +4176,7 @@ var TrustManager = class {
 };
 
 // src/proactive/scheduler.ts
-var execFileAsync2 = promisify2(execFile2);
+var execFileAsync2 = promisify2(execFile3);
 var HH_MM_REGEX3 = /^([01]\d|2[0-3]):[0-5]\d$/;
 var SAFE_TIMEZONE_REGEX2 = /^[A-Za-z0-9_+\-/]+$/;
 var WEEKDAYS_SYSTEMD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -3676,7 +4225,7 @@ async function resolveDefaultPerryBin(platform) {
       const candidate = path5.join(dir, binName);
       if (!isAbsolutePerryBin(candidate, platform)) continue;
       try {
-        await access2(candidate, mode);
+        await access3(candidate, mode);
         return candidate;
       } catch {
       }
@@ -3687,7 +4236,7 @@ async function resolveDefaultPerryBin(platform) {
         return argv1;
       }
       try {
-        await access2(argv1, constants.X_OK);
+        await access3(argv1, constants.X_OK);
         return argv1;
       } catch {
       }
@@ -3709,23 +4258,23 @@ function assertInsideDir2(baseDir, targetPath) {
   }
 }
 async function writeFileAtomic2(targetPath, content) {
-  await mkdir4(path5.dirname(targetPath), { recursive: true });
-  const rand = randomBytes3(4).toString("hex");
+  await mkdir5(path5.dirname(targetPath), { recursive: true });
+  const rand = randomBytes4(4).toString("hex");
   const tmpPath = `${targetPath}.tmp.${process.pid}.${rand}`;
   let fh;
   try {
-    fh = await open4(tmpPath, "w", 420);
+    fh = await open5(tmpPath, "w", 420);
     await fh.writeFile(content, "utf8");
     await fh.sync();
     await fh.close();
     fh = void 0;
-    await rename3(tmpPath, targetPath);
+    await rename4(tmpPath, targetPath);
   } catch (err) {
     if (fh) {
       await fh.close().catch(() => {
       });
     }
-    await unlink4(tmpPath).catch(() => {
+    await unlink5(tmpPath).catch(() => {
     });
     throw err;
   }
@@ -3859,7 +4408,19 @@ function generateWindowsSchtasksArgs(ritual, schedule, perryBin) {
   }
   return [...base, "/SC", "HOURLY", "/MO", "1"];
 }
-function generateAntigravitySidecar(ritual, schedule, timezone) {
+var RITUAL_DISPLAY_NAMES = {
+  morning: "Perry: Morning Focus",
+  evening: "Perry: Evening Check-In",
+  weekly: "Perry: Weekly Review",
+  reminders: "Perry: Reminders"
+};
+var RITUAL_DESCRIPTIONS = {
+  morning: "Daily morning Chief-of-Staff focus briefing with calm mobile-first priorities.",
+  evening: "Daily evening partner check-in to close loops and prep tomorrow calmly.",
+  weekly: "Weekly review of goals, habits, drift, and next week's focus.",
+  reminders: "Hourly reminder check that stays silent when nothing is due."
+};
+function generateAntigravitySidecar(ritual, schedule, timezone, workspaceDir) {
   const canonical = canonicalRitualType(ritual);
   const tz = assertValidTimezone2(timezone);
   const spec = resolveRitualTime(canonical, schedule);
@@ -3873,22 +4434,41 @@ function generateAntigravitySidecar(ritual, schedule, timezone) {
   }
   const quietStart = parseTime(schedule.quiet_hours_start, "quiet_hours_start").text;
   const quietEnd = parseTime(schedule.quiet_hours_end, "quiet_hours_end").text;
-  const accessGrants = buildHeadlessAllowlist(schedule.approved_background_connectors);
+  const grantSet = /* @__PURE__ */ new Set();
+  for (const rawTool of buildHeadlessAllowlist(schedule.approved_background_connectors)) {
+    const formatted = formatAntigravityAccessGrant(rawTool);
+    if (formatted !== null) {
+      grantSet.add(formatted);
+    }
+  }
+  const accessGrants = [...grantSet];
   const quietRule = `Respect quiet hours (${quietStart}-${quietEnd} ${tz}) and do not send notifications during quiet hours.`;
   const silenceRule = canonical === "reminders" ? " Follow the silence rule: if there are zero due/overdue tasks and zero pending approvals, stay silent and do not notify." : "";
   const prompt = [
-    `Run the Perry "${canonical}" ritual using read-only MCP access (perry mcp --read-only).`,
-    `First check perry_schedule (list_runs) for today's local date in ${tz} to avoid duplicate runs.`,
+    `Run the Perry "${canonical}" ritual.`,
+    `First check perry_schedule (list_runs) for local_date in ${tz} to avoid duplicate runs.`,
     `${quietRule}${silenceRule}`,
-    "Use read-only tools only, produce a concise mobile-first summary, and never write to perry_schedule, perry_approvals, or perry_memory; ritual run recording is handled out-of-band by perry run-ritual."
+    "Call perry_session_briefing and deliver a warm, mobile-first Chief-of-Staff and partner note (1-4 live sentences plus optional 3-5 short bullets, zero plumbing jargon).",
+    'Then call perry_schedule (record_run) with status: "completed" so missed_rituals does not falsely re-trigger in chat.'
   ].join(" ");
+  const agentPermissions = {
+    ...workspaceDir && workspaceDir.trim().length > 0 ? { workspace_uris: [pathToFileURL2(path5.resolve(workspaceDir)).href] } : {},
+    access_grants: accessGrants
+  };
   return {
     builtin: "schedule",
+    display_name: RITUAL_DISPLAY_NAMES[canonical],
+    description: RITUAL_DESCRIPTIONS[canonical],
     restart_policy: "always",
-    args: [`CRON_TZ=${tz} ${cronExpr}`, "agentapi", "new-conversation", "--", prompt],
-    agent_permissions: {
-      access_grants: accessGrants
-    }
+    args: [
+      `CRON_TZ=${tz} ${cronExpr}`,
+      "agentapi",
+      "new-conversation",
+      "--model=flash_lite",
+      "--",
+      prompt
+    ],
+    agent_permissions: agentPermissions
   };
 }
 function validateScheduleConfig(schedule, effectiveTz) {
@@ -3965,12 +4545,19 @@ async function applyLocalSchedules(store, opts) {
 `
       });
     }
-    const sidecar = generateAntigravitySidecar(ritual, schedule, timezone);
-    artifacts.push({
-      targetPath: path5.join(root, ".gemini", "config", "sidecars", `perry-agent-${ritual}`, "sidecar.json"),
-      content: `${JSON.stringify(sidecar, null, 2)}
+    if (ritual !== "reminders") {
+      const sidecar = generateAntigravitySidecar(
+        ritual,
+        schedule,
+        timezone,
+        opts.workspaceDir
+      );
+      artifacts.push({
+        targetPath: path5.join(root, ".gemini", "config", "sidecars", `perry-agent-${ritual}`, "sidecar.json"),
+        content: `${JSON.stringify(sidecar, null, 2)}
 `
-    });
+      });
+    }
   }
   const watchersSidecarPath = path5.join(
     root,
@@ -3990,7 +4577,8 @@ async function applyLocalSchedules(store, opts) {
       enabledWatchers,
       schedule,
       timezone,
-      opts.workspaceDir
+      opts.workspaceDir,
+      { perryBin }
     );
     artifacts.push({
       targetPath: watchersSidecarPath,
@@ -4009,7 +4597,7 @@ async function applyLocalSchedules(store, opts) {
     await writeFileAtomic2(artifact.targetPath, artifact.content);
   }
   if (enabledWatchers.length === 0) {
-    await unlink4(watchersSidecarPath).catch((err) => {
+    await unlink5(watchersSidecarPath).catch((err) => {
       if (!isEnoentErr(err)) throw err;
     });
     await rmdir(path5.dirname(watchersSidecarPath)).catch((err) => {
@@ -4079,7 +4667,7 @@ async function removeLocalSchedules(opts) {
     assertInsideDir2(targetDir, filePath);
     let st;
     try {
-      st = await lstat4(filePath);
+      st = await lstat5(filePath);
     } catch (err) {
       if (isEnoentErr(err)) continue;
       throw err;
@@ -4108,7 +4696,7 @@ async function removeLocalSchedules(opts) {
       }
     }
     if (!opts.dryRun) {
-      await unlink4(filePath).catch((err) => {
+      await unlink5(filePath).catch((err) => {
         if (!isEnoentErr(err)) throw err;
       });
     }
@@ -4125,7 +4713,7 @@ async function removeLocalSchedules(opts) {
 import {
   createCipheriv,
   createDecipheriv,
-  randomBytes as randomBytes4,
+  randomBytes as randomBytes5,
   scryptSync,
   timingSafeEqual
 } from "node:crypto";
@@ -4152,7 +4740,7 @@ function assertKeyLength(key) {
   }
 }
 function generateMasterKey() {
-  return `${KEY_PREFIX}${randomBytes4(KEY_BYTES).toString("base64url")}`;
+  return `${KEY_PREFIX}${randomBytes5(KEY_BYTES).toString("base64url")}`;
 }
 function parseMasterKey(encoded) {
   if (typeof encoded !== "string" || !KEY_REGEX.test(encoded)) {
@@ -4169,7 +4757,7 @@ function parseMasterKey(encoded) {
 }
 function encryptEnvelope(key, plaintext, aad) {
   assertKeyLength(key);
-  const iv = randomBytes4(IV_BYTES);
+  const iv = randomBytes5(IV_BYTES);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   cipher.setAAD(Buffer.from(aad, "utf8"));
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
@@ -4205,14 +4793,14 @@ function verifyKeyCheck(key, blob) {
 }
 
 // src/vault/keychain.ts
-import { execFile as execFile3 } from "node:child_process";
-import { constants as fsConstants3 } from "node:fs";
-import { access as access3, unlink as unlink6 } from "node:fs/promises";
+import { execFile as execFile4 } from "node:child_process";
+import { constants as fsConstants4 } from "node:fs";
+import { access as access4, unlink as unlink7 } from "node:fs/promises";
 import os6 from "node:os";
 import path7 from "node:path";
 
 // src/vault/unlock-agent.ts
-import { chmod, lstat as lstat5, mkdir as mkdir5, unlink as unlink5 } from "node:fs/promises";
+import { chmod, lstat as lstat6, mkdir as mkdir6, unlink as unlink6 } from "node:fs/promises";
 import net from "node:net";
 import os5 from "node:os";
 import path6 from "node:path";
@@ -4225,7 +4813,7 @@ var MAX_RESPONSE_BYTES = 256;
 function isNamedPipe(socketPath) {
   return socketPath.startsWith("\\\\.\\pipe\\");
 }
-function isErrno2(err, code) {
+function isErrno3(err, code) {
   return typeof err === "object" && err !== null && "code" in err && err.code === code;
 }
 function defaultUnlockSocketPath(env = process.env) {
@@ -4257,8 +4845,8 @@ function canConnect(socketPath, timeoutMs) {
 async function prepareSocketPath(socketPath) {
   if (isNamedPipe(socketPath)) return;
   const parentDir = path6.dirname(socketPath);
-  await mkdir5(parentDir, { recursive: true, mode: 448 });
-  const parentStat = await lstat5(parentDir);
+  await mkdir6(parentDir, { recursive: true, mode: 448 });
+  const parentStat = await lstat6(parentDir);
   if (!parentStat.isDirectory()) {
     throw new Error(`Unlock agent socket parent path is not a real directory: ${parentDir}`);
   }
@@ -4272,9 +4860,9 @@ async function prepareSocketPath(socketPath) {
   }
   let existing;
   try {
-    existing = await lstat5(socketPath);
+    existing = await lstat6(socketPath);
   } catch (err) {
-    if (isErrno2(err, "ENOENT")) return;
+    if (isErrno3(err, "ENOENT")) return;
     throw err;
   }
   if (!existing.isSocket()) {
@@ -4283,7 +4871,7 @@ async function prepareSocketPath(socketPath) {
   if (await canConnect(socketPath, PROBE_TIMEOUT_MS)) {
     throw new Error(`Unlock agent is already listening on ${socketPath}`);
   }
-  await unlink5(socketPath);
+  await unlink6(socketPath);
 }
 async function startUnlockAgent(masterKey, opts) {
   let keyBuf = parseMasterKey(masterKey);
@@ -4380,8 +4968,8 @@ async function startUnlockAgent(masterKey, opts) {
             server.close(() => resolve());
           });
           if (!isNamedPipe(socketPath)) {
-            await unlink5(socketPath).catch((err) => {
-              if (!isErrno2(err, "ENOENT")) throw err;
+            await unlink6(socketPath).catch((err) => {
+              if (!isErrno3(err, "ENOENT")) throw err;
             });
           }
         }
@@ -4461,7 +5049,7 @@ var EXEC_MAX_BUFFER = 64 * 1024;
 var MACOS_SECURITY_BIN = "/usr/bin/security";
 function execFileSafe(file, args, opts) {
   return new Promise((resolve) => {
-    const child = execFile3(
+    const child = execFile4(
       file,
       args,
       {
@@ -4493,7 +5081,7 @@ function execFileSafe(file, args, opts) {
 }
 async function isExecutable(filePath) {
   try {
-    await access3(filePath, fsConstants3.X_OK);
+    await access4(filePath, fsConstants4.X_OK);
     return true;
   } catch {
     return false;
@@ -4767,7 +5355,7 @@ function createWindowsKeychain(env = process.env) {
       }
     },
     async delete() {
-      await unlink6(dpapiPath).catch((err) => {
+      await unlink7(dpapiPath).catch((err) => {
         if (typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT") {
           return;
         }
@@ -4842,16 +5430,16 @@ async function resolveMasterKey(opts) {
 }
 
 // src/vault/store.ts
-import { randomBytes as randomBytes5, randomUUID as randomUUID4 } from "node:crypto";
-import { constants as fsConstants4 } from "node:fs";
+import { randomBytes as randomBytes6, randomUUID as randomUUID4 } from "node:crypto";
+import { constants as fsConstants5 } from "node:fs";
 import {
-  lstat as lstat6,
-  mkdir as mkdir6,
-  open as open5,
+  lstat as lstat7,
+  mkdir as mkdir7,
+  open as open6,
   readdir as readdir4,
   realpath,
-  rename as rename4,
-  unlink as unlink7
+  rename as rename5,
+  unlink as unlink8
 } from "node:fs/promises";
 import path8 from "node:path";
 var SCHEMA_VER = 1;
@@ -4859,7 +5447,7 @@ var KEY_BYTES2 = 32;
 var VALID_KINDS = new Set(RECORD_KINDS);
 var STAT_CONCURRENCY = 16;
 var MAX_CONCURRENT_RETRIES = 2;
-var DAY_MS2 = 24 * 60 * 60 * 1e3;
+var DAY_MS3 = 24 * 60 * 60 * 1e3;
 var WATCHER_HASH_LIMIT2 = 500;
 var WATCHER_DEFERRED_ALERT_LIMIT2 = 50;
 var ConcurrentModificationError = class extends Error {
@@ -4905,7 +5493,7 @@ var VaultIntegrityError = class extends Error {
 function compareLex2(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
-function isPlainObject2(value) {
+function isPlainObject3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function isUnsafeKey(key) {
@@ -4934,17 +5522,17 @@ function assertInsideDir3(baseDir, targetPath) {
 }
 function makeRevisionFilename(timestampMs) {
   const ts = String(Math.max(0, Math.trunc(timestampMs))).padStart(13, "0");
-  const rand = randomBytes5(4).toString("hex");
+  const rand = randomBytes6(4).toString("hex");
   return `${ts}-${rand}.enc`;
 }
 function isEnoent3(err) {
   return typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT";
 }
-function isErrno3(err, code) {
+function isErrno4(err, code) {
   return typeof err === "object" && err !== null && "code" in err && err.code === code;
 }
 async function assertRealDir(dirPath, baseReal) {
-  const st = await lstat6(dirPath);
+  const st = await lstat7(dirPath);
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new VaultIntegrityError(`Refusing symlink or non-directory in vault: ${dirPath}`);
   }
@@ -4957,9 +5545,9 @@ async function assertRealDir(dirPath, baseReal) {
 async function ensureSafeSubdir(vaultDir, baseDir, segments) {
   const vaultReal = await assertRealDir(vaultDir);
   try {
-    await mkdir6(baseDir);
+    await mkdir7(baseDir);
   } catch (err) {
-    if (!isErrno3(err, "EEXIST")) throw err;
+    if (!isErrno4(err, "EEXIST")) throw err;
   }
   const baseReal = await assertRealDir(baseDir, vaultReal);
   let current = baseDir;
@@ -4967,16 +5555,16 @@ async function ensureSafeSubdir(vaultDir, baseDir, segments) {
     current = path8.join(current, segment);
     assertInsideDir3(baseDir, current);
     try {
-      await mkdir6(current);
+      await mkdir7(current);
     } catch (err) {
-      if (!isErrno3(err, "EEXIST")) throw err;
+      if (!isErrno4(err, "EEXIST")) throw err;
     }
     await assertRealDir(current, baseReal);
   }
   return current;
 }
 async function readFileNoSymlink(filePath, expectedParentReal) {
-  const st = await lstat6(filePath);
+  const st = await lstat7(filePath);
   if (st.isSymbolicLink() || !st.isFile()) {
     throw new VaultIntegrityError(`Refusing symlink or non-regular file in vault: ${filePath}`);
   }
@@ -4984,13 +5572,13 @@ async function readFileNoSymlink(filePath, expectedParentReal) {
   if (path8.dirname(realFile) !== expectedParentReal) {
     throw new VaultIntegrityError(`Resolved vault file escapes parent directory: ${filePath}`);
   }
-  const openFlags = fsConstants4.O_RDONLY | (fsConstants4.O_NOFOLLOW ?? 0);
+  const openFlags = fsConstants5.O_RDONLY | (fsConstants5.O_NOFOLLOW ?? 0);
   let fh;
   try {
     try {
-      fh = await open5(filePath, openFlags);
+      fh = await open6(filePath, openFlags);
     } catch (err) {
-      if (isErrno3(err, "ELOOP")) {
+      if (isErrno4(err, "ELOOP")) {
         throw new VaultIntegrityError(`Refusing symlink in vault: ${filePath}`, {
           cause: err
         });
@@ -5027,22 +5615,22 @@ async function hasAnyEntries(dirPath) {
   }
 }
 async function writeFileAtomic3(targetPath, data) {
-  const rand = randomBytes5(4).toString("hex");
+  const rand = randomBytes6(4).toString("hex");
   const tmpPath = `${targetPath}.tmp.${process.pid}.${rand}`;
   let fh;
   try {
-    fh = await open5(tmpPath, "wx", 384);
+    fh = await open6(tmpPath, "wx", 384);
     await fh.writeFile(data);
     await fh.sync();
     await fh.close();
     fh = void 0;
-    await rename4(tmpPath, targetPath);
+    await rename5(tmpPath, targetPath);
   } catch (err) {
     if (fh) {
       await fh.close().catch(() => {
       });
     }
-    await unlink7(tmpPath).catch(() => {
+    await unlink8(tmpPath).catch(() => {
     });
     throw err;
   }
@@ -5056,7 +5644,7 @@ function parseManifest(raw) {
       cause: err
     });
   }
-  if (!isPlainObject2(parsed)) {
+  if (!isPlainObject3(parsed)) {
     throw new VaultIntegrityError("Corrupted vault/manifest.json: expected object");
   }
   if (parsed.schema_ver !== SCHEMA_VER) {
@@ -5087,7 +5675,7 @@ function parseEventEnvelope(raw, expectedKind, expectedId, filename) {
       { cause: err }
     );
   }
-  if (!isPlainObject2(parsed)) {
+  if (!isPlainObject3(parsed)) {
     throw new VaultIntegrityError(
       `Invalid event envelope (${expectedKind}/${expectedId}/${filename}): expected object`
     );
@@ -5128,7 +5716,7 @@ function parseEventEnvelope(raw, expectedKind, expectedId, filename) {
     );
   }
   if (parsed.field_timestamps !== void 0) {
-    if (!isPlainObject2(parsed.field_timestamps)) {
+    if (!isPlainObject3(parsed.field_timestamps)) {
       throw new VaultIntegrityError(
         `Event envelope field_timestamps invalid (${expectedKind}/${expectedId}/${filename})`
       );
@@ -5158,7 +5746,7 @@ function parseTranscript(raw, platform, sessionId, filename) {
       { cause: err }
     );
   }
-  if (!isPlainObject2(parsed)) {
+  if (!isPlainObject3(parsed)) {
     throw new VaultIntegrityError(
       `Invalid transcript payload (${platform}/${sessionId}/${filename}): expected object`
     );
@@ -5190,6 +5778,21 @@ function compareDetectedAt2(a, b) {
   if (aFinite && aMs !== bMs) return aMs - bMs;
   return compareLex2(a, b);
 }
+function pruneEventTimestamps(values) {
+  if (values.size === 0) return [];
+  let horizon = -Infinity;
+  for (const ts of values) {
+    if (ts > horizon) horizon = ts;
+  }
+  const kept = [];
+  for (const ts of values) {
+    if (horizon - ts <= DAY_MS3) {
+      kept.push(ts);
+    }
+  }
+  kept.sort((a, b) => a - b);
+  return kept.length > WATCHER_HASH_LIMIT2 ? kept.slice(-WATCHER_HASH_LIMIT2) : kept;
+}
 function reduceWatcherStateRevisions(active, effectiveResetAfterMs) {
   const latest = active[active.length - 1];
   const latestData = latest.envelope.data;
@@ -5205,7 +5808,7 @@ function reduceWatcherStateRevisions(active, effectiveResetAfterMs) {
   const notificationTsSet = /* @__PURE__ */ new Set();
   const alertMap = /* @__PURE__ */ new Map();
   for (const rev of active) {
-    if (!isPlainObject2(rev.envelope.data)) continue;
+    if (!isPlainObject3(rev.envelope.data)) continue;
     const data = rev.envelope.data;
     if (Array.isArray(data.seen_hashes)) {
       for (const hash of data.seen_hashes) {
@@ -5223,21 +5826,21 @@ function reduceWatcherStateRevisions(active, effectiveResetAfterMs) {
     }
     if (Array.isArray(data.recent_action_timestamps_ms)) {
       for (const ts of data.recent_action_timestamps_ms) {
-        if (typeof ts === "number" && Number.isFinite(ts) && ts >= 0 && ts <= maxTs && maxTs - ts <= DAY_MS2) {
+        if (typeof ts === "number" && Number.isFinite(ts) && ts >= 0 && ts <= maxTs) {
           actionTsSet.add(ts);
         }
       }
     }
     if (Array.isArray(data.recent_notification_timestamps_ms)) {
       for (const ts of data.recent_notification_timestamps_ms) {
-        if (typeof ts === "number" && Number.isFinite(ts) && ts >= 0 && ts <= maxTs && maxTs - ts <= DAY_MS2) {
+        if (typeof ts === "number" && Number.isFinite(ts) && ts >= 0 && ts <= maxTs) {
           notificationTsSet.add(ts);
         }
       }
     }
     if (Array.isArray(data.deferred_alerts)) {
       for (const alert of data.deferred_alerts) {
-        if (!isPlainObject2(alert) || typeof alert.item_hash !== "string" || typeof alert.detected_at !== "string") {
+        if (!isPlainObject3(alert) || typeof alert.item_hash !== "string" || typeof alert.detected_at !== "string") {
           continue;
         }
         const existing = alertMap.get(alert.item_hash);
@@ -5249,8 +5852,8 @@ function reduceWatcherStateRevisions(active, effectiveResetAfterMs) {
   }
   const seenHashes = [...seenSet].slice(-WATCHER_HASH_LIMIT2);
   const ackedDeferredHashes = [...ackedSet].slice(-WATCHER_HASH_LIMIT2);
-  const recentActionTimestampsMs = [...actionTsSet].sort((a, b) => a - b);
-  const recentNotificationTimestampsMs = [...notificationTsSet].sort((a, b) => a - b);
+  const recentActionTimestampsMs = pruneEventTimestamps(actionTsSet);
+  const recentNotificationTimestampsMs = pruneEventTimestamps(notificationTsSet);
   const deferredAlerts = [...alertMap.values()].filter((alert) => !ackedSet.has(alert.item_hash)).sort((a, b) => {
     const cmp = compareDetectedAt2(a.detected_at, b.detected_at);
     if (cmp !== 0) return cmp;
@@ -5324,11 +5927,11 @@ function reduceRevisions(kind, revisions) {
     effectiveResetAfterMs = effectiveResetAfterMs === void 0 ? replaceTs : Math.max(effectiveResetAfterMs, replaceTs);
   }
   const latest = active[active.length - 1];
-  if (kind === "watcher_state" && isPlainObject2(latest.envelope.data)) {
+  if (kind === "watcher_state" && isPlainObject3(latest.envelope.data)) {
     return reduceWatcherStateRevisions(active, effectiveResetAfterMs);
   }
   const shouldMerge = latest.envelope.merge_fields === true || isFieldMergeKind(kind) && latest.envelope.merge_fields !== false;
-  if (!shouldMerge || !isPlainObject2(latest.envelope.data)) {
+  if (!shouldMerge || !isPlainObject3(latest.envelope.data)) {
     if (effectiveResetAfterMs !== void 0) {
       return { ...latest.envelope, reset_after_ms: effectiveResetAfterMs };
     }
@@ -5338,7 +5941,7 @@ function reduceRevisions(kind, revisions) {
   const mergedMeta = /* @__PURE__ */ new Map();
   let maxTs = latest.envelope.timestamp_ms;
   for (const rev of active) {
-    if (!isPlainObject2(rev.envelope.data)) continue;
+    if (!isPlainObject3(rev.envelope.data)) continue;
     if (rev.envelope.timestamp_ms > maxTs) {
       maxTs = rev.envelope.timestamp_ms;
     }
@@ -5420,7 +6023,7 @@ var VaultStore = class {
       envelope.tombstone = true;
     } else {
       const shouldMergeFields = opts?.mergeFields ?? isFieldMergeKind(kind);
-      if (shouldMergeFields && isPlainObject2(data)) {
+      if (shouldMergeFields && isPlainObject3(data)) {
         const fieldTimestamps = {};
         for (const [field, value] of Object.entries(data)) {
           if (value !== void 0 && !isUnsafeKey(field)) {
@@ -5621,7 +6224,7 @@ var VaultStore = class {
         );
         await writeFileAtomic3(snapshotPath, ciphertext);
         for (const rev of revisions) {
-          await unlink7(path8.join(recordDir, rev.filename));
+          await unlink8(path8.join(recordDir, rev.filename));
           removedFiles += 1;
         }
         compactedRecords += 1;
@@ -5673,17 +6276,17 @@ var VaultStore = class {
         "Vault metadata is missing for a non-empty vault directory"
       );
     }
-    await mkdir6(this.vaultDir, { recursive: true });
+    await mkdir7(this.vaultDir, { recursive: true });
     const initializedVaultReal = await assertRealDir(this.vaultDir);
     try {
-      await mkdir6(this.eventsDir);
+      await mkdir7(this.eventsDir);
     } catch (err) {
-      if (!isErrno3(err, "EEXIST")) throw err;
+      if (!isErrno4(err, "EEXIST")) throw err;
     }
     try {
-      await mkdir6(this.transcriptsDir);
+      await mkdir7(this.transcriptsDir);
     } catch (err) {
-      if (!isErrno3(err, "EEXIST")) throw err;
+      if (!isErrno4(err, "EEXIST")) throw err;
     }
     await assertRealDir(this.eventsDir, initializedVaultReal);
     await assertRealDir(this.transcriptsDir, initializedVaultReal);
@@ -5729,7 +6332,7 @@ var VaultStore = class {
       );
       await assertRealDir(recordDir, eventsReal);
       [dirStat, fileEntries] = await Promise.all([
-        lstat6(recordDir, { bigint: true }),
+        lstat7(recordDir, { bigint: true }),
         readdir4(recordDir, { withFileTypes: true })
       ]);
     } catch (err) {
@@ -5744,7 +6347,7 @@ var VaultStore = class {
       STAT_CONCURRENCY,
       async (file) => {
         try {
-          const st = await lstat6(path8.join(recordDir, file), { bigint: true });
+          const st = await lstat7(path8.join(recordDir, file), { bigint: true });
           if (st.isSymbolicLink() || !st.isFile()) {
             throw new VaultIntegrityError(
               `Refusing symlink or non-regular file in vault: ${path8.join(recordDir, file)}`
@@ -5777,7 +6380,7 @@ var VaultStore = class {
       );
       await assertRealDir(kindDir, eventsReal);
       [kindStat, idEntries] = await Promise.all([
-        lstat6(kindDir, { bigint: true }),
+        lstat7(kindDir, { bigint: true }),
         readdir4(kindDir, { withFileTypes: true })
       ]);
     } catch (err) {
@@ -5912,7 +6515,7 @@ var VaultStore = class {
 };
 
 // src/adapters/antigravity.ts
-import { lstat as lstat7, readdir as readdir5, rm as rm2 } from "node:fs/promises";
+import { lstat as lstat8, readdir as readdir5, rm as rm3 } from "node:fs/promises";
 import path9 from "node:path";
 var PERRY_SIDECAR_REGEX = /^perry-agent-[A-Za-z0-9_-]+$/;
 function buildCanonicalRituals(schedule) {
@@ -5941,7 +6544,8 @@ async function installAntigravity(opts) {
   }
   const pluginManifest = {
     name: "perry-agent",
-    version: "0.1.0",
+    displayName: "Perry",
+    version: "0.2.0",
     description: "Mobile-first encrypted personal assistant with cross-AI memory, trust policies, and proactive rituals.",
     mcpConfig: "./mcp_config.json",
     hooks: "./hooks.json",
@@ -5954,7 +6558,7 @@ async function installAntigravity(opts) {
     }
   };
   const hooksConfig = {
-    hooks: {
+    "perry-guard": {
       PreToolUse: [
         {
           matcher: ".*",
@@ -6001,6 +6605,9 @@ async function installAntigravity(opts) {
   const rituals = buildCanonicalRituals(schedule);
   const sidecarWrites = [];
   for (const ritual of rituals) {
+    if (ritual === "reminders") {
+      continue;
+    }
     const sidecarPath = path9.join(
       paths.antigravitySidecarsDir,
       `perry-agent-${ritual}`,
@@ -6010,7 +6617,12 @@ async function installAntigravity(opts) {
     if (opts?.preserveExistingSidecars) {
       continue;
     }
-    const sidecar = generateAntigravitySidecar(ritual, schedule, timezone);
+    const sidecar = generateAntigravitySidecar(
+      ritual,
+      schedule,
+      timezone,
+      opts?.workspaceDir
+    );
     sidecarWrites.push({
       targetPath: sidecarPath,
       content: `${JSON.stringify(sidecar, null, 2)}
@@ -6039,11 +6651,11 @@ async function uninstallAntigravity(opts) {
   const paths = getPlatformPaths(opts?.homeDir);
   const removed = [];
   try {
-    const pluginStat = await lstat7(paths.antigravityPluginDir);
+    const pluginStat = await lstat8(paths.antigravityPluginDir);
     assertInsideDir(paths.antigravityConfigDir, paths.antigravityPluginDir);
     if (pluginStat.isDirectory() && !pluginStat.isSymbolicLink()) {
       if (!opts?.dryRun) {
-        await rm2(paths.antigravityPluginDir, { recursive: true, force: true });
+        await rm3(paths.antigravityPluginDir, { recursive: true, force: true });
       }
       removed.push(paths.antigravityPluginDir);
     }
@@ -6063,10 +6675,10 @@ async function uninstallAntigravity(opts) {
     if (!PERRY_SIDECAR_REGEX.test(entry.name)) continue;
     const sidecarDir = path9.join(paths.antigravitySidecarsDir, entry.name);
     assertInsideDir(paths.antigravitySidecarsDir, sidecarDir);
-    const st = await lstat7(sidecarDir);
+    const st = await lstat8(sidecarDir);
     if (!st.isDirectory() || st.isSymbolicLink()) continue;
     if (!opts?.dryRun) {
-      await rm2(sidecarDir, { recursive: true, force: true });
+      await rm3(sidecarDir, { recursive: true, force: true });
     }
     removed.push(sidecarDir);
   }
@@ -6776,7 +7388,7 @@ async function runUpgrade(opts) {
   if (sourceBundle && await pathExists(sourceBundle)) {
     const targetBundle = path12.join(workspaceDir, ".perry", "bin", "perry.mjs");
     if (!opts?.dryRun) {
-      await mkdir7(path12.dirname(targetBundle), { recursive: true });
+      await mkdir8(path12.dirname(targetBundle), { recursive: true });
       await copyFile2(sourceBundle, targetBundle);
     }
     upgradedBundle = true;
@@ -6865,7 +7477,7 @@ async function runUninstall(opts) {
     const vaultPath = path12.join(workspaceDir, "vault");
     if (await pathExists(vaultPath)) {
       if (!opts?.dryRun) {
-        await rm3(vaultPath, { recursive: true, force: true });
+        await rm4(vaultPath, { recursive: true, force: true });
       }
       vaultDeleted = true;
     }
@@ -6874,29 +7486,56 @@ async function runUninstall(opts) {
 }
 
 // src/adapters/self-update.ts
-import { execFile as execFile4 } from "node:child_process";
-import { constants as fsConstants5 } from "node:fs";
+import { execFile as execFile5 } from "node:child_process";
+import { constants as fsConstants6 } from "node:fs";
 import {
   chmod as chmod2,
-  lstat as lstat8,
-  mkdtemp,
-  open as open6,
+  lstat as lstat9,
+  mkdtemp as mkdtemp2,
+  open as open7,
   readdir as readdir7,
-  rm as rm4,
+  rm as rm5,
   rmdir as rmdir2
 } from "node:fs/promises";
 import os8 from "node:os";
 import path13 from "node:path";
 import { promisify as promisify3 } from "node:util";
-var execFileAsync3 = promisify3(execFile4);
+
+// src/security/redact.ts
+var SECRET_TOKEN_REGEX = /perry_v1_[A-Za-z0-9_-]+/g;
+var GITHUB_TOKEN_REGEX = /(?<![A-Za-z0-9])(?:ghp_|github_pat_|ghs_|gho_|ghu_)[A-Za-z0-9_]+/g;
+var URL_USERINFO_REGEX = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^\s/"']+@/g;
+function redactUrlAndSecrets(text) {
+  return text.replace(URL_USERINFO_REGEX, "$1[REDACTED]@").replace(SECRET_TOKEN_REGEX, "perry_v1_[REDACTED]").replace(GITHUB_TOKEN_REGEX, "[REDACTED]");
+}
+
+// src/adapters/self-update.ts
+var execFileAsync3 = promisify3(execFile5);
 var DEFAULT_SELF_UPDATE_SOURCE = "https://github.com/qquesoyy/perry-agent-workspace-template.git";
 var DEFAULT_SELF_UPDATE_REF = "main";
 var MANAGED_WORKFLOW_FILES = [
   "perry-automerge.yml",
   "perry-update.yml"
 ];
+var WORKSPACE_PLUGIN_FILES = [
+  ".agents/plugins/perry-workspace/plugin.json",
+  ".agents/plugins/perry-workspace/mcp_config.json"
+];
 var MAX_BUNDLE_BYTES = 10 * 1024 * 1024;
 var MAX_RULE_BYTES = 4e3;
+var MAX_PLUGIN_FILE_BYTES = 64 * 1024;
+var MAX_PLUGIN_SCRIPT_BYTES = 4096;
+var ALLOWED_PLUGIN_NODE_BUILTINS = /* @__PURE__ */ new Set([
+  "node:fs",
+  "node:path",
+  "node:child_process"
+]);
+var PLUGIN_SECRET_PATTERNS = [
+  /PERRY_VAULT_KEY/,
+  /perry_v1_[A-Za-z0-9_-]+/,
+  /(?<![A-Za-z0-9])(?:ghp_|github_pat_|ghs_|gho_|ghu_)[A-Za-z0-9_]+/
+];
+var PLUGIN_DYNAMIC_CODE_PATTERNS = [/\beval\b/, /\bFunction\b/];
 var BUNDLE_REL_PATH = ".perry/bin/perry.mjs";
 var VERSION_REL_PATH = ".perry/version.json";
 var RULE_FILES = ["AGENTS.md", "CLAUDE.md"];
@@ -6910,9 +7549,6 @@ var GIT_URL_PREFIXES = ["https://", "ssh://", "git@", "file://"];
 var URL_SCHEME_REGEX = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
 var GIT_SCP_URL_REGEX = /^git@([A-Za-z0-9][A-Za-z0-9.-]*):([^\s]+)$/;
 var CONTROL_OR_WS_REGEX = /[\s\0-\x1f\x7f]/;
-var SECRET_TOKEN_REGEX = /perry_v1_[A-Za-z0-9_-]+/g;
-var GITHUB_TOKEN_REGEX = /(?<![A-Za-z0-9])(?:ghp_|github_pat_|ghs_|gho_|ghu_)[A-Za-z0-9_]+/g;
-var URL_USERINFO_REGEX = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^\s/"']+@/g;
 var REGEX_PRECEDING_KEYWORDS = /* @__PURE__ */ new Set([
   "return",
   "throw",
@@ -6945,9 +7581,6 @@ var ASI_KEYWORDS = /* @__PURE__ */ new Set([
   "continue",
   "yield"
 ]);
-function redactUrlAndSecrets(text) {
-  return text.replace(URL_USERINFO_REGEX, "$1[REDACTED]@").replace(SECRET_TOKEN_REGEX, "perry_v1_[REDACTED]").replace(GITHUB_TOKEN_REGEX, "[REDACTED]");
-}
 function validateSelfUpdateRef(ref) {
   if (typeof ref !== "string" || !REF_REGEX.test(ref) || ref.startsWith("-") || ref.startsWith("/") || ref.endsWith("/") || ref.endsWith(".lock") || ref.includes("..") || ref.includes("@{") || ref.includes("//")) {
     throw new Error(
@@ -7016,7 +7649,7 @@ async function validateSelfUpdateSource(source) {
   const resolved = path13.resolve(trimmed);
   let st;
   try {
-    st = await lstat8(resolved);
+    st = await lstat9(resolved);
   } catch {
     throw new Error(
       `Self-update source directory does not exist: ${redactUrlAndSecrets(resolved)}`
@@ -7236,7 +7869,15 @@ function readDecodedStringLiteral(src, start) {
   }
   return { value, end: n };
 }
-function validateNodeSpecifier(spec, violations) {
+function validateNodeSpecifier(spec, violations, allowedNodeBuiltins) {
+  if (allowedNodeBuiltins) {
+    if (!allowedNodeBuiltins.has(spec)) {
+      violations.add(
+        spec.startsWith("node:") ? `Disallowed built-in module "${spec}" in workspace plugin launcher` : spec
+      );
+    }
+    return;
+  }
   if (spec === "node:module") {
     violations.add(
       'Disallowed built-in module "node:module" in workspace bundle'
@@ -7247,12 +7888,13 @@ function validateNodeSpecifier(spec, violations) {
     violations.add(spec);
   }
 }
-function scanBundleImports(content) {
+function scanBundleImports(content, opts) {
   const n = content.length;
   const violations = /* @__PURE__ */ new Set();
   const braceStack = [];
   const parenStack = [];
-  let i = content.indexOf("\n") + 1;
+  const firstNewline = content.indexOf("\n");
+  let i = content.startsWith("#!") ? firstNewline === -1 ? n : firstNewline + 1 : 0;
   let bracketDepth = 0;
   let canStartRegex = true;
   let atStmtStart = true;
@@ -7270,19 +7912,19 @@ function scanBundleImports(content) {
   let pendingFnDecl = false;
   let pendingClassDecl = false;
   const inStatementContainer = () => parenStack.length === 0 && bracketDepth === 0 && (braceStack.length === 0 || braceStack[braceStack.length - 1] === "block");
-  const resetFlags = (opts) => {
-    canStartRegex = opts.regex;
-    atStmtStart = opts.stmtStart ?? false;
-    nextBraceIsBlock = opts.nextBlock ?? false;
-    prevIsDot = opts.dot ?? false;
-    lastIdentWasCond = opts.cond ?? false;
-    lastIdentWasFor = opts.forKw ?? false;
-    lastIdentWasAsiKeyword = opts.asi ?? false;
-    prevWasStmtStartIdent = opts.stmtIdent ?? false;
-    if (!opts.keepExport) pendingExportDecl = false;
-    if (!opts.keepAsync) pendingAsyncDecl = false;
-    if (!opts.keepFn) pendingFnDecl = false;
-    if (!opts.keepClass) pendingClassDecl = false;
+  const resetFlags = (opts2) => {
+    canStartRegex = opts2.regex;
+    atStmtStart = opts2.stmtStart ?? false;
+    nextBraceIsBlock = opts2.nextBlock ?? false;
+    prevIsDot = opts2.dot ?? false;
+    lastIdentWasCond = opts2.cond ?? false;
+    lastIdentWasFor = opts2.forKw ?? false;
+    lastIdentWasAsiKeyword = opts2.asi ?? false;
+    prevWasStmtStartIdent = opts2.stmtIdent ?? false;
+    if (!opts2.keepExport) pendingExportDecl = false;
+    if (!opts2.keepAsync) pendingAsyncDecl = false;
+    if (!opts2.keepFn) pendingFnDecl = false;
+    if (!opts2.keepClass) pendingClassDecl = false;
   };
   const validateCallSpecifier = (kind, openParenPos) => {
     const argPos = skipTrivia(content, openParenPos + 1);
@@ -7296,7 +7938,7 @@ function scanBundleImports(content) {
       violations.add(`${kind}(non-literal expression)`);
       return spec.end;
     }
-    validateNodeSpecifier(spec.value, violations);
+    validateNodeSpecifier(spec.value, violations, opts?.allowedNodeBuiltins);
     return afterSpec + 1;
   };
   const validateFromSpecifier = (kind, afterFromPos) => {
@@ -7306,7 +7948,7 @@ function scanBundleImports(content) {
       violations.add(`${kind}(${spec.label})`);
       return specPos;
     }
-    validateNodeSpecifier(spec.value, violations);
+    validateNodeSpecifier(spec.value, violations, opts?.allowedNodeBuiltins);
     return spec.end;
   };
   const readIdent = (start) => {
@@ -7421,8 +8063,11 @@ function scanBundleImports(content) {
       const wasAfterAsyncDecl = pendingAsyncDecl;
       prevIsDot = false;
       const { ident, end } = readIdent(i);
-      if (ident === "createRequire") {
-        violations.add("createRequire");
+      if (ident === "createRequire" || ident === "getBuiltinModule") {
+        violations.add(ident);
+      }
+      if (opts?.allowedNodeBuiltins && (ident === "binding" || ident === "_linkedBinding")) {
+        violations.add(ident);
       }
       if (!isPropertyAccess && ident === "import") {
         const afterImport = skipTrivia(content, end);
@@ -7607,21 +8252,41 @@ function scanBundleImports(content) {
         pendingExportDecl = true;
         continue;
       }
-      if (!isPropertyAccess && ident === "require") {
-        const afterReq = skipTrivia(content, end);
-        let callParenPos = -1;
-        if (content[afterReq] === "(") {
-          callParenPos = afterReq;
-        } else if (content[afterReq] === "?" && content[afterReq + 1] === ".") {
-          const afterOpt = skipTrivia(content, afterReq + 2);
-          if (content[afterOpt] === "(") {
-            callParenPos = afterOpt;
+      if (ident === "require") {
+        if (opts?.allowedNodeBuiltins) {
+          if (isPropertyAccess) {
+            violations.add("require(property-access)");
+            i = end;
+            resetFlags({ regex: false });
+            continue;
           }
-        }
-        if (callParenPos !== -1) {
-          i = validateCallSpecifier("require", callParenPos);
+          const afterReq = skipTrivia(content, end);
+          if (content[afterReq] !== "(") {
+            violations.add("require(non-direct-call)");
+            i = end;
+            resetFlags({ regex: false });
+            continue;
+          }
+          i = validateCallSpecifier("require", afterReq);
           resetFlags({ regex: false });
           continue;
+        }
+        if (!isPropertyAccess) {
+          const afterReq = skipTrivia(content, end);
+          let callParenPos = -1;
+          if (content[afterReq] === "(") {
+            callParenPos = afterReq;
+          } else if (content[afterReq] === "?" && content[afterReq + 1] === ".") {
+            const afterOpt = skipTrivia(content, afterReq + 2);
+            if (content[afterOpt] === "(") {
+              callParenPos = afterOpt;
+            }
+          }
+          if (callParenPos !== -1) {
+            i = validateCallSpecifier("require", callParenPos);
+            resetFlags({ regex: false });
+            continue;
+          }
         }
       }
       const isDeclPos = wasAtStmtStart || tokenHadNewline && !canStartRegex && inStatementContainer();
@@ -7832,7 +8497,7 @@ async function statNoSymlink(baseDir, relPosix, label) {
     assertInsideDir(baseDir, current);
     let st;
     try {
-      st = await lstat8(current);
+      st = await lstat9(current);
     } catch (err) {
       if (isEnoent(err)) return null;
       throw err;
@@ -7862,7 +8527,7 @@ async function readRegularFileWithStatNoSymlink(baseDir, relPosix, label, maxByt
     assertInsideDir(baseDir, current);
     let st;
     try {
-      st = await lstat8(current);
+      st = await lstat9(current);
     } catch (err) {
       if (isEnoent(err)) return null;
       throw err;
@@ -7878,11 +8543,11 @@ async function readRegularFileWithStatNoSymlink(baseDir, relPosix, label, maxByt
   }
   const fullPath = path13.join(current, parts[parts.length - 1]);
   assertInsideDir(baseDir, fullPath);
-  const noFollowFlag = fsConstants5.O_NOFOLLOW ?? 0;
+  const noFollowFlag = fsConstants6.O_NOFOLLOW ?? 0;
   if (noFollowFlag === 0) {
     let leafStat;
     try {
-      leafStat = await lstat8(fullPath);
+      leafStat = await lstat9(fullPath);
     } catch (err) {
       if (isEnoent(err)) return null;
       throw err;
@@ -7893,7 +8558,7 @@ async function readRegularFileWithStatNoSymlink(baseDir, relPosix, label, maxByt
   }
   let fh;
   try {
-    fh = await open6(fullPath, fsConstants5.O_RDONLY | noFollowFlag);
+    fh = await open7(fullPath, fsConstants6.O_RDONLY | noFollowFlag);
   } catch (err) {
     if (isEnoent(err)) return null;
     const code = err.code;
@@ -7969,6 +8634,94 @@ function parseWorkspaceVersion(buf) {
   }
   return null;
 }
+function assertNoPluginSecrets(raw, relPosix) {
+  for (const pattern of PLUGIN_SECRET_PATTERNS) {
+    if (pattern.test(raw)) {
+      throw new Error(
+        `Invalid upstream ${relPosix}: contains forbidden secret token or key reference`
+      );
+    }
+  }
+}
+function validateWorkspacePluginFiles(pluginRaw, mcpRaw) {
+  const [pluginRel, mcpRel] = WORKSPACE_PLUGIN_FILES;
+  assertNoPluginSecrets(pluginRaw, pluginRel);
+  assertNoPluginSecrets(mcpRaw, mcpRel);
+  let pluginParsed;
+  try {
+    pluginParsed = JSON.parse(pluginRaw);
+  } catch {
+    throw new Error(`Invalid JSON in upstream ${pluginRel}`);
+  }
+  assertNoPluginSecrets(JSON.stringify(pluginParsed), pluginRel);
+  if (!isPlainObject(pluginParsed) || pluginParsed.name !== "perry-workspace" || typeof pluginParsed.version !== "string" || pluginParsed.version.trim().length === 0) {
+    throw new Error(
+      `Invalid upstream ${pluginRel}: expected name="perry-workspace" and non-empty string version`
+    );
+  }
+  let mcpParsed;
+  try {
+    mcpParsed = JSON.parse(mcpRaw);
+  } catch {
+    throw new Error(`Invalid JSON in upstream ${mcpRel}`);
+  }
+  assertNoPluginSecrets(JSON.stringify(mcpParsed), mcpRel);
+  if (!isPlainObject(mcpParsed) || Object.keys(mcpParsed).length !== 1 || !isPlainObject(mcpParsed.mcpServers)) {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: expected object with sole key "mcpServers"`
+    );
+  }
+  const serverKeys = Object.keys(mcpParsed.mcpServers);
+  if (serverKeys.length !== 1 || serverKeys[0] !== "perry-agent") {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: mcpServers must contain only "perry-agent"`
+    );
+  }
+  const server = mcpParsed.mcpServers["perry-agent"];
+  if (!isPlainObject(server)) {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: mcpServers["perry-agent"] must be an object`
+    );
+  }
+  const entryKeys = Object.keys(server).sort();
+  if (entryKeys.length !== 2 || entryKeys[0] !== "args" || entryKeys[1] !== "command") {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: mcpServers["perry-agent"] must have exact keys ["command", "args"]`
+    );
+  }
+  if (server.command !== "node") {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: mcpServers["perry-agent"].command must be "node"`
+    );
+  }
+  if (!Array.isArray(server.args) || server.args.length !== 2 || server.args[0] !== "-e" || typeof server.args[1] !== "string") {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: args must be ["-e", "<launcher script>"]`
+    );
+  }
+  const script = server.args[1];
+  const scriptBytes = Buffer.byteLength(script, "utf8");
+  if (script.trim().length === 0 || scriptBytes > MAX_PLUGIN_SCRIPT_BYTES) {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: launcher script must be between 1 and ${MAX_PLUGIN_SCRIPT_BYTES} UTF-8 bytes`
+    );
+  }
+  for (const pattern of PLUGIN_DYNAMIC_CODE_PATTERNS) {
+    if (pattern.test(script)) {
+      throw new Error(
+        `Invalid upstream ${mcpRel}: launcher script must not use eval or Function constructor`
+      );
+    }
+  }
+  const importViolations = scanBundleImports(script, {
+    allowedNodeBuiltins: ALLOWED_PLUGIN_NODE_BUILTINS
+  });
+  if (importViolations.length > 0) {
+    throw new Error(
+      `Invalid upstream ${mcpRel}: disallowed import(s) in launcher script: ${importViolations.join(", ")}`
+    );
+  }
+}
 function extractUpstreamRuleBody(raw, relPosix) {
   const lines = raw.match(/[^\r\n]*\r?\n|[^\r\n]+/g) ?? [];
   const starts = [];
@@ -8010,7 +8763,7 @@ async function collectSkillTree(baseDir, skillRelPosix, label) {
       const childRel = `${relDir}/${entry.name}`;
       const childFull = joinPosix(baseDir, childRel);
       assertInsideDir(baseDir, childFull);
-      const st = await lstat8(childFull);
+      const st = await lstat9(childFull);
       if (st.isSymbolicLink()) {
         throw new Error(`Refusing symlink in ${label} skill dir: ${childRel}`);
       }
@@ -8052,7 +8805,7 @@ async function collectUpstreamSkills(stageDir, rootRelPosix) {
   for (const entry of entries) {
     if (!PERRY_SKILL_DIR_REGEX.test(entry.name)) continue;
     const skillRel = `${rootRelPosix}/${entry.name}`;
-    const st = await lstat8(joinPosix(stageDir, skillRel));
+    const st = await lstat9(joinPosix(stageDir, skillRel));
     if (st.isSymbolicLink()) {
       throw new Error(`Refusing symlink at upstream skill dir: ${skillRel}`);
     }
@@ -8143,7 +8896,7 @@ async function runSelfUpdate(opts = {}) {
   let tempStageDir;
   try {
     const stageDir = validatedSource.kind === "local_dir" ? validatedSource.value : await (async () => {
-      tempStageDir = await mkdtemp(
+      tempStageDir = await mkdtemp2(
         path13.join(os8.tmpdir(), "perry-self-update-")
       );
       await cloneUpstreamRepo(validatedSource.value, ref, tempStageDir);
@@ -8230,7 +8983,7 @@ async function runSelfUpdate(opts = {}) {
         for (const entry of entries) {
           if (!PERRY_SKILL_DIR_REGEX.test(entry.name)) continue;
           const skillRel = `${rootRel}/${entry.name}`;
-          const st = await lstat8(joinPosix(workspaceDir, skillRel));
+          const st = await lstat9(joinPosix(workspaceDir, skillRel));
           if (st.isSymbolicLink()) {
             throw new Error(
               `Refusing symlink at workspace skill dir: ${skillRel}`
@@ -8289,6 +9042,42 @@ async function runSelfUpdate(opts = {}) {
         }
       }
     }
+    const [pluginRel, mcpRel] = WORKSPACE_PLUGIN_FILES;
+    const upstreamPluginBuf = await readRegularFileNoSymlink(
+      stageDir,
+      pluginRel,
+      "upstream",
+      MAX_PLUGIN_FILE_BYTES
+    );
+    const upstreamMcpBuf = await readRegularFileNoSymlink(
+      stageDir,
+      mcpRel,
+      "upstream",
+      MAX_PLUGIN_FILE_BYTES
+    );
+    if (upstreamPluginBuf === null !== (upstreamMcpBuf === null)) {
+      throw new Error(
+        `Partial upstream workspace plugin: both ${pluginRel} and ${mcpRel} are required when present`
+      );
+    }
+    if (upstreamPluginBuf && upstreamMcpBuf) {
+      const pluginText = upstreamPluginBuf.toString("utf8");
+      const mcpText = upstreamMcpBuf.toString("utf8");
+      validateWorkspacePluginFiles(pluginText, mcpText);
+      for (const [relPosix, upstreamBuf, text] of [
+        [pluginRel, upstreamPluginBuf, pluginText],
+        [mcpRel, upstreamMcpBuf, mcpText]
+      ]) {
+        const existingBuf = await readRegularFileNoSymlink(
+          workspaceDir,
+          relPosix,
+          "workspace"
+        );
+        if (!existingBuf || !existingBuf.equals(upstreamBuf)) {
+          writes.push({ relPosix, content: text, mode: 420 });
+        }
+      }
+    }
     for (const filename of MANAGED_WORKFLOW_FILES) {
       const wfRel = `.github/workflows/${filename}`;
       const upstreamWfBuf = await requireUpstreamFile(stageDir, wfRel);
@@ -8315,7 +9104,7 @@ async function runSelfUpdate(opts = {}) {
       for (const removal of removals) {
         const targetPath = joinPosix(workspaceDir, removal.relPosix);
         assertInsideDir(workspaceDir, targetPath);
-        await rm4(targetPath, {
+        await rm5(targetPath, {
           recursive: removal.kind === "dir",
           force: true
         });
@@ -8350,7 +9139,7 @@ async function runSelfUpdate(opts = {}) {
     };
   } finally {
     if (tempStageDir) {
-      await rm4(tempStageDir, { recursive: true, force: true });
+      await rm5(tempStageDir, { recursive: true, force: true });
     }
   }
 }
@@ -8359,16 +9148,16 @@ async function runSelfUpdate(opts = {}) {
 import { randomUUID as randomUUID5 } from "node:crypto";
 
 // src/vault/git-sync.ts
-import { execFile as execFile5 } from "node:child_process";
+import { execFile as execFile6 } from "node:child_process";
 import { stat as stat2 } from "node:fs/promises";
 import path14 from "node:path";
 var SECRET_TOKEN_REGEX2 = /perry_v1_[A-Za-z0-9_-]{16,}/;
 var COMMIT_MESSAGE_REGEX = /^perry: sync \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 var MAX_BLOB_BUFFER = 50 * 1024 * 1024;
 var GIT_TIMEOUT_MS = 3e4;
-function execGitBuffer(repoDir, args) {
+function execGitBuffer(repoDir, args, timeoutMs = GIT_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    execFile5(
+    execFile6(
       "git",
       args,
       {
@@ -8376,13 +9165,14 @@ function execGitBuffer(repoDir, args) {
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
         encoding: "buffer",
         maxBuffer: MAX_BLOB_BUFFER,
-        timeout: GIT_TIMEOUT_MS,
+        timeout: timeoutMs,
         windowsHide: true
       },
       (err, stdout, stderr) => {
         if (err) {
+          const cmdLabel = args[0] === "-c" ? "commit" : args[0];
           const detail = stderr ? stderr.toString("utf8").trim() : err.message;
-          reject(new Error(`git ${args[0]} failed: ${detail}`));
+          reject(new Error(`git ${cmdLabel} failed: ${detail}`));
           return;
         }
         resolve(stdout);
@@ -8390,9 +9180,29 @@ function execGitBuffer(repoDir, args) {
     );
   });
 }
-async function execGitText(repoDir, args) {
-  const buf = await execGitBuffer(repoDir, args);
+async function execGitText(repoDir, args, timeoutMs) {
+  const buf = await execGitBuffer(repoDir, args, timeoutMs);
   return buf.toString("utf8");
+}
+async function isGitWorkTree(dir) {
+  try {
+    const out = await execGitText(
+      dir,
+      ["rev-parse", "--is-inside-work-tree"],
+      3e3
+    );
+    return out.trim() === "true";
+  } catch {
+    return false;
+  }
+}
+async function hasGitConfigValue(repoDir, key) {
+  try {
+    const out = await execGitText(repoDir, ["config", "--get", key], 3e3);
+    return out.trim().length > 0;
+  } catch {
+    return false;
+  }
 }
 function isForbiddenFilename(filePath) {
   const base = path14.posix.basename(filePath).toLowerCase();
@@ -8459,7 +9269,15 @@ async function commitVaultChanges(repoDir, now = /* @__PURE__ */ new Date()) {
   if (!COMMIT_MESSAGE_REGEX.test(message)) {
     throw new Error("Generated commit message failed opaque format check");
   }
-  await execGitBuffer(repoDir, ["commit", "-m", message, "--", "vault/"]);
+  const [hasUserName, hasUserEmail] = await Promise.all([
+    hasGitConfigValue(repoDir, "user.name"),
+    hasGitConfigValue(repoDir, "user.email")
+  ]);
+  const commitArgs = [];
+  if (!hasUserName) commitArgs.push("-c", "user.name=Perry");
+  if (!hasUserEmail) commitArgs.push("-c", "user.email=perry@local");
+  commitArgs.push("commit", "-m", message, "--", "vault/");
+  await execGitBuffer(repoDir, commitArgs);
   const sha = (await execGitText(repoDir, ["rev-parse", "HEAD"])).trim();
   return { committed: true, message, sha };
 }
@@ -8677,7 +9495,7 @@ function addUnique(items, additions) {
   }
   return out;
 }
-function shiftIsoDate(isoDate, deltaDays) {
+function shiftIsoDate2(isoDate, deltaDays) {
   const [y, m, d] = isoDate.split("-").map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
   return dt.toISOString().slice(0, 10);
@@ -8707,29 +9525,55 @@ var PerryEngine = class {
   watcherManager;
   autoCommit;
   repoDir;
+  onWarning;
+  isGitRepoPromise;
   syncTranscriptsDep;
   sendNotificationDep;
   commitChain = Promise.resolve();
   constructor(store, trust, deps) {
     this.store = store;
     this.trustManager = trust;
-    this.watcherManager = new WatcherManager(store, trust);
-    this.autoCommit = deps?.autoCommit === true;
+    this.watcherManager = new WatcherManager(store, trust, {
+      workspaceDir: deps?.workspaceDir ?? deps?.repoDir
+    });
+    this.autoCommit = deps?.autoCommit === true || deps?.autoCommit === "auto" ? deps.autoCommit : false;
     this.repoDir = deps?.repoDir;
-    if (this.autoCommit && (typeof this.repoDir !== "string" || this.repoDir.trim().length === 0)) {
+    this.onWarning = deps?.onWarning;
+    if (this.autoCommit !== false && (typeof this.repoDir !== "string" || this.repoDir.trim().length === 0)) {
       throw new Error(
-        "PerryEngine requires a non-empty repoDir when autoCommit is true"
+        `PerryEngine requires a non-empty repoDir when autoCommit is ${String(this.autoCommit)}`
       );
     }
     this.syncTranscriptsDep = deps?.syncTranscripts;
     this.sendNotificationDep = deps?.sendNotification;
   }
   async afterWrite() {
-    if (!this.autoCommit || !this.repoDir) return false;
+    if (this.autoCommit === false || !this.repoDir) return false;
     const repoDir = this.repoDir;
     const next = this.commitChain.then(async () => {
-      const result = await commitVaultChanges(repoDir);
-      return result.committed;
+      if (this.autoCommit === "auto") {
+        if (!this.isGitRepoPromise) {
+          this.isGitRepoPromise = isGitWorkTree(repoDir);
+        }
+        if (!await this.isGitRepoPromise) {
+          return false;
+        }
+      }
+      try {
+        const result = await commitVaultChanges(repoDir);
+        return result.committed;
+      } catch (err) {
+        const raw = err instanceof Error ? err.message : String(err);
+        const firstLine = redactUrlAndSecrets(raw).replace(/\s+/g, " ").trim();
+        const warnMsg = `Warning: perry auto-commit failed (vault write succeeded): ${firstLine}`;
+        if (this.onWarning) {
+          this.onWarning(warnMsg);
+        } else {
+          process.stderr.write(`${warnMsg}
+`);
+        }
+        return false;
+      }
     });
     this.commitChain = next.then(
       () => void 0,
@@ -8907,6 +9751,8 @@ var PerryEngine = class {
         ...base,
         title: assertNonEmpty2(input.title, "title"),
         status: input.status ?? base?.status ?? "open",
+        created_at: base?.created_at ?? (existing ? new Date(existing.timestamp_ms).toISOString() : (/* @__PURE__ */ new Date()).toISOString()),
+        ...base?.snooze_count !== void 0 ? { snooze_count: base.snooze_count } : {},
         ...input.due_at !== void 0 ? { due_at: input.due_at } : {},
         ...input.snoozed_until !== void 0 ? { snoozed_until: input.snoozed_until } : {},
         ...input.priority !== void 0 ? { priority: input.priority } : {},
@@ -8946,7 +9792,8 @@ var PerryEngine = class {
       const updated = {
         ...existing.data,
         status: "snoozed",
-        snoozed_until: snoozedUntil
+        snoozed_until: snoozedUntil,
+        snooze_count: (existing.data.snooze_count ?? 0) + 1
       };
       const saved = await this.store.put("task", id, updated, { mergeFields: false });
       await this.afterWrite();
@@ -9026,7 +9873,7 @@ var PerryEngine = class {
       if (!ISO_DATE_REGEX.test(weekEnd)) {
         throw new Error("Invalid weekEnding date: expected YYYY-MM-DD");
       }
-      const weekStart = shiftIsoDate(weekEnd, -6);
+      const weekStart = shiftIsoDate2(weekEnd, -6);
       const [logs, goals, tasks] = await Promise.all([
         this.store.list("life_log"),
         this.store.list("goal"),
@@ -10028,7 +10875,7 @@ var MCP_TOOL_DEFINITIONS = [
     }
   }
 ];
-function isPlainObject3(value) {
+function isPlainObject4(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 function requireString(args, field) {
@@ -10087,7 +10934,7 @@ function optionalEnum(args, field, allowed) {
 }
 function requirePlainObject(args, field) {
   const value = args[field];
-  if (!isPlainObject3(value)) {
+  if (!isPlainObject4(value)) {
     throw new Error(`Missing or invalid required object field: ${field}`);
   }
   return value;
@@ -10140,7 +10987,7 @@ var EXECUTED_ACTION_ALLOWED_KEYS = /* @__PURE__ */ new Set([
 function optionalActiveHours(args) {
   const value = args.active_hours;
   if (value === void 0) return void 0;
-  if (!isPlainObject3(value)) {
+  if (!isPlainObject4(value)) {
     throw new Error("Invalid object field: active_hours");
   }
   assertAllowedKeys(value, ACTIVE_HOURS_ALLOWED_KEYS, "perry_watchers.active_hours");
@@ -10152,7 +10999,7 @@ function optionalActiveHours(args) {
 function optionalAutoAction(args) {
   const value = args.auto_action;
   if (value === void 0) return void 0;
-  if (!isPlainObject3(value)) {
+  if (!isPlainObject4(value)) {
     throw new Error("Invalid object field: auto_action");
   }
   assertAllowedKeys(value, AUTO_ACTION_ALLOWED_KEYS, "perry_watchers.auto_action");
@@ -10181,7 +11028,7 @@ function optionalDeferredAlerts(args) {
     throw new Error("Invalid array field: deferred_alerts");
   }
   return value.map((item) => {
-    if (!isPlainObject3(item)) {
+    if (!isPlainObject4(item)) {
       throw new Error("Each deferred_alert must be an object");
     }
     assertAllowedKeys(
@@ -10212,7 +11059,7 @@ function optionalExecutedActions(args) {
     throw new Error("Invalid array field: executed_actions");
   }
   return value.map((item) => {
-    if (!isPlainObject3(item)) {
+    if (!isPlainObject4(item)) {
       throw new Error("Each executed_action must be an object");
     }
     assertAllowedKeys(
@@ -10270,7 +11117,7 @@ function optionalMeetings(args) {
     throw new Error("Invalid array field: meetings");
   }
   return value.map((item) => {
-    if (!isPlainObject3(item)) {
+    if (!isPlainObject4(item)) {
       throw new Error("Each meeting must be an object");
     }
     assertAllowedKeys(item, MEETING_ALLOWED_KEYS, "perry_comms_snapshot.meetings[]");
@@ -10301,7 +11148,7 @@ async function dispatchMcpTool(engine, name, rawArgs, opts) {
   if (!toolDef) {
     throw new Error(`Unknown tool: ${name}`);
   }
-  if (!isPlainObject3(rawArgs)) {
+  if (!isPlainObject4(rawArgs)) {
     throw new Error(`Tool arguments for ${name} must be an object`);
   }
   assertAllowedKeys(rawArgs, toolDef.inputSchema.properties, name);
@@ -10772,9 +11619,9 @@ async function dispatchMcpTool(engine, name, rawArgs, opts) {
 var MCP_PROTOCOL_VERSION = "2024-11-05";
 var SERVER_INFO = {
   name: "perry-agent",
-  version: "0.1.0"
+  version: "0.2.0"
 };
-function isPlainObject4(value) {
+function isPlainObject5(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 function isValidId(value) {
@@ -10854,7 +11701,7 @@ var StdioMcpServer = class {
       this.logError("Failed to parse incoming JSON-RPC message");
       return jsonRpcError(null, -32700, "Parse error");
     }
-    if (!isPlainObject4(parsed)) {
+    if (!isPlainObject5(parsed)) {
       return jsonRpcError(null, -32600, "Invalid Request");
     }
     const hasId = Object.prototype.hasOwnProperty.call(parsed, "id") && parsed.id !== void 0;
@@ -10867,7 +11714,7 @@ var StdioMcpServer = class {
     }
     const method = parsed.method;
     const params = parsed.params;
-    if (params !== void 0 && !isPlainObject4(params)) {
+    if (params !== void 0 && !isPlainObject5(params)) {
       return jsonRpcError(id, -32602, "Invalid params: expected object");
     }
     switch (method) {
@@ -10919,16 +11766,16 @@ var StdioMcpServer = class {
 };
 
 // src/portability/archive.ts
-import { createHash as createHash3, randomBytes as randomBytes6, scryptSync as scryptSync2 } from "node:crypto";
+import { createHash as createHash3, randomBytes as randomBytes7, scryptSync as scryptSync2 } from "node:crypto";
 import {
-  lstat as lstat9,
-  mkdir as mkdir8,
-  open as open7,
+  lstat as lstat10,
+  mkdir as mkdir9,
+  open as open8,
   readdir as readdir8,
   readFile as readFile3,
   realpath as realpath2,
-  rename as rename5,
-  unlink as unlink8
+  rename as rename6,
+  unlink as unlink9
 } from "node:fs/promises";
 import path15 from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -10945,7 +11792,7 @@ var MAX_SCRYPT_WORK2 = 1048576 * 4;
 var KEY_BYTES3 = 32;
 var SALT_BYTES = 32;
 var VALID_KINDS2 = new Set(RECORD_KINDS);
-function isPlainObject5(value) {
+function isPlainObject6(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function isEnoent4(err) {
@@ -11007,7 +11854,7 @@ function parseKdfHeader(rawJson) {
       cause: err
     });
   }
-  if (!isPlainObject5(parsed)) {
+  if (!isPlainObject6(parsed)) {
     throw new VaultIntegrityError("Invalid archive KDF header: expected object");
   }
   if (parsed.v !== ARCHIVE_VERSION || parsed.kdf !== "scrypt") {
@@ -11061,7 +11908,7 @@ function makeDeterministicFilename(timestampMs, hashHex) {
   return `${ts}-${hashHex.slice(0, 8)}.enc`;
 }
 function validateEnvelope(raw, expectedKind, expectedId) {
-  if (!isPlainObject5(raw)) {
+  if (!isPlainObject6(raw)) {
     throw new VaultIntegrityError(
       `Invalid archive revision envelope (${expectedKind}/${expectedId})`
     );
@@ -11091,7 +11938,7 @@ function validateEnvelope(raw, expectedKind, expectedId) {
     throw new VaultIntegrityError("Invalid archive revision reset_after_ms");
   }
   if (raw.field_timestamps !== void 0) {
-    if (!isPlainObject5(raw.field_timestamps)) {
+    if (!isPlainObject6(raw.field_timestamps)) {
       throw new VaultIntegrityError("Invalid archive revision field_timestamps");
     }
     for (const v of Object.values(raw.field_timestamps)) {
@@ -11108,14 +11955,14 @@ function validateEnvelope(raw, expectedKind, expectedId) {
   return raw;
 }
 function validateTranscript(raw) {
-  if (!isPlainObject5(raw)) {
+  if (!isPlainObject6(raw)) {
     throw new VaultIntegrityError("Invalid archive transcript entry");
   }
   if (raw.schema_ver !== 1) {
     throw new VaultIntegrityError("Unsupported archive transcript schema_ver");
   }
   if (typeof raw.source_platform !== "string" || raw.source_platform.trim().length === 0 || typeof raw.session_id !== "string" || raw.session_id.trim().length === 0 || typeof raw.started_at !== "string" || !Array.isArray(raw.messages) || !raw.messages.every(
-    (m) => isPlainObject5(m) && typeof m.role === "string" && typeof m.text === "string"
+    (m) => isPlainObject6(m) && typeof m.role === "string" && typeof m.text === "string"
   ) || typeof raw.digest !== "string") {
     throw new VaultIntegrityError("Invalid archive transcript schema");
   }
@@ -11129,7 +11976,7 @@ function parseBundle(raw) {
   } catch (err) {
     throw new VaultIntegrityError("Corrupted archive bundle JSON", { cause: err });
   }
-  if (!isPlainObject5(parsed)) {
+  if (!isPlainObject6(parsed)) {
     throw new VaultIntegrityError("Invalid archive bundle: expected object");
   }
   if (parsed.schema_ver !== 1) {
@@ -11142,7 +11989,7 @@ function parseBundle(raw) {
   }
   const records = [];
   for (const entry of parsed.records) {
-    if (!isPlainObject5(entry)) {
+    if (!isPlainObject6(entry)) {
       throw new VaultIntegrityError("Invalid archive record entry");
     }
     if (typeof entry.kind !== "string" || !VALID_KINDS2.has(entry.kind)) {
@@ -11168,11 +12015,11 @@ function parseBundle(raw) {
     transcripts
   };
 }
-function isErrno4(err, code) {
+function isErrno5(err, code) {
   return typeof err === "object" && err !== null && "code" in err && err.code === code;
 }
 async function assertRealDir2(dirPath, baseReal) {
-  const st = await lstat9(dirPath);
+  const st = await lstat10(dirPath);
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new VaultIntegrityError(`Refusing symlink or non-directory in vault: ${dirPath}`);
   }
@@ -11185,9 +12032,9 @@ async function assertRealDir2(dirPath, baseReal) {
 async function ensureSafeSubdir2(vaultDir, baseDir, segments) {
   const vaultReal = await assertRealDir2(vaultDir);
   try {
-    await mkdir8(baseDir);
+    await mkdir9(baseDir);
   } catch (err) {
-    if (!isErrno4(err, "EEXIST")) throw err;
+    if (!isErrno5(err, "EEXIST")) throw err;
   }
   const baseReal = await assertRealDir2(baseDir, vaultReal);
   let current = baseDir;
@@ -11195,31 +12042,31 @@ async function ensureSafeSubdir2(vaultDir, baseDir, segments) {
     current = path15.join(current, segment);
     assertInsideDir4(baseDir, current);
     try {
-      await mkdir8(current);
+      await mkdir9(current);
     } catch (err) {
-      if (!isErrno4(err, "EEXIST")) throw err;
+      if (!isErrno5(err, "EEXIST")) throw err;
     }
     await assertRealDir2(current, baseReal);
   }
   return current;
 }
 async function writeFileAtomic4(targetPath, data) {
-  const rand = randomBytes6(4).toString("hex");
+  const rand = randomBytes7(4).toString("hex");
   const tmpPath = `${targetPath}.tmp.${process.pid}.${rand}`;
   let fh;
   try {
-    fh = await open7(tmpPath, "wx", 384);
+    fh = await open8(tmpPath, "wx", 384);
     await fh.writeFile(data);
     await fh.sync();
     await fh.close();
     fh = void 0;
-    await rename5(tmpPath, targetPath);
+    await rename6(tmpPath, targetPath);
   } catch (err) {
     if (fh) {
       await fh.close().catch(() => {
       });
     }
-    await unlink8(tmpPath).catch(() => {
+    await unlink9(tmpPath).catch(() => {
     });
     throw err;
   }
@@ -11231,7 +12078,7 @@ async function assertSourceVaultExists(vaultDir) {
   try {
     const vaultReal = await assertRealDir2(resolved);
     for (const filePath of [manifestPath, keycheckPath]) {
-      const st = await lstat9(filePath);
+      const st = await lstat10(filePath);
       if (st.isSymbolicLink() || !st.isFile()) {
         throw new VaultIntegrityError(
           `Refusing symlink or non-regular file in source vault: ${filePath}`
@@ -11273,7 +12120,7 @@ async function chooseAvailableFilename(dir, timestampMs, hashHex) {
     const candidate = `${ts}-${hashHex.slice(0, 8 + i + 1)}.enc`;
     if (!existingNames.has(candidate)) return candidate;
   }
-  return `${ts}-${randomBytes6(8).toString("hex")}.enc`;
+  return `${ts}-${randomBytes7(8).toString("hex")}.enc`;
 }
 async function exportEncryptedArchive(vaultDir, vaultKey, exportPassphrase, outPath) {
   assertKeyBuffer(vaultKey);
@@ -11303,7 +12150,7 @@ async function exportEncryptedArchive(vaultDir, vaultKey, exportPassphrase, outP
     transcripts
   };
   const compressed = gzipSync(Buffer.from(JSON.stringify(bundle), "utf8"));
-  const salt = randomBytes6(SALT_BYTES);
+  const salt = randomBytes7(SALT_BYTES);
   const header = {
     v: ARCHIVE_VERSION,
     kdf: "scrypt",
@@ -11338,7 +12185,7 @@ async function exportEncryptedArchive(vaultDir, vaultKey, exportPassphrase, outP
     kek.fill(0);
   }
   const resolvedOut = path15.resolve(outPath);
-  await mkdir8(path15.dirname(resolvedOut), { recursive: true });
+  await mkdir9(path15.dirname(resolvedOut), { recursive: true });
   await writeFileAtomic4(resolvedOut, archiveBytes);
   return {
     recordCount: records.length,
@@ -11495,8 +12342,8 @@ async function importEncryptedArchive(archivePath, exportPassphrase, targetVault
 
 // src/portability/transcripts.ts
 import { createHash as createHash4 } from "node:crypto";
-import { constants as fsConstants6 } from "node:fs";
-import { lstat as lstat10, open as open8, readdir as readdir9, realpath as realpath3, unlink as unlink9 } from "node:fs/promises";
+import { constants as fsConstants7 } from "node:fs";
+import { lstat as lstat11, open as open9, readdir as readdir9, realpath as realpath3, unlink as unlink10 } from "node:fs/promises";
 import os9 from "node:os";
 import path17 from "node:path";
 
@@ -11522,7 +12369,7 @@ var BINARY_BLOCK_TYPES = /* @__PURE__ */ new Set([
   "binary",
   "video"
 ]);
-function isPlainObject6(value) {
+function isPlainObject7(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function asNonEmptyString(value) {
@@ -11572,7 +12419,7 @@ function formatToolSummary(names) {
 function extractToolName(item) {
   const direct = asNonEmptyString(item.name);
   if (direct) return direct;
-  if (isPlainObject6(item.function)) {
+  if (isPlainObject7(item.function)) {
     return asNonEmptyString(item.function.name);
   }
   return void 0;
@@ -11589,7 +12436,7 @@ function parseJsonlObjects(jsonl) {
     } catch {
       continue;
     }
-    if (isPlainObject6(parsed)) {
+    if (isPlainObject7(parsed)) {
       records.push(parsed);
     }
   }
@@ -11687,7 +12534,7 @@ function extractContentAndTools(content, texts, tools) {
       if (cleaned) texts.push(cleaned);
       continue;
     }
-    if (!isPlainObject6(block)) continue;
+    if (!isPlainObject7(block)) continue;
     const type = typeof block.type === "string" ? block.type.toLowerCase() : "";
     if (BINARY_BLOCK_TYPES.has(type) || type === "thinking" || type === "tool_result") {
       continue;
@@ -11700,12 +12547,12 @@ function extractContentAndTools(content, texts, tools) {
       if (name) tools.push(name);
       continue;
     }
-    if (isPlainObject6(block.functionCall)) {
+    if (isPlainObject7(block.functionCall)) {
       const name = asNonEmptyString(block.functionCall.name);
       if (name) tools.push(name);
       continue;
     }
-    if (isPlainObject6(block.functionResponse)) {
+    if (isPlainObject7(block.functionResponse)) {
       const name = asNonEmptyString(block.functionResponse.name);
       if (name) tools.push(name);
       continue;
@@ -11740,7 +12587,7 @@ function parseAntigravityTranscript(jsonl, sessionId, workspace) {
     );
     trackTimestamp(tsState, timestamp);
     const recType = typeof rec.type === "string" ? rec.type.toLowerCase() : "";
-    const msgObj = isPlainObject6(rec.message) ? rec.message : void 0;
+    const msgObj = isPlainObject7(rec.message) ? rec.message : void 0;
     const role = mapRole(rec.role) ?? mapRole(msgObj?.role) ?? mapRole(rec.type) ?? (recType === "tool_call" ? "assistant" : void 0);
     if (!role) continue;
     const texts = [];
@@ -11770,7 +12617,7 @@ function parseAntigravityTranscript(jsonl, sessionId, workspace) {
       const calls = rec[key];
       if (!Array.isArray(calls)) continue;
       for (const call of calls) {
-        if (!isPlainObject6(call)) continue;
+        if (!isPlainObject7(call)) continue;
         const name = extractToolName(call);
         if (name) tools.push(name);
       }
@@ -11800,7 +12647,7 @@ function parseClaudeTranscript(jsonl, sessionId, workspace) {
       continue;
     }
     trackTimestamp(tsState, timestamp);
-    const msgObj = isPlainObject6(rec.message) ? rec.message : void 0;
+    const msgObj = isPlainObject7(rec.message) ? rec.message : void 0;
     const role = mapRole(msgObj?.role) ?? mapRole(rec.role) ?? mapRole(recType);
     if (!role) continue;
     const texts = [];
@@ -11832,7 +12679,7 @@ function parseCodexTranscript(jsonl, sessionId) {
     const timestamp = normalizeTimestamp(rec.timestamp ?? rec.created_at);
     trackTimestamp(tsState, timestamp);
     const recType = typeof rec.type === "string" ? rec.type.toLowerCase() : "";
-    const payload = isPlainObject6(rec.payload) ? rec.payload : void 0;
+    const payload = isPlainObject7(rec.payload) ? rec.payload : void 0;
     if (recType === "session_meta" || recType === "turn_context") {
       if (!resolvedWorkspace && payload) {
         resolvedWorkspace = asNonEmptyString(payload.cwd) ?? asNonEmptyString(payload.workspace);
@@ -11888,7 +12735,7 @@ function parseCodexTranscript(jsonl, sessionId) {
       }
       if (Array.isArray(rec.tool_calls)) {
         for (const call of rec.tool_calls) {
-          if (!isPlainObject6(call)) continue;
+          if (!isPlainObject7(call)) continue;
           const name = extractToolName(call);
           if (name) tools.push(name);
         }
@@ -12000,7 +12847,7 @@ async function verifyParentInsideRealRoot(rootReal, filePath) {
 }
 async function isRealDirectory(dirPath) {
   try {
-    const st = await lstat10(dirPath);
+    const st = await lstat11(dirPath);
     return st.isDirectory() && !st.isSymbolicLink();
   } catch (err) {
     if (isEnoent5(err)) return false;
@@ -12025,7 +12872,7 @@ async function discoverAntigravity(rootDir) {
     const filePath = path17.join(logsDir, "transcript.jsonl");
     if (!isInsideRoot(rootDir, filePath)) continue;
     try {
-      const st = await lstat10(filePath);
+      const st = await lstat11(filePath);
       if (!st.isFile() || st.isSymbolicLink()) continue;
     } catch (err) {
       if (isEnoent5(err)) continue;
@@ -12161,7 +13008,7 @@ async function syncHostTranscripts(store, opts) {
     );
     return existingHashes;
   };
-  const openFlags = fsConstants6.O_RDONLY | (fsConstants6.O_NOFOLLOW ?? 0);
+  const openFlags = fsConstants7.O_RDONLY | (fsConstants7.O_NOFOLLOW ?? 0);
   let synced = 0;
   let skippedWorkSessions = 0;
   let purged = 0;
@@ -12172,7 +13019,7 @@ async function syncHostTranscripts(store, opts) {
     if (!parentReal) continue;
     let leafStat;
     try {
-      leafStat = await lstat10(item.filePath);
+      leafStat = await lstat11(item.filePath);
     } catch (err) {
       if (isEnoent5(err)) continue;
       throw err;
@@ -12194,7 +13041,7 @@ async function syncHostTranscripts(store, opts) {
     let openedIno;
     try {
       try {
-        fh = await open8(item.filePath, openFlags);
+        fh = await open9(item.filePath, openFlags);
       } catch (err) {
         if (isEnoent5(err)) continue;
         const code = err?.code;
@@ -12242,7 +13089,7 @@ async function syncHostTranscripts(store, opts) {
       const purgeParentReal = await verifyParentInsideRealRoot(rootReal, item.filePath);
       if (!purgeParentReal) continue;
       try {
-        const currentStat = await lstat10(item.filePath);
+        const currentStat = await lstat11(item.filePath);
         if (!currentStat.isFile() || currentStat.isSymbolicLink() || currentStat.dev !== openedDev || currentStat.ino !== openedIno) {
           continue;
         }
@@ -12250,7 +13097,7 @@ async function syncHostTranscripts(store, opts) {
         if (!isInsideRoot(rootReal, currentReal) || path17.dirname(currentReal) !== purgeParentReal) {
           continue;
         }
-        await unlink9(item.filePath);
+        await unlink10(item.filePath);
         purged += 1;
       } catch (err) {
         if (isEnoent5(err)) continue;
@@ -12262,7 +13109,7 @@ async function syncHostTranscripts(store, opts) {
 }
 
 // src/security/out-of-band.ts
-import { randomBytes as randomBytes7, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
+import { randomBytes as randomBytes8, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
 import http from "node:http";
 import { StringDecoder } from "node:string_decoder";
 var DEFAULT_TIMEOUT_MS = 5 * 60 * 1e3;
@@ -12410,7 +13257,7 @@ function parseSingleFormField(params, field) {
   return values[0];
 }
 function promptViaWeb(opts, timeoutMs) {
-  const expectedToken = randomBytes7(32).toString("hex");
+  const expectedToken = randomBytes8(32).toString("hex");
   return new Promise((resolve, reject) => {
     let settled = false;
     let listeningPort = 0;
@@ -12848,8 +13695,11 @@ var BOOLEAN_FLAGS = /* @__PURE__ */ new Set([
   "enabled-only",
   "event-only",
   "include-event-covered",
-  "skip-workflows"
+  "skip-workflows",
+  "run-agentapi"
 ]);
+var execFileAsync4 = promisify4(execFile7);
+var SAFE_GATE_MODEL_REGEX = /^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$/;
 var SELF_UPDATE_ALLOWED_FLAGS = /* @__PURE__ */ new Set([
   "source",
   "ref",
@@ -13117,7 +13967,7 @@ function assertWatcherActionMode(raw) {
   }
   return raw;
 }
-function isPlainObject7(value) {
+function isPlainObject8(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function assertAllowedKeys2(obj, allowed, label) {
@@ -13160,7 +14010,7 @@ function optionalJsonStringArray(obj, field, label) {
   return value;
 }
 function parseWatcherActiveHours(raw, label) {
-  if (!isPlainObject7(raw)) {
+  if (!isPlainObject8(raw)) {
     throw new Error(`Invalid ${label}: expected object`);
   }
   assertAllowedKeys2(raw, WATCHER_ACTIVE_HOURS_ALLOWED_KEYS, label);
@@ -13169,7 +14019,7 @@ function parseWatcherActiveHours(raw, label) {
   return { start, end };
 }
 function parseWatcherAutoAction(raw, label) {
-  if (!isPlainObject7(raw)) {
+  if (!isPlainObject8(raw)) {
     throw new Error(`Invalid ${label}: expected object`);
   }
   assertAllowedKeys2(raw, WATCHER_AUTO_ACTION_ALLOWED_KEYS, label);
@@ -13247,7 +14097,7 @@ function parseWatcherRecordCheckPayload(d) {
     }
     deferred_alerts = d.deferred_alerts.map((item, idx) => {
       const itemLabel = `${label}.deferred_alerts[${idx}]`;
-      if (!isPlainObject7(item)) {
+      if (!isPlainObject8(item)) {
         throw new Error(`Invalid ${itemLabel}: expected object`);
       }
       assertAllowedKeys2(item, WATCHER_DEFERRED_ALERT_ALLOWED_KEYS, itemLabel);
@@ -13275,7 +14125,7 @@ function parseWatcherRecordCheckPayload(d) {
     }
     executed_actions = d.executed_actions.map((item, idx) => {
       const itemLabel = `${label}.executed_actions[${idx}]`;
-      if (!isPlainObject7(item)) {
+      if (!isPlainObject8(item)) {
         throw new Error(`Invalid ${itemLabel}: expected object`);
       }
       assertAllowedKeys2(item, WATCHER_EXECUTED_ACTION_ALLOWED_KEYS, itemLabel);
@@ -13333,6 +14183,25 @@ async function confirmOnTty(promptText, expectedPhrase, stdin, stderr) {
     rl.close();
   }
 }
+function shouldAutoCommit(env) {
+  return env.PERRY_AUTO_COMMIT !== "0" && env.PERRY_AUTO_COMMIT !== "false";
+}
+async function tryAutoCommit(workspaceDir, env, stderr, enabled = shouldAutoCommit(env)) {
+  if (!enabled) return false;
+  if (!await isGitWorkTree(workspaceDir)) return false;
+  try {
+    const result = await commitVaultChanges(workspaceDir);
+    return result.committed;
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    const firstLine = redactSecrets2(raw).replace(/\s+/g, " ").trim();
+    stderr.write(
+      `Warning: perry auto-commit failed (vault write succeeded): ${firstLine}
+`
+    );
+    return false;
+  }
+}
 async function createWorkspaceEngine(opts) {
   const env = opts?.env ?? process.env;
   const workspaceDir = path18.resolve(
@@ -13346,9 +14215,11 @@ async function createWorkspaceEngine(opts) {
   const store = new VaultStore(path18.join(workspaceDir, "vault"), key);
   key.fill(0);
   const trust = new TrustManager(store);
+  const autoCommit = opts?.autoCommit ?? (shouldAutoCommit(env) ? "auto" : false);
   const engine = new PerryEngine(store, trust, {
-    autoCommit: opts?.autoCommit,
-    repoDir: opts?.autoCommit ? workspaceDir : void 0,
+    autoCommit,
+    repoDir: autoCommit !== false ? workspaceDir : void 0,
+    onWarning: opts?.onWarning,
     // Defense-in-depth: agent-accessible engine sync MUST NEVER purge source transcripts.
     syncTranscripts: (syncOpts) => syncHostTranscripts(store, {
       roots: opts?.transcriptRoots,
@@ -13396,7 +14267,7 @@ Domain commands (--json supported):
   transcripts [sync|search|get-digest|archive]
   notify --title <t> --body <b>
   schedule [get|update|record-run|list-runs|apply]
-  watchers [list|get|upsert|set-mode|pause|resume|delete|due|can-auto-act|record-check|ack-deferred|flush-deferred|render-setup]
+  watchers [list|get|upsert|set-mode|pause|resume|delete|due|can-auto-act|record-check|ack-deferred|flush-deferred|render-setup|gate]
 
 Runtime & admin commands:
   mcp [--read-only|--watcher-mode] Start stdio JSON-RPC 2.0 MCP server
@@ -13477,6 +14348,10 @@ function emitPreToolUseDecision(stdout, platform, decision) {
     stdout.write(`${JSON.stringify(decision)}
 `);
   }
+}
+function emitPostToolUseResult(stdout, platform, result) {
+  stdout.write(platform === "antigravity" ? "{}\n" : `${JSON.stringify(result)}
+`);
 }
 async function runCli(argv, runtime) {
   const env = runtime?.env ?? process.env;
@@ -13781,31 +14656,41 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
           const rawStdin = await readAllStdin(stdin);
           const parsedPayload = rawStdin.trim().length > 0 ? JSON.parse(rawStdin) : {};
           if (parsedPayload === null || typeof parsedPayload !== "object" || Array.isArray(parsedPayload)) {
-            stdout.write(`${JSON.stringify({ recorded: false })}
-`);
+            emitPostToolUseResult(stdout, platform, { recorded: false });
             return 0;
           }
           payload = parsedPayload;
         } catch {
-          stdout.write(`${JSON.stringify({ recorded: false })}
-`);
+          emitPostToolUseResult(stdout, platform, { recorded: false });
           return 0;
         }
         if (!await isVaultInitialized(workspaceDir)) {
-          stdout.write(`${JSON.stringify({ recorded: false })}
-`);
+          emitPostToolUseResult(stdout, platform, { recorded: false });
           return 0;
         }
-        const ctx2 = await createWorkspaceEngine({
-          workspaceDir,
-          env,
-          socketPath: runtime?.socketPath,
-          keychain: runtime?.keychain,
-          transcriptRoots: runtime?.transcriptRoots
-        });
-        const res = await handlePostToolUseHook(payload, ctx2.trust);
-        stdout.write(`${JSON.stringify(res)}
+        try {
+          const ctx2 = await createWorkspaceEngine({
+            workspaceDir,
+            env,
+            socketPath: runtime?.socketPath,
+            keychain: runtime?.keychain,
+            transcriptRoots: runtime?.transcriptRoots,
+            onWarning: (msg) => {
+              stderr.write(`${msg}
 `);
+            }
+          });
+          const res = await handlePostToolUseHook(payload, ctx2.trust);
+          if (res.recorded) {
+            await tryAutoCommit(workspaceDir, env, stderr, shouldAutoCommit(env));
+          }
+          emitPostToolUseResult(stdout, platform, res);
+        } catch (err) {
+          if (platform !== "antigravity") throw err;
+          stderr.write(`${redactSecrets2(err instanceof Error ? err.message : String(err))}
+`);
+          emitPostToolUseResult(stdout, platform, { recorded: false });
+        }
         return 0;
       }
       throw new Error(`Unknown hook subcommand "${parsed.positionals[1] ?? ""}". Expected pre-tool-use or post-tool-use.`);
@@ -13939,7 +14824,11 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
       env,
       socketPath: runtime?.socketPath,
       keychain: runtime?.keychain,
-      transcriptRoots: runtime?.transcriptRoots
+      transcriptRoots: runtime?.transcriptRoots,
+      onWarning: (msg) => {
+        stderr.write(`${msg}
+`);
+      }
     });
     const { engine, store, trust } = ctx;
     if (canonicalCmd === "mcp") {
@@ -13976,7 +14865,13 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
       if (engineRaw !== "claude" && engineRaw !== "codex" && engineRaw !== "deterministic") {
         throw new Error(`Invalid engine "${engineRaw}". Expected claude, codex, or deterministic.`);
       }
-      const res = await runRitual(store, trust, ritual, { activeEngine: engineRaw });
+      const res = await runRitual(store, trust, ritual, {
+        activeEngine: engineRaw,
+        invokeHeadless: engineRaw !== "deterministic" ? createCliHeadlessInvoker({ workspaceDir }) : void 0
+      });
+      if (res.status === "sent" || res.status === "fallback_sent") {
+        await tryAutoCommit(workspaceDir, env, stderr, shouldAutoCommit(env));
+      }
       emit("run-ritual", res);
       return 0;
     }
@@ -14751,7 +15646,118 @@ Store this key in OS keychain or PERRY_VAULT_KEY: ${generatedKey}
         return 0;
       }
       if (sub === "flush_deferred") {
-        emit("watchers", await flushDeferredWatcherAlerts(store, trust));
+        const res = await flushDeferredWatcherAlerts(store, trust);
+        if (res.written) {
+          await tryAutoCommit(workspaceDir, env, stderr, shouldAutoCommit(env));
+        }
+        emit("watchers", res);
+        return 0;
+      }
+      if (sub === "gate") {
+        const platform = parsed.flags.has("platform") ? assertWatcherPlatform(getStringFlag(parsed, "platform") ?? "") : "antigravity";
+        let watcherId;
+        if (parsed.flags.has("id")) {
+          const rawId = getStringFlag(parsed, "id");
+          if (typeof rawId !== "string" || rawId.trim().length === 0) {
+            throw new Error(
+              "Invalid --id value: expected a valid watcher UUID."
+            );
+          }
+          watcherId = rawId.trim();
+        }
+        let model = "flash_lite";
+        if (parsed.flags.has("model")) {
+          const rawModel = getStringFlag(parsed, "model");
+          if (typeof rawModel !== "string" || !SAFE_GATE_MODEL_REGEX.test(rawModel)) {
+            throw new Error(
+              `Invalid --model "${String(rawModel ?? "")}": expected 1-64 chars [A-Za-z0-9._-] without leading '-'.`
+            );
+          }
+          model = rawModel;
+        }
+        let agentapiBin = "agentapi";
+        if (parsed.flags.has("agentapi-bin")) {
+          const rawBin = getStringFlag(parsed, "agentapi-bin");
+          const trimmedBin = typeof rawBin === "string" ? rawBin.trim() : "";
+          if (typeof rawBin !== "string" || trimmedBin.length === 0 || /[\x00-\x1f\x7f]/.test(rawBin) || trimmedBin.startsWith("-")) {
+            throw new Error(
+              "Invalid --agentapi-bin: must be non-empty without control characters or leading '-'."
+            );
+          }
+          agentapiBin = trimmedBin;
+        }
+        const runAgentApi = getBoolFlag(parsed, "run-agentapi");
+        const dueResult = await engine.watchers.due({
+          platform,
+          ...watcherId !== void 0 ? { watcher_id: watcherId } : {}
+        });
+        const dueIds = dueResult.due.map((w) => w.id);
+        const deferredCount = dueResult.deferred_ready.length;
+        if (dueIds.length === 0 && deferredCount === 0) {
+          if (wantJson) {
+            stdout.write(
+              `${JSON.stringify({
+                should_wake: false,
+                due_ids: [],
+                deferred_count: 0
+              })}
+`
+            );
+          }
+          return 0;
+        }
+        const promptParts = [];
+        if (dueResult.due.length > 0) {
+          const items = dueResult.due.map((w) => `${w.watcher.title} (${w.id})`).join("; ");
+          promptParts.push(`Check only these due Perry watchers: ${items}.`);
+        }
+        if (deferredCount > 0) {
+          promptParts.push(
+            `There ${deferredCount === 1 ? "is 1 deferred watcher alert" : `are ${deferredCount} deferred watcher alerts`} ready to surface.`
+          );
+        }
+        if (dueResult.in_quiet_hours) {
+          promptParts.push(
+            'Quiet hours are active right now: do NOT send user-facing notifications; record status: "deferred_quiet" with any alerts in deferred_alerts.'
+          );
+        }
+        promptParts.push(
+          'If nothing new happened, record status: "ok_silent" (Silence-on-Git), stay silent, never post bare "ok", and send zero messages.',
+          "For any auto_act watcher, call perry_watchers (can_auto_act) before taking any action and log executed_actions[] via perry_watchers (record_check)."
+        );
+        const prompt = promptParts.join(" ");
+        if (!runAgentApi) {
+          if (wantJson) {
+            stdout.write(
+              `${JSON.stringify({
+                should_wake: true,
+                due_ids: dueIds,
+                deferred_count: deferredCount,
+                prompt
+              })}
+`
+            );
+          } else {
+            stdout.write(`${prompt}
+`);
+          }
+          return 0;
+        }
+        try {
+          await execFileAsync4(
+            agentapiBin,
+            ["new-conversation", `--model=${model}`, "--", prompt],
+            { timeout: 3e4, windowsHide: true }
+          );
+        } catch (err) {
+          const execErr = err;
+          const errStderr = typeof execErr.stderr === "string" ? execErr.stderr.trim() : Buffer.isBuffer(execErr.stderr) ? execErr.stderr.toString("utf8").trim() : "";
+          stderr.write(
+            `${redactSecrets2(errStderr || execErr.message || String(err))}
+`
+          );
+          return typeof execErr.code === "number" && execErr.code > 0 ? execErr.code : 1;
+        }
         return 0;
       }
       if (sub === "render_setup") {

@@ -33,24 +33,26 @@ perry-agent работает с почтой, календарём и облач
 
 ## Безопасность фоновых ритуалов
 
-- Плановые фоновые запуски (`perry run-ritual`) работают строго через **read-only allowlist**: безопасные инструменты `perry_*` и только явно одобренные вами read-only инструменты коннекторов из `approved_background_connectors` (никогда не wildcard `mcp(*)`).
+- Плановые фоновые запуски (`perry run-ritual <morning|evening|weekly|reminders> --engine claude|codex`) работают строго через **read-only allowlist**: безопасные инструменты `perry_*` и только явно одобренные вами read-only инструменты коннекторов из `approved_background_connectors` (никогда не wildcard `mcp(*)`). Примечание: `--engine claude` передаёт временный read-only `--mcp-config` и `--allowedTools`, а `--engine codex` запускает `codex exec --sandbox read-only` с вашим уже настроенным MCP в Codex (временный `--mcp-config` не передаётся).
 - Если фоновые коннекторы не одобрены, утренние и вечерние ритуалы безопасно используют зашифрованный `perry_comms_snapshot` (с отметкой свежести).
 - Отправка писем/сообщений (`comms_send`) и изменение/отмена встреч (`calendar_write`) по умолчанию работают в режиме **`ask`**: Перри готовит черновик, показывает 4-строчное мобильное превью (действие, адресат, последствия, подтверждение) и ждёт вашего явного «ок».
+- Для облачных и мобильных сессий Antigravity в шаблон входит плагин рабочей папки `.agents/plugins/perry-workspace/` (без секретов). На десктопе, если уже стоит глобальный плагин `perry-agent`, `perry-workspace` можно отключить при появлении дубля MCP.
 
 ## Универсальные вотчеры (без Google Apps Script)
 
 Отслеживайте почту, календарь, веб, GitHub, задачи или свои источники через `perry_watchers` (16-й MCP-инструмент) и скилл `perry-watchers` (9-й скилл) — без Google Apps Script, Telegram-бота и 24/7-сервера.
 
+- **Zero-LLM gate (`perry watchers gate`):** перед пробуждением LLM запускайте `perry watchers gate --json`. Команда локально проверяет due-вотчеры и `deferred_ready` оповещения (с локальным кэшем времени проверок вне git для `ok_silent`) — **без 15-минутного облачного опроса LLM**, обычно **1–2 касания облака в день**.
 - **Режимы и согласие:** по умолчанию `notify_only`. Включение или расширение ограниченного `auto_act` требует 4-строчной карточки согласия и `confirmed_auto_act: true` в интерактивном MCP-чате или локально в CLI `perry watchers set-mode <id> auto_act --interactive --data '{"auto_action":{...}}'`.
-- **Жёсткие запреты:** категория `payments` навсегда запрещена в `auto_act`; всегда указывайте узкий непустой список `allowed_tools` с точными именами инструментов (без `*`/`?`, без `perry_*`, без платёжных инструментов — если не задан или пуст, грант разрешает любой инструмент в этой `category`, кроме `payments` и `perry_*`).
-- **Silence-on-Git:** повторные проверки `ok_silent` не пишут `.enc`-файлы, не создают коммиты/PR и не шлют уведомлений.
+- **Жёсткие запреты:** категория `payments` навсегда запрещена в `auto_act`; всегда указывайте узкий непустой список `allowed_tools` с точными именами инструментов (без `*`/`?`, без `perry_*`, без платёжных инструментов). Пустой массив `[]` отклоняется; опускайте `allowed_tools`, только если осознанно нужен широкий грант на любой инструмент в этой `category`, кроме `payments` и `perry_*`.
+- **Silence-on-Git:** повторные проверки `ok_silent` обновляют только локальный кэш времени вне git — не пишут `.enc`-файлы, не создают коммиты/PR и не шлют уведомлений.
 - **Тихие часы и `deferred_alerts`:** обычные оповещения откладываются в `deferred_alerts` / `deferred_watcher_alerts` до утра. Одобренный `auto_act` выполняется сразу даже ночью и откладывает отчёт (при `notify_on_action: true`). `urgency: "urgent"` обходит тихие часы в `due().deferred_ready` и `flushDeferredWatcherAlerts` (лимиты частоты действуют).
 - **Изолированный `--watcher-mode`:** плановые проверки идут через `perry mcp --watcher-mode` (только read-only инструменты плюс `can_auto_act`, `record_check`, `ack_deferred`).
 - **Нативные триггеры по площадкам:**
-  - **Antigravity:** `perry-agent-watchers/sidecar.json` (выключен по умолчанию до проверки и ручного включения).
-  - **Claude:** гибрид Cloud Routines (event-триггеры GitHub/HTTP API + один общий `/schedule`) с Mobile Push.
+  - **Antigravity:** `perry-agent-watchers/sidecar.json` (выключен по умолчанию до проверки узких `access_grants` в формате `mcp(...)` и ручного включения; голые внешние имена без `mcp(...)` опускаются с явным предупреждением).
+  - **Claude:** гибрид Cloud Routines (event-триггеры GitHub/HTTP API + 1–2 дневных `/schedule` проверки через `perry watchers gate`) с Mobile Push.
   - **Codex:** event-триггер (нативные Gmail/GitHub) + один плановый sweep. Совет для скорости: включите email-уведомления на Gmail в календаре или трекере — нативный триггер Gmail в Codex поймает события за секунды.
-- **Существующие `my-perry`:** откройте одноразовый ручной PR, чтобы добавить `watcher|watcher_state` в `EVENT_RE` в `.github/workflows/perry-automerge.yml`.
+- **Существующие `my-perry`:** выполните `perry self-update` (или откройте одноразовый ручной PR), чтобы добавить `watcher|watcher_state` в `EVENT_RE` в `.github/workflows/perry-automerge.yml`.
 
 ## Полноценная работа без коннекторов (резервный сценарий)
 

@@ -14,9 +14,10 @@ Private personal workspace template for [`perry-agent`](https://github.com/qques
 
 ## What's Included
 
-- `.perry/bin/perry.mjs` — zero-dependency offline CLI/MCP bundle (Node.js `>= 22` built-ins only, 16 MCP tools including `perry_watchers`).
-- `AGENTS.md` / `CLAUDE.md` — smart activation & mobile-first core rules (`< 4,000` bytes).
+- `.perry/bin/perry.mjs` — zero-dependency offline CLI/MCP bundle (Node.js `>= 22` built-ins only, 16 MCP tools including single-call enriched `perry_session_briefing` and `perry_watchers`, plus best-effort `autoCommit` with `PERRY_AUTO_COMMIT=0` opt-out and working `run-ritual --engine claude|codex`).
+- `AGENTS.md` / `CLAUDE.md` — living Chief-of-Staff + partner persona, smart activation, and hidden-plumbing rules (`< 4,000` bytes).
 - `.agents/skills/`, `.claude/skills/`, `.codex/skills/` — 9 modular Perry skills (including `perry-watchers`).
+- `.agents/plugins/perry-workspace/` — Antigravity workspace MCP plugin (`plugin.json` + `mcp_config.json`, zero secrets). Desktop users who also have the global `perry-agent` plugin may disable `perry-workspace` if a duplicate MCP server appears.
 - `.mcp.json` — stdio MCP config for platforms that auto-load it.
 - `.github/workflows/perry-automerge.yml` — auto-merges cloud sync PRs only when every change is a newly added `vault/**/*.enc` file (including `watcher` and `watcher_state` events) or initial bootstrap `vault/manifest.json` / `vault/keycheck.enc`.
 - `.github/workflows/perry-update.yml` — manual `workflow_dispatch` update workflow (**Update Perry**) that opens/updates a human-reviewed `perry/update` PR (never auto-merged; passes `--skip-workflows` without `PERRY_UPDATE_TOKEN`, with a 1-tap `compare/...` link fallback on HTTP `403`).
@@ -34,9 +35,9 @@ Private personal workspace template for [`perry-agent`](https://github.com/qques
 
 ## Universal Watchers
 
-- **Modes & safety:** `notify_only` by default; scoped `auto_act` requires explicit 4-line consent (`confirmed_auto_act: true` in interactive MCP chat) or local CLI `perry watchers set-mode <id> auto_act --interactive --data '{"auto_action":{...}}'`. `payments` is permanently banned; always specify a narrow non-empty `allowed_tools` list (no wildcards/`perry_*`/payment tools — if omitted or empty, a grant matches any non-`payments`, non-`perry_` tool in that `category`).
-- **Silence-on-Git & quiet hours:** repeated `ok_silent` writes zero `.enc` files; normal alerts defer to `deferred_alerts` / `deferred_watcher_alerts` until morning, while `auto_act` executes immediately at night (report deferred if `notify_on_action: true`) and `urgency: "urgent"` bypasses quiet hours in `due().deferred_ready` and `flushDeferredWatcherAlerts`.
-- **Isolated sweeps & native triggers:** run background sweeps with `perry mcp --watcher-mode`. Works with Antigravity (`perry-agent-watchers/sidecar.json`, disabled by default), Claude (Cloud Routines hybrid + Mobile Push), and Codex (event-triggered Gmail/GitHub + single scheduled sweep + Gmail email-notification speed tip) — no Google Apps Script or 24/7 daemon.
+- **Modes & safety:** `notify_only` by default; scoped `auto_act` requires explicit 4-line consent (`confirmed_auto_act: true` in interactive MCP chat) or local CLI `perry watchers set-mode <id> auto_act --interactive --data '{"auto_action":{...}}'`. `payments` is permanently banned; always specify a narrow non-empty `allowed_tools` list (no wildcards/`perry_*`/payment tools). Empty `[]` is rejected; omit `allowed_tools` only if you intentionally want a broad grant covering any non-`payments`, non-`perry_` tool in that `category`.
+- **Zero-LLM gate, Silence-on-Git & quiet hours:** run `perry watchers gate --json` before waking an LLM (no 15-minute cloud LLM polling — typically 1–2 daily cloud touches). Repeated `ok_silent` checks update only the local non-git check-clock cache and write zero `.enc` files; normal alerts defer to `deferred_alerts` / `deferred_watcher_alerts` until morning, while `auto_act` executes immediately at night (report deferred if `notify_on_action: true`) and `urgency: "urgent"` bypasses quiet hours in `due().deferred_ready` and `flushDeferredWatcherAlerts`.
+- **Isolated sweeps, rituals & native triggers:** run background sweeps with `perry mcp --watcher-mode` and rituals with `perry run-ritual <ritual> --engine claude|codex` (note: `--engine codex` runs `codex exec --sandbox read-only` using pre-configured Codex MCP rather than an ephemeral `--mcp-config`). Works with Antigravity (`perry-agent-watchers/sidecar.json`, disabled by default), Claude (Cloud Routines hybrid + Mobile Push), and Codex (event-triggered Gmail/GitHub + single scheduled sweep + Gmail email-notification speed tip) — no Google Apps Script or 24/7 daemon.
 - **Existing `my-perry` repos:** run the one-time `self-update` migration command above to add `watcher|watcher_state` to `EVENT_RE` in `.github/workflows/perry-automerge.yml` and install `.github/workflows/perry-update.yml`.
 
 ## Recommended Hardening
@@ -69,9 +70,10 @@ Full documentation: [github.com/qquesoyy/perry-agent](https://github.com/qquesoy
 
 ### Что внутри
 
-- `.perry/bin/perry.mjs` — автономный zero-dep бандл CLI/MCP (только встроенные модули Node.js `>= 22`, 16 MCP-инструментов включая `perry_watchers`).
-- `AGENTS.md` / `CLAUDE.md` — правила умной активации и mobile-first формата (`< 4 000` байт).
+- `.perry/bin/perry.mjs` — автономный zero-dep бандл CLI/MCP (только встроенные модули Node.js `>= 22`, 16 MCP-инструментов включая расширенный single-call `perry_session_briefing` и `perry_watchers`, best-effort `autoCommit` с отключением через `PERRY_AUTO_COMMIT=0` и рабочий `run-ritual --engine claude|codex`).
+- `AGENTS.md` / `CLAUDE.md` — живая персона Chief of Staff + партнёр, умная активация и скрытие внутренней кухни (`< 4 000` байт).
 - `.agents/skills/`, `.claude/skills/`, `.codex/skills/` — 9 модульных скиллов Perry (включая `perry-watchers`).
+- `.agents/plugins/perry-workspace/` — плагин MCP для рабочей папки Antigravity (`plugin.json` + `mcp_config.json`, без секретов). На десктопе, если уже включён глобальный плагин `perry-agent`, `perry-workspace` можно отключить при появлении дубля MCP.
 - `.mcp.json` — конфиг stdio MCP для площадок, которые подхватывают его автоматически.
 - `.github/workflows/perry-automerge.yml` — автомерж облачных PR только при добавлении новых файлов `vault/**/*.enc` (включая `watcher` и `watcher_state`) или первичного bootstrap `vault/manifest.json` / `vault/keycheck.enc`.
 - `.github/workflows/perry-update.yml` — ручной workflow обновления (`workflow_dispatch`, **Update Perry**): открывает/обновляет PR `perry/update` для ручного ревью (никогда не авто-мержится; без `PERRY_UPDATE_TOKEN` использует `--skip-workflows`, при HTTP `403` пишет 1-тап ссылку `compare/...` в summary).
@@ -89,9 +91,9 @@ Full documentation: [github.com/qquesoyy/perry-agent](https://github.com/qquesoy
 
 ### Универсальные вотчеры
 
-- **Режимы и защита:** по умолчанию `notify_only`; ограниченный `auto_act` требует явного согласия по 4-строчной карточке (`confirmed_auto_act: true` в интерактивном MCP-чате) или локально в CLI `perry watchers set-mode <id> auto_act --interactive --data '{"auto_action":{...}}'`. Категория `payments` навсегда запрещена; всегда указывайте узкий непустой список `allowed_tools` (без `*`/`?`, `perry_*` и платёжных инструментов — если не задан или пуст, грант разрешает любой инструмент в этой `category`, кроме `payments` и `perry_*`).
-- **Silence-on-Git и тихие часы:** повторные `ok_silent` не пишут `.enc`-файлы; обычные оповещения откладываются в `deferred_alerts` / `deferred_watcher_alerts` до утра, `auto_act` выполняется сразу даже ночью (отчёт откладывается при `notify_on_action: true`), а `urgency: "urgent"` обходит тихие часы в `due().deferred_ready` и `flushDeferredWatcherAlerts`.
-- **Изолированные проверки и триггеры:** запускайте фоновые sweep через `perry mcp --watcher-mode`. Нативно работает в Antigravity (`perry-agent-watchers/sidecar.json`, выключен по умолчанию), Claude (гибрид Cloud Routines + Mobile Push) и Codex (event-триггеры Gmail/GitHub + один плановый sweep + совет с email-уведомлениями на Gmail) — без Google Apps Script и 24/7-демона.
+- **Режимы и защита:** по умолчанию `notify_only`; ограниченный `auto_act` требует явного согласия по 4-строчной карточке (`confirmed_auto_act: true` в интерактивном MCP-чате) или локально в CLI `perry watchers set-mode <id> auto_act --interactive --data '{"auto_action":{...}}'`. Категория `payments` навсегда запрещена; всегда указывайте узкий непустой список `allowed_tools` (без `*`/`?`, `perry_*` и платёжных инструментов). Пустой массив `[]` отклоняется; опускайте `allowed_tools`, только если осознанно нужен широкий грант на любой инструмент в этой `category`, кроме `payments` и `perry_*`.
+- **Zero-LLM gate, Silence-on-Git и тихие часы:** запускайте `perry watchers gate --json` перед пробуждением LLM (без 15-минутного облачного опроса LLM — обычно 1–2 касания облака в день). Повторные `ok_silent` обновляют только локальный кэш времени проверок вне git и не пишут `.enc`-файлы; обычные оповещения откладываются в `deferred_alerts` / `deferred_watcher_alerts` до утра, `auto_act` выполняется сразу даже ночью (отчёт откладывается при `notify_on_action: true`), а `urgency: "urgent"` обходит тихие часы в `due().deferred_ready` и `flushDeferredWatcherAlerts`.
+- **Изолированные проверки, ритуалы и триггеры:** запускайте фоновые sweep через `perry mcp --watcher-mode`, а ритуалы через `perry run-ritual <ritual> --engine claude|codex` (примечание: `--engine codex` вызывает `codex exec --sandbox read-only` с уже настроенным MCP в Codex без временного `--mcp-config`). Нативно работает в Antigravity (`perry-agent-watchers/sidecar.json`, выключен по умолчанию), Claude (гибрид Cloud Routines + Mobile Push) и Codex (event-триггеры Gmail/GitHub + один плановый sweep + совет с email-уведомлениями на Gmail) — без Google Apps Script и 24/7-демона.
 - **Существующие `my-perry`:** выполните разовую команду `self-update` выше, чтобы добавить `watcher|watcher_state` в `EVENT_RE` в `.github/workflows/perry-automerge.yml` и установить `.github/workflows/perry-update.yml`.
 
 ### Рекомендуемая защита

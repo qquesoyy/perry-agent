@@ -5,7 +5,7 @@ description: Seamlessly hand off sessions across Antigravity, Claude Code, and C
 
 # Perry Migrate, Handoff & Portability
 
-Use this skill when switching between Antigravity, Claude Code, and Codex, moving between phone and laptop, archiving transcripts, or exporting/importing an encrypted `.perry` archive.
+Use this skill when switching between Antigravity, Claude Code, and Codex, moving between phone and laptop, archiving transcripts, or exporting/importing an encrypted `.perry` archive. Explain steps clearly in 1–4 human sentences without internal jargon unless giving a CLI command.
 
 ## Seamless Cross-AI Handoff (`perry_handoff`)
 - Before ending a session or switching platforms, call `perry_handoff` (`save`) with `summary`, `platform`, `workspace`, `next_steps`, and `open_questions`.
@@ -37,4 +37,4 @@ MCP `perry_transcripts` is strictly non-destructive and has no purge option. To 
 ## Subscription Ran Out? 2-Minute Switch
 1. Save handoff (`perry_handoff` `save`) and sync (`perry sync` or merge the cloud PR into `main`).
 2. Connect the same private `my-perry` repository (with the same `PERRY_VAULT_KEY` secret) on the new AI platform — or run `perry import backup.perry --merge` locally.
-3. Open chat and call `perry_session_briefing` to pick up right where you left off.
+3. Open chat and pick up right where you left off (via `perry_session_briefing`).

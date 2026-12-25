@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "perry-agent": {
+      "command": "node",
+      "args": [
+        "-e",
+        "const fs = require(\"node:fs\");\nconst path = require(\"node:path\");\nconst { spawn } = require(\"node:child_process\");\nconst rel = path.join(\".perry\", \"bin\", \"perry.mjs\");\nconst has = (d) => { try { return fs.statSync(path.join(d, rel)).isFile(); } catch { return false; } };\nlet root = \"\";\nif (process.env.PLUGIN_ROOT) {\n  const candidate = path.resolve(process.env.PLUGIN_ROOT, \"../../..\");\n  if (has(candidate)) root = candidate;\n}\nif (!root) {\n  let cur = path.resolve(process.cwd());\n  while (true) {\n    if (has(cur)) { root = cur; break; }\n    const parent = path.dirname(cur);\n    if (parent === cur) break;\n    cur = parent;\n  }\n}\nif (!root) {\n  process.stderr.write(\"perry-workspace: could not locate .perry/bin/perry.mjs\\n\");\n  process.exit(1);\n}\nconst child = spawn(process.execPath, [path.join(root, rel), \"mcp\", \"--workspace\", root], { stdio: \"inherit\" });\nfor (const sig of [\"SIGINT\", \"SIGTERM\"]) {\n  process.on(sig, () => { if (child.exitCode === null && child.signalCode === null) child.kill(sig); });\n}\nchild.on(\"error\", (err) => {\n  process.stderr.write(\"perry-workspace: \" + err.message + \"\\n\");\n  process.exit(1);\n});\nchild.on(\"exit\", (code, sig) => {\n  process.exit(code ?? (sig === \"SIGINT\" ? 130 : sig === \"SIGTERM\" ? 143 : 1));\n});"
+      ]
+    }
+  }
+}

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   copyFile,
+  cp,
+  mkdir,
   mkdtemp,
   readdir,
   readFile,
@@ -12,6 +14,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { createInterface } from "node:readline";
 import { describe, it } from "node:test";
 import { promisify } from "node:util";
 import vm from "node:vm";
@@ -453,6 +456,7 @@ describe("template/ rules, skills, and static files", () => {
     const versionMeta = JSON.parse(
       await readFile(path.join(TEMPLATE_DIR, ".perry", "version.json"), "utf8")
     ) as { name: string; version: string; schema_ver: number };
+    assert.equal(versionMeta.version, "0.2.0");
     assert.deepEqual(versionMeta, {
       name: pkg.name,
       version: pkg.version,
@@ -460,6 +464,138 @@ describe("template/ rules, skills, and static files", () => {
     });
 
     await stat(path.join(TEMPLATE_DIR, "vault", ".gitkeep"));
+  });
+
+  it("ships perry-workspace Antigravity plugin with zero secrets and working MCP launcher", async () => {
+    const pluginDir = path.join(TEMPLATE_DIR, ".agents", "plugins", "perry-workspace");
+    const pluginJsonPath = path.join(pluginDir, "plugin.json");
+    const mcpConfigPath = path.join(pluginDir, "mcp_config.json");
+
+    const pluginRaw = await readFile(pluginJsonPath, "utf8");
+    const mcpRaw = await readFile(mcpConfigPath, "utf8");
+    for (const [label, raw] of [
+      ["plugin.json", pluginRaw],
+      ["mcp_config.json", mcpRaw],
+    ] as const) {
+      assert.equal(raw.includes("PERRY_VAULT_KEY"), false, `${label} must not embed PERRY_VAULT_KEY`);
+      assert.equal(raw.includes("perry_v1_"), false, `${label} must not embed master keys`);
+      assert.equal(raw.includes("ghp_"), false, `${label} must not embed GitHub tokens`);
+      assert.equal(raw.includes("github_pat_"), false, `${label} must not embed GitHub PATs`);
+      assert.equal(/"env"\s*:/.test(raw), false, `${label} must not declare env blocks`);
+    }
+
+    const pluginJson = JSON.parse(pluginRaw) as { name: string; version: string };
+    assert.equal(pluginJson.name, "perry-workspace");
+    assert.equal(pluginJson.version, "0.2.0");
+
+    const mcpConfig = JSON.parse(mcpRaw) as {
+      mcpServers: Record<string, { command: string; args: string[] }>;
+    };
+    const serverEntry = mcpConfig.mcpServers["perry-agent"];
+    assert.ok(serverEntry, "mcp_config.json must define mcpServers.perry-agent");
+    assert.equal(typeof serverEntry.command, "string");
+    assert.ok(Array.isArray(serverEntry.args) && serverEntry.args.length > 0);
+
+    const tempWs = await mkdtemp(path.join(os.tmpdir(), "perry-ws-plugin-test-"));
+    try {
+      const wsBundle = path.join(tempWs, ".perry", "bin", "perry.mjs");
+      const wsPluginDir = path.join(tempWs, ".agents", "plugins", "perry-workspace");
+      await mkdir(path.dirname(wsBundle), { recursive: true });
+      await copyFile(BUNDLE_PATH, wsBundle);
+      await cp(pluginDir, wsPluginDir, { recursive: true });
+
+      const key = `perry_v1_${randomBytes(32).toString("base64url")}`;
+      const cases = [
+        { label: "ws root, PLUGIN_ROOT unset", cwd: tempWs, pluginRoot: undefined },
+        { label: "ws root, PLUGIN_ROOT set", cwd: tempWs, pluginRoot: wsPluginDir },
+        { label: "plugin subdir, PLUGIN_ROOT unset", cwd: wsPluginDir, pluginRoot: undefined },
+        { label: "plugin subdir, PLUGIN_ROOT set", cwd: wsPluginDir, pluginRoot: wsPluginDir },
+      ];
+
+      for (const tc of cases) {
+        const env: NodeJS.ProcessEnv = { ...process.env, PERRY_VAULT_KEY: key };
+        delete env.PERRY_AGENT_HOME;
+        delete env.PERRY_AGENT_KEY_CMD;
+        if (tc.pluginRoot) {
+          env.PLUGIN_ROOT = tc.pluginRoot;
+        } else {
+          delete env.PLUGIN_ROOT;
+        }
+
+        const result = await new Promise<{
+          response: { result?: { serverInfo?: { name?: string; version?: string } }; error?: unknown };
+          code: number | null;
+          stderr: string;
+        }>((resolve, reject) => {
+          const child = spawn(serverEntry.command, serverEntry.args, {
+            cwd: tc.cwd,
+            env,
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          let stderr = "";
+          let responseLine = "";
+          const timer = setTimeout(() => {
+            child.kill();
+            reject(new Error(`Plugin MCP launcher timed out (${tc.label}): ${stderr}`));
+          }, 10_000);
+          child.stderr.on("data", (chunk: Buffer) => {
+            stderr += chunk.toString("utf8");
+          });
+          const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+          rl.on("line", (line) => {
+            if (!responseLine && line.trim()) {
+              responseLine = line.trim();
+              child.stdin.end();
+            }
+          });
+          child.on("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          child.on("close", (code) => {
+            clearTimeout(timer);
+            try {
+              resolve({
+                response: JSON.parse(responseLine) as {
+                  result?: { serverInfo?: { name?: string; version?: string } };
+                  error?: unknown;
+                },
+                code,
+                stderr,
+              });
+            } catch (err) {
+              reject(
+                new Error(
+                  `Invalid MCP response (${tc.label}): "${responseLine}" stderr="${stderr}": ${String(err)}`
+                )
+              );
+            }
+          });
+          child.stdin.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2024-11-05",
+                capabilities: {},
+                clientInfo: { name: "bundle-test", version: "1.0.0" },
+              },
+            })}\n`
+          );
+        });
+
+        assert.equal(result.code, 0, `${tc.label}: exit code should be 0 (stderr=${result.stderr})`);
+        assert.equal(result.response.error, undefined, `${tc.label}: unexpected JSON-RPC error`);
+        assert.equal(
+          result.response.result?.serverInfo?.version,
+          "0.2.0",
+          `${tc.label}: expected serverInfo.version === "0.2.0"`
+        );
+      }
+    } finally {
+      await rm(tempWs, { recursive: true, force: true });
+    }
   });
 });
 
@@ -716,8 +852,12 @@ describe("template/.github/workflows/perry-automerge.yml", () => {
       "CLAUDE.md",
       ".agents/skills/perry-briefing/SKILL.md",
       ".agents/skills/perry-watchers/SKILL.md",
+      ".agents/plugins/perry-workspace/plugin.json",
+      ".agents/plugins/perry-workspace/mcp_config.json",
       ".claude/skills/perry-briefing/SKILL.md",
       ".codex/skills/perry-briefing/SKILL.md",
+      ".agents/plugins/perry-workspace/plugin.json",
+      ".agents/plugins/perry-workspace/mcp_config.json",
       ".mcp.json",
       ".gitignore",
       "vault/key.enc",
@@ -1028,6 +1168,8 @@ describe("template/.github/workflows/perry-update.yml", () => {
       "CLAUDE.md",
       ".agents/skills/perry-watchers",
       ".agents/skills/perry-watchers/SKILL.md",
+      ".agents/plugins/perry-workspace/plugin.json",
+      ".agents/plugins/perry-workspace/mcp_config.json",
       ".claude/skills/perry-briefing/SKILL.md",
       ".codex/skills/perry-onboarding/SKILL.md",
     ]) {

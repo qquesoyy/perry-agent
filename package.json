@@ -1,6 +1,6 @@
 {
   "name": "perry-agent",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Mobile-first, cloud-workspace-ready proactive personal assistant with an encrypted immutable Git vault for Antigravity, Claude Code, and OpenAI Codex.",
   "type": "module",
   "engines": {

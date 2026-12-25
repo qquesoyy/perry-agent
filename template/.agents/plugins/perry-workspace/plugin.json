@@ -1,0 +1,6 @@
+{
+  "name": "perry-workspace",
+  "displayName": "Perry (Workspace)",
+  "version": "0.2.0",
+  "description": "Encrypted workspace MCP server for Perry (Chief of Staff + partner) in cloud and mobile sessions."
+}

@@ -165,7 +165,7 @@ test("StdioMcpServer handles initialize, notifications, ping, tools/list, tools/
     assert.equal(init.id, 1);
     assert.equal(init.result.protocolVersion, "2024-11-05");
     assert.deepEqual(init.result.capabilities, { tools: {} });
-    assert.deepEqual(init.result.serverInfo, { name: "perry-agent", version: "0.1.0" });
+    assert.deepEqual(init.result.serverInfo, { name: "perry-agent", version: "0.2.0" });
 
     // notifications/initialized emits nothing
     const notifRaw = await server.handleMessage(

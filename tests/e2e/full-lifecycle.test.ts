@@ -328,6 +328,8 @@ describe("full E2E lifecycle", () => {
       const key1 = generateMasterKey();
       const key2 = generateMasterKey();
       const envKey1 = makeIsolatedEnv(fakeHome, key1);
+      // Opt out of default-on autoCommit so explicit `perry sync` calls exercise commit creation.
+      envKey1.PERRY_AUTO_COMMIT = "0";
       const envKey2 = makeIsolatedEnv(fakeHome, key2);
 
       // Seed fake home with pre-existing configs for all 3 platforms.
@@ -2036,6 +2038,363 @@ describe("full E2E lifecycle", () => {
       assert.deepEqual(run3.removed, []);
       assert.deepEqual(run3.skippedWorkflows, []);
       assert.equal("PERRY_VAULT_KEY" in envNoKey, false);
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    }
+  });
+
+  it("v0.2.0 end-to-end: living briefing, zero-LLM watcher gate, Antigravity toolCall hook, and opaque autoCommit", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "perry-v02-e2e-"));
+    try {
+      const fakeHome = path.join(tmpRoot, "home");
+      const myPerry = path.join(tmpRoot, "my-perry");
+      const key = generateMasterKey();
+      const env = makeIsolatedEnv(fakeHome, key);
+      // Verify default-on production autoCommit (no explicit PERRY_AUTO_COMMIT=1).
+      delete env.PERRY_AUTO_COMMIT;
+
+      await mkdir(fakeHome, { recursive: true, mode: 0o700 });
+      await mkdir(path.join(fakeHome, ".runtime"), { recursive: true, mode: 0o700 });
+      await mkdir(path.join(fakeHome, ".localappdata"), { recursive: true, mode: 0o700 });
+      await mkdir(myPerry, { recursive: true });
+
+      await runGit(myPerry, ["init", "--initial-branch=main"], env);
+      await configureGitIdentity(myPerry, env);
+
+      const vendoredBundle = path.join(myPerry, ".perry", "bin", "perry.mjs");
+      await mkdir(path.dirname(vendoredBundle), { recursive: true });
+      await copyFile(BUNDLE_PATH, vendoredBundle);
+      await writeFile(
+        path.join(myPerry, ".gitignore"),
+        ".env\n.env.*\n*.key\nnode_modules/\n*.tmp.*\n",
+        "utf8"
+      );
+      await runGit(myPerry, ["add", ".gitignore", ".perry"], env);
+      await runGit(myPerry, ["commit", "-m", "chore: seed repo"], env);
+
+      // Populate living context: profile, onboarding summary, memory, goal, habit, life_log, snoozed task.
+      await runNodeCli(
+        vendoredBundle,
+        [
+          "profile",
+          "patch",
+          "--workspace",
+          myPerry,
+          "--assistant-name",
+          "Perry",
+          "--user-name",
+          "Alex",
+          "--roles",
+          "founder,engineer",
+          "--daily-rhythm",
+          "early bird",
+          "--timezone",
+          "UTC",
+          "--notes",
+          "Prefers concise briefs",
+          "--json",
+        ],
+        { cwd: myPerry, env }
+      );
+      await runNodeCli(
+        vendoredBundle,
+        [
+          "onboarding",
+          "pause",
+          "--workspace",
+          myPerry,
+          "--current-module",
+          "goals_habits_health_finance",
+          "--summary",
+          "Paused halfway through onboarding",
+          "--json",
+        ],
+        { cwd: myPerry, env }
+      );
+      await runNodeCli(
+        vendoredBundle,
+        [
+          "memory",
+          "upsert",
+          "--workspace",
+          myPerry,
+          "--topic",
+          "coffee",
+          "--content",
+          "Drinks pour-over before 10am",
+          "--importance",
+          "high",
+          "--tags",
+          "routine",
+          "--json",
+        ],
+        { cwd: myPerry, env }
+      );
+      await runNodeCli(
+        vendoredBundle,
+        [
+          "life-tracker",
+          "upsert-goal",
+          "--workspace",
+          myPerry,
+          "--title",
+          "Ship Perry v0.2.0",
+          "--area",
+          "career",
+          "--progress",
+          "90",
+          "--json",
+        ],
+        { cwd: myPerry, env }
+      );
+
+      const habitId = "habit-morning-walk";
+      const keyBuf = parseMasterKey(key);
+      try {
+        const store = new VaultStore(path.join(myPerry, "vault"), keyBuf);
+        await store.put("habit", habitId, {
+          title: "Morning walk",
+          cadence: "daily",
+          target_per_period: 1,
+          active: true,
+        });
+      } finally {
+        keyBuf.fill(0);
+      }
+
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const twoDaysAgoIso = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+      const oneHourAgoIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+
+      await runNodeCli(
+        vendoredBundle,
+        [
+          "life-tracker",
+          "log",
+          "--workspace",
+          myPerry,
+          "--area",
+          "habit",
+          "--date",
+          todayIso,
+          "--summary",
+          "Walked 30 minutes",
+          "--value",
+          "30",
+          "--unit",
+          "min",
+          "--habit-id",
+          habitId,
+          "--json",
+        ],
+        { cwd: myPerry, env }
+      );
+
+      const taskId = "22222222-3333-4444-8555-666666666666";
+      await runNodeCli(
+        vendoredBundle,
+        [
+          "tasks",
+          "upsert",
+          "--workspace",
+          myPerry,
+          "--id",
+          taskId,
+          "--title",
+          "Send quarterly invoice",
+          "--priority",
+          "high",
+          "--due-at",
+          twoDaysAgoIso,
+          "--json",
+        ],
+        { cwd: myPerry, env }
+      );
+      await runNodeCli(
+        vendoredBundle,
+        [
+          "tasks",
+          "snooze",
+          "--workspace",
+          myPerry,
+          "--id",
+          taskId,
+          "--until",
+          oneHourAgoIso,
+          "--json",
+        ],
+        { cwd: myPerry, env }
+      );
+
+      // Verify enriched single-call briefing and opaque autoCommit in git log.
+      const briefRes = await runNodeCli(
+        vendoredBundle,
+        ["briefing", "--workspace", myPerry, "--json"],
+        { cwd: myPerry, env }
+      );
+      const brief = JSON.parse(briefRes.stdout) as {
+        assistant_name: string;
+        user_profile?: { user_name?: string; roles?: string[]; daily_rhythm?: string; notes?: string };
+        onboarding_state: string;
+        onboarding_summary?: string;
+        key_memories: Array<{ topic: string; content: string }>;
+        active_goals: Array<{ title: string }>;
+        active_habits: Array<{ title: string }>;
+        recent_life_logs: Array<{ summary: string; value?: number }>;
+        urgent_tasks: Array<{ id: string; title: string; snooze_count?: number; overdue_days?: number }>;
+        missed_rituals: string[];
+      };
+      assert.equal(brief.assistant_name, "Perry");
+      assert.equal(brief.user_profile?.user_name, "Alex");
+      assert.deepEqual(brief.user_profile?.roles, ["founder", "engineer"]);
+      assert.equal(brief.user_profile?.daily_rhythm, "early bird");
+      assert.equal(brief.onboarding_state, "paused");
+      assert.equal(brief.onboarding_summary, "Paused halfway through onboarding");
+      assert.ok(brief.key_memories.some((m) => m.topic === "coffee"));
+      assert.ok(brief.active_goals.some((g) => g.title === "Ship Perry v0.2.0"));
+      assert.ok(brief.active_habits.some((h) => h.title === "Morning walk"));
+      assert.ok(brief.recent_life_logs.some((l) => l.summary === "Walked 30 minutes"));
+      const snoozed = brief.urgent_tasks.find((t) => t.id === taskId);
+      assert.ok(snoozed, "Expected resurfaced snoozed task in urgent_tasks");
+      assert.equal(snoozed?.snooze_count, 1);
+      assert.ok((snoozed?.overdue_days ?? 0) >= 1);
+      assert.ok(Array.isArray(brief.missed_rituals));
+
+      const gitSubjects = (await runGit(myPerry, ["log", "--format=%s"], env))
+        .split(/\r?\n/)
+        .filter(Boolean);
+      const syncCommits = gitSubjects.filter((s) => COMMIT_MSG_RE.test(s));
+      assert.ok(
+        syncCommits.length >= 1,
+        `Expected opaque perry: sync autoCommit(s) in git log, got: ${gitSubjects.join(" | ")}`
+      );
+      for (const secretText of ["Alex", "pour-over", "Ship Perry", "Morning walk", "quarterly invoice"]) {
+        assert.equal(
+          gitSubjects.join("\n").includes(secretText),
+          false,
+          `Opaque git commit subject leaked plaintext: ${secretText}`
+        );
+      }
+
+      // Zero-LLM watcher gate: open when watcher is due, closed after ok_silent local check-clock cache.
+      const watcherId = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+      await runNodeCli(
+        vendoredBundle,
+        [
+          "watchers",
+          "upsert",
+          "--workspace",
+          myPerry,
+          "--data",
+          JSON.stringify({
+            id: watcherId,
+            title: "Inbox VIP watcher",
+            source_kind: "email",
+            condition: "New urgent email",
+            interval_minutes: 30,
+          }),
+          "--json",
+        ],
+        { cwd: myPerry, env }
+      );
+
+      const gateOpen = JSON.parse(
+        (
+          await runNodeCli(
+            vendoredBundle,
+            ["watchers", "gate", "--workspace", myPerry, "--json"],
+            { cwd: myPerry, env }
+          )
+        ).stdout
+      ) as { should_wake: boolean; due_ids: string[]; deferred_count: number; prompt?: string };
+      assert.equal(gateOpen.should_wake, true);
+      assert.deepEqual(gateOpen.due_ids, [watcherId]);
+      assert.equal(gateOpen.deferred_count, 0);
+      assert.match(gateOpen.prompt ?? "", /ok_silent/);
+
+      await runNodeCli(
+        vendoredBundle,
+        [
+          "watchers",
+          "record-check",
+          "--workspace",
+          myPerry,
+          "--data",
+          JSON.stringify({ id: watcherId, status: "ok_silent" }),
+          "--json",
+        ],
+        { cwd: myPerry, env }
+      );
+
+      const gateClosed = JSON.parse(
+        (
+          await runNodeCli(
+            vendoredBundle,
+            ["watchers", "gate", "--workspace", myPerry, "--json"],
+            { cwd: myPerry, env }
+          )
+        ).stdout
+      ) as { should_wake: boolean; due_ids: string[]; deferred_count: number };
+      assert.deepEqual(gateClosed, {
+        should_wake: false,
+        due_ids: [],
+        deferred_count: 0,
+      });
+
+      // Antigravity toolCall envelope: PreToolUse allow/ask and strictly {} PostToolUse stdout.
+      const preAllow = await runNodeCliWithStdin(
+        vendoredBundle,
+        ["hook", "pre-tool-use", "--platform", "antigravity", "--workspace", myPerry],
+        JSON.stringify({
+          platform: "antigravity",
+          toolCall: {
+            id: "call-1",
+            name: "mcp_perry-agent_perry_memory",
+            args: { action: "search", query: "coffee" },
+          },
+        }),
+        { cwd: myPerry, env }
+      );
+      assert.equal(preAllow.code, 0, `PreToolUse allow failed: ${preAllow.stderr}`);
+      assert.equal(
+        (JSON.parse(preAllow.stdout) as { decision: string }).decision,
+        "allow"
+      );
+
+      const preAsk = await runNodeCliWithStdin(
+        vendoredBundle,
+        ["hook", "pre-tool-use", "--platform", "antigravity", "--workspace", myPerry],
+        JSON.stringify({
+          platform: "antigravity",
+          toolCall: {
+            id: "call-2",
+            name: "send_email",
+            args: { to: "client@example.com", subject: "Hello" },
+          },
+        }),
+        { cwd: myPerry, env }
+      );
+      assert.equal(preAsk.code, 0, `PreToolUse ask failed: ${preAsk.stderr}`);
+      assert.equal(
+        (JSON.parse(preAsk.stdout) as { decision: string }).decision,
+        "ask"
+      );
+
+      const postRes = await runNodeCliWithStdin(
+        vendoredBundle,
+        ["hook", "post-tool-use", "--platform", "antigravity", "--workspace", myPerry],
+        JSON.stringify({
+          platform: "antigravity",
+          toolCall: {
+            id: "call-2",
+            name: "send_email",
+            args: { to: "client@example.com" },
+          },
+        }),
+        { cwd: myPerry, env }
+      );
+      assert.equal(postRes.code, 0, `PostToolUse failed: ${postRes.stderr}`);
+      assert.equal(postRes.stdout, "{}\n");
     } finally {
       await rm(tmpRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     }

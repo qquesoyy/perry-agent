@@ -3450,11 +3450,20 @@ test("perry watchers gate stays silent when closed, wakes mock agentapi when due
       return raw.split("\n").map((line) => JSON.parse(line) as { argv: string[] });
     };
 
-    // 1. Missing PERRY_VAULT_KEY exits 1, writes diagnostic to stderr, never spawns agentapi
+    // 1. Missing or invalid PERRY_VAULT_KEY exits 1, writes diagnostic to stderr, never spawns agentapi
     const noKey = await runGate(["--run-agentapi", "--agentapi-bin", mockAgentApi], {});
     assert.equal(noKey.exitCode, 1);
     assert.ok(noKey.stderr.trim().length > 0);
     assert.doesNotMatch(noKey.stderr, /perry_v1_/);
+    assert.equal((await readCalls()).length, 0);
+
+    const badKey = await runGate(
+      ["--run-agentapi", "--agentapi-bin", mockAgentApi],
+      { PERRY_VAULT_KEY: "perry_v1_bad" }
+    );
+    assert.equal(badKey.exitCode, 1);
+    assert.ok(badKey.stderr.trim().length > 0);
+    assert.doesNotMatch(badKey.stderr, /perry_v1_bad/);
     assert.equal((await readCalls()).length, 0);
 
     // 2. Closed gate (no due watchers, no deferred alerts) stays completely silent and never spawns agentapi
@@ -3532,7 +3541,34 @@ test("perry watchers gate stays silent when closed, wakes mock agentapi when due
     assert.ok(parsedOpen.prompt.includes(dueWatcher.id));
     assert.ok(parsedOpen.prompt.includes("VIP Mail"));
     assert.match(parsedOpen.prompt, /record_check/);
+    assert.match(parsedOpen.prompt, /ok_silent/);
+    assert.match(parsedOpen.prompt, /can_auto_act/);
+    assert.doesNotMatch(parsedOpen.prompt, /deferred_quiet/);
     assert.equal((await readCalls()).length, 0);
+
+    // 4b. When quiet hours are active, prompt includes deferred_quiet instruction
+    await store.put("schedule", "default", {
+      timezone: "UTC",
+      morning_time: "08:30",
+      evening_time: "20:30",
+      weekly_day: 0,
+      weekly_time: "18:00",
+      quiet_hours_start: "00:00",
+      quiet_hours_end: "23:59",
+      max_notifications_per_hour: 5,
+      enabled_rituals: ["morning", "evening", "weekly", "reminders"],
+    });
+    const openQuiet = await runGate(["--platform", "antigravity", "--json"]);
+    assert.equal(openQuiet.exitCode, 0, openQuiet.stderr);
+    const parsedQuiet = JSON.parse(openQuiet.stdout) as {
+      should_wake: boolean;
+      prompt: string;
+    };
+    assert.equal(parsedQuiet.should_wake, true);
+    assert.match(parsedQuiet.prompt, /quiet hours/i);
+    assert.match(parsedQuiet.prompt, /deferred_quiet/);
+    assert.match(parsedQuiet.prompt, /ok_silent/);
+    assert.match(parsedQuiet.prompt, /can_auto_act/);
 
     // 5. Open gate with --run-agentapi invokes mock binary with expected argv
     const openRun = await runGate([

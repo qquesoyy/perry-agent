@@ -2421,9 +2421,14 @@ export async function runCli(
             `There ${deferredCount === 1 ? "is 1 deferred watcher alert" : `are ${deferredCount} deferred watcher alerts`} ready to surface.`
           );
         }
+        if (dueResult.in_quiet_hours) {
+          promptParts.push(
+            'Quiet hours are active right now: do NOT send user-facing notifications; record status: "deferred_quiet" with any alerts in deferred_alerts.'
+          );
+        }
         promptParts.push(
-          'Stay silent and never post bare "ok" when nothing actionable is found.',
-          "Record outcomes via perry_watchers (record_check)."
+          'If nothing new happened, record status: "ok_silent" (Silence-on-Git), stay silent, never post bare "ok", and send zero messages.',
+          "For any auto_act watcher, call perry_watchers (can_auto_act) before taking any action and log executed_actions[] via perry_watchers (record_check)."
         );
         const prompt = promptParts.join(" ");
 
